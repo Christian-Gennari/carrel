@@ -33,7 +33,7 @@ systemd-repart creates the table from `mkosi.repart/`:
 | data | ≥ 2 GiB | ext4 | grows to fill the disk |
 
 The two root slots are labelled `carrel-root-<version>`
-(`carrel-root-0.2.4` and `carrel-root-0` in a fresh image). The version in the
+(`carrel-root-0.2.5` and `carrel-root-0` in a fresh image). The version in the
 label is what systemd-sysupdate compares; both slots deliberately share the
 same label prefix so sysupdate can pick the older one. The data and hash
 partition UUIDs are fixed (`1111…`/`2222…` for roots, `5555…`/`6666…` for
@@ -261,9 +261,8 @@ the kernel version, not the release version, so `carreld update` and
 asserts on a wildcard followed by a slash in `MatchPattern`). The kernel pass
 runs before the root/entry pass. 0.3.0 and later entries (and the GRUB menu)
 name `/carrel/<kernel-version>/initrd`; every release before 0.3.0 (0.2.2,
-0.2.3, 0.2.4) keeps the shared `/carrel/initrd` because a 0.1.0/0.2.0 device
-cannot
-install a new initrd and updates straight to the newest release.
+0.2.3, 0.2.4, 0.2.5) keeps the shared `/carrel/initrd` because a 0.1.0/0.2.0
+device cannot install a new initrd and updates straight to the newest release.
 0.2.1 shipped 6.12.117 without the kernel transfer, so it cannot boot a 0.2.2
 payload and stays on 0.2.1 safely.
 
@@ -386,9 +385,10 @@ Boot, BIOS) with QMP:
   external drive and choose **Start Carrel** on UEFI, Secure Boot and BIOS;
 - `typing-slow-disk`: choose **Start Carrel** on a USB drive throttled to
   12 writes a second, type through autosaves, the naming of a new file and two
-  sync rounds, and fail on any main-loop stall over 50 ms. The shell logs
-  stalls to the journal when `/data/writing/.carrel/stall-log` exists, which
-  also works for measuring on real hardware.
+  sync rounds, and fail on a main-loop stall over 250 ms or more than 500 ms of
+  stalls in all. The shell logs every stall over 50 ms to the journal when
+  `/data/writing/.carrel/stall-log` exists, which also works for measuring on
+  real hardware.
 
 Screenshots are written to `out/screenshot-*.png`.
 
