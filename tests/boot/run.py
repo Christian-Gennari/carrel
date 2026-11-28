@@ -20,8 +20,8 @@ Scenarios (all run by `make test-boot`):
              typed just before each one is saved, and Sync at shutdown runs
   typing-slow-disk  start Carrel from a USB drive that writes like a slow stick,
              type across autosaves, a new file's naming and two sync rounds
-             against a local server, and fail on any main-loop stall over
-             50 ms in the shell's stall log
+             against a local server, and fail when the shell's stall log shows
+             a main-loop stall over 250 ms, or over 500 ms of stalls in all
   update     stage the offline update fixture, apply it with sysupdate, make
              the new slot fail to reach boot-complete three times and assert
              that the previous slot boots
@@ -1588,6 +1588,14 @@ def scenario_palette_power(image: Path, out: Path, timeout: float) -> None:
 SLOW_STICK = {"bps": 0, "bps_rd": 20_000_000, "bps_wr": 2_000_000,
               "iops": 0, "iops_rd": 0, "iops_wr": 12}
 
+# The shell logs every main-loop stall over 50 ms, but in QEMU a short one now
+# and then is not the shell's: the main thread sleeps in poll() with its 5 ms
+# timer due and is woken late (seen at 60 and 160 ms with no CPU time, run
+# queue time or page fault for the whole stall).  Waiting for this stick costs
+# far more: before #95 the worst stall was 4.3 s and they added up to seconds.
+STALL_WORST_MS = 250
+STALL_TOTAL_MS = 500
+
 
 class FakeSyncServer:
     """Enough of spec/02-sync-protocol.md to give carreld real work per round."""
@@ -1848,7 +1856,7 @@ def scenario_typing_slow_disk(image: Path, out: Path, timeout: float) -> None:
         raise BootError(f"expected two finished sync rounds, saw {synced}")
     if typed != sentences:
         raise BootError(f"expected {sentences} typed sentences on disk, found {typed}")
-    if stalls:
+    if max(stalls, default=0) > STALL_WORST_MS or sum(stalls) > STALL_TOTAL_MS:
         raise BootError(f"the main loop stalled while typing: {stalls}")
     usb.unlink(missing_ok=True)
     print("typing-slow-disk: PASS", flush=True)
