@@ -1,0 +1,77 @@
+#!/bin/sh
+# Unload Broadcom's `wl` driver before suspend and reload it on resume.
+#
+# On 2013–2017 MacBook Airs (BCM4360), leaving `wl` loaded across S3 suspend
+# frequently leaves Wi-Fi unable to scan or stuck in a bad ACPI power state
+# after resume.  This hook is a complete no-op when `wl` is not loaded.
+set -eu
+
+state_dir="/run/carrel"
+marker="$state_dir/broadcom-wl-suspend-rfkill"
+
+wlan_is_blocked() {
+    found=0
+    for dir in /sys/class/rfkill/rfkill*; do
+        [ -r "$dir/type" ] && [ -r "$dir/soft" ] || continue
+        [ "$(cat "$dir/type" 2>/dev/null || true)" = "wlan" ] || continue
+        found=1
+        if [ "$(cat "$dir/soft" 2>/dev/null || echo 1)" != "1" ]; then
+            return 1
+        fi
+    done
+    [ "$found" -eq 1 ]
+}
+
+case "${1:-}" in
+    pre)
+        [ -d /sys/module/wl ] || exit 0
+        mkdir -p "$state_dir"
+        if wlan_is_blocked; then
+            printf '1\n' >"$marker"
+        else
+            printf '0\n' >"$marker"
+        fi
+        /usr/sbin/modprobe -r wl || true
+        ;;
+    post)
+        [ -f "$marker" ] || exit 0
+        was_blocked="$(cat "$marker" 2>/dev/null || echo 1)"
+        rm -f "$marker"
+
+        /usr/sbin/modprobe wl || true
+
+        # Re-probe any PCI device pinned to `wl` if it did not auto-bind.
+        for sysdev in /sys/bus/pci/devices/*; do
+            [ -r "$sysdev/driver_override" ] || continue
+            [ "$(cat "$sysdev/driver_override" 2>/dev/null || true)" = "wl" ] || continue
+            if [ ! -L "$sysdev/driver" ] && [ -w /sys/bus/pci/drivers_probe ]; then
+                printf '%s\n' "$(basename "$sysdev")" >/sys/bus/pci/drivers_probe || true
+            fi
+        done
+
+        # Wait briefly for `wl` to register its rfkill switch, then restore the
+        # pre-suspend soft-block state (Carrel rule 2: radio stays off unless
+        # the user opened Wi-Fi/sync).
+        i=0
+        while [ "$i" -lt 20 ]; do
+            for dir in /sys/class/rfkill/rfkill*; do
+                [ -r "$dir/type" ] || continue
+                if [ "$(cat "$dir/type" 2>/dev/null || true)" = "wlan" ]; then
+                    i=20
+                    break
+                fi
+            done
+            [ "$i" -lt 20 ] || break
+            sleep 0.1
+            i=$((i + 1))
+        done
+
+        if command -v rfkill >/dev/null 2>&1; then
+            if [ "$was_blocked" = "1" ]; then
+                rfkill block wifi || true
+            else
+                rfkill unblock wifi || true
+            fi
+        fi
+        ;;
+esac

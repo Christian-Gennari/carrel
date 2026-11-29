@@ -7,36 +7,63 @@
 # pinned; update both together.
 set -eu
 
-[ "${1:-}" = "final" ] || exit 0
+phase="${1:-}"
+[ "$phase" = "build" ] || [ "$phase" = "final" ] || exit 0
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+# Single pinned kernel manifest shared between the final kernel image and the
+# build-overlay headers used to compile Broadcom's `wl.ko`.
+# shellcheck source=image/kernel.env
+. "$SRCDIR/image/kernel.env"
+
+if [ "$phase" = "build" ]; then
+    fetch_and_stage() {
+        name=$1
+        url=$2
+        sha256=$3
+        curl -fsSL "$url" -o "$tmp/$name.deb"
+        echo "$sha256  $tmp/$name.deb" | sha256sum -c -
+        install -m 0644 "$tmp/$name.deb" "$BUILDROOT/root/$name.deb"
+    }
+
+    fetch_and_stage linux-headers-common "$KERNEL_HEADERS_COMMON_URL" "$KERNEL_HEADERS_COMMON_SHA256"
+    fetch_and_stage linux-kbuild         "$KERNEL_KBUILD_URL"         "$KERNEL_KBUILD_SHA256"
+    fetch_and_stage linux-headers-arch   "$KERNEL_HEADERS_ARCH_URL"   "$KERNEL_HEADERS_ARCH_SHA256"
+
+    mkosi-chroot dpkg -i \
+        /root/linux-headers-common.deb \
+        /root/linux-kbuild.deb \
+        /root/linux-headers-arch.deb
+
+    rm -f \
+        "$BUILDROOT/root/linux-headers-common.deb" \
+        "$BUILDROOT/root/linux-kbuild.deb" \
+        "$BUILDROOT/root/linux-headers-arch.deb"
+
+    if [ ! -f "$BUILDROOT/usr/lib/modules/$KERNEL_VERSION/build/Makefile" ] && \
+       [ ! -f "$BUILDROOT/lib/modules/$KERNEL_VERSION/build/Makefile" ]; then
+        echo "mkosi.prepare: kernel headers for $KERNEL_VERSION were not installed" >&2
+        exit 1
+    fi
+    exit 0
+fi
 
 version=0.15.1
 sha256=a6d077d0a95eed5a2eba715b2dae06be954f624ccbf85758a03f389ded33118c
 url="https://github.com/typst/typst/releases/download/v${version}/typst-x86_64-unknown-linux-musl.tar.xz"
 
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
-
-# The kernel is pinned to 6.12.116+deb13-amd64, the kernel that 0.1.0 and
-# 0.2.0 devices carry on their ESP.  Their update code installs only the
-# root, verity hash, signature and boot entry, so a 0.2.2 payload whose entry
-# names a different kernel would never appear in systemd-boot on those
-# devices.  Debian's mirror only keeps the newest 6.12.x, so fetch the signed
-# package from snapshot.debian.org; version and checksum are pinned here.
-kernel_version=6.12.116+deb13-amd64
-kernel_deb_version=6.12.116-1
-kernel_sha256=0cee1131391727e0974245f197cfb22f3d8715ac2428574b290aaf16ff6eda1c
-kernel_url="https://snapshot.debian.org/archive/debian-security/20261108T202647Z/pool/updates/main/l/linux-signed-amd64/linux-image-${kernel_version}_${kernel_deb_version}_amd64.deb"
-
-curl -fsSL "$kernel_url" -o "$tmp/linux-image.deb"
-echo "$kernel_sha256  $tmp/linux-image.deb" | sha256sum -c -
+curl -fsSL "$KERNEL_IMAGE_URL" -o "$tmp/linux-image.deb"
+echo "$KERNEL_IMAGE_SHA256  $tmp/linux-image.deb" | sha256sum -c -
 # mkosi-chroot mounts a private /tmp, so put the package in the image's /root
 # (not a mount) where dpkg can see it.
 install -m 0644 "$tmp/linux-image.deb" "$BUILDROOT/root/linux-image.deb"
 mkosi-chroot dpkg -i /root/linux-image.deb
 rm -f "$BUILDROOT/root/linux-image.deb"
-if [ ! -f "$BUILDROOT/boot/vmlinuz-$kernel_version" ] || \
-   [ ! -d "$BUILDROOT/usr/lib/modules/$kernel_version" ]; then
-    echo "mkosi.prepare: the pinned $kernel_version kernel was not installed" >&2
+if [ ! -f "$BUILDROOT/boot/vmlinuz-$KERNEL_VERSION" ] || \
+   [ ! -d "$BUILDROOT/usr/lib/modules/$KERNEL_VERSION" ]; then
+    echo "mkosi.prepare: the pinned $KERNEL_VERSION kernel was not installed" >&2
     exit 1
 fi
 

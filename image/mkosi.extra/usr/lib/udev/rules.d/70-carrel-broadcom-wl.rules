@@ -1,0 +1,17 @@
+# Device-scoped Broadcom STA (`wl`) binding and Apple hardware triggers.
+#
+# Runs before 80-drivers.rules so setting ATTR{driver_override}="wl" stops
+# bcma, b43, ssb, and brcmsmac from claiming the matched Broadcom PCI device
+# without blacklisting those open-source drivers globally.  Devices handled
+# by brcmfmac (such as BCM43602, 14e4:43ba) are intentionally not matched.
+#
+# Matched PCI IDs are the exact Broadcom STA (`wl` 6.30.223.271) device list:
+# BCM4311/4312/4313/4321/4322/4331/4352/4360/43142/43224/43225/43227/43228.
+ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x14e4", \
+    ATTR{device}=="0x4311|0x4312|0x4313|0x4315|0x4328|0x4329|0x432a|0x432b|0x432c|0x432d|0x4331|0x4353|0x4357|0x4358|0x4359|0x4365|0x43a0|0x4727", \
+    ATTR{driver_override}="wl", \
+    RUN+="/usr/lib/carrel/broadcom-wl-bind %k"
+
+# Start Apple fan control only once the applesmc platform device has bound.
+ACTION=="add", SUBSYSTEM=="platform", DRIVER=="applesmc", \
+    TAG+="systemd", ENV{SYSTEMD_WANTS}+="mbpfan.service"

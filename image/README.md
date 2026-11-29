@@ -33,7 +33,7 @@ systemd-repart creates the table from `mkosi.repart/`:
 | data | ≥ 2 GiB | ext4 | grows to fill the disk |
 
 The two root slots are labelled `carrel-root-<version>`
-(`carrel-root-0.2.5` and `carrel-root-0` in a fresh image). The version in the
+(`carrel-root-0.2.6` and `carrel-root-0` in a fresh image). The version in the
 label is what systemd-sysupdate compares; both slots deliberately share the
 same label prefix so sysupdate can pick the older one. The data and hash
 partition UUIDs are fixed (`1111…`/`2222…` for roots, `5555…`/`6666…` for
@@ -261,10 +261,47 @@ the kernel version, not the release version, so `carreld update` and
 asserts on a wildcard followed by a slash in `MatchPattern`). The kernel pass
 runs before the root/entry pass. 0.3.0 and later entries (and the GRUB menu)
 name `/carrel/<kernel-version>/initrd`; every release before 0.3.0 (0.2.2,
-0.2.3, 0.2.4, 0.2.5) keeps the shared `/carrel/initrd` because a 0.1.0/0.2.0
+0.2.3, 0.2.4, 0.2.5, 0.2.6) keeps the shared `/carrel/initrd` because a 0.1.0/0.2.0
 device cannot install a new initrd and updates straight to the newest release.
 0.2.1 shipped 6.12.117 without the kernel transfer, so it cannot boot a 0.2.2
 payload and stays on 0.2.1 safely.
+
+`image/kernel.env` is the single pinned kernel manifest sourced by both
+`image/mkosi.prepare` (final kernel + build-overlay headers) and
+`image/mkosi.build.chroot`.
+
+## Broadcom Wi-Fi & Intel MacBook Air support (experimental)
+
+The standard Carrel image includes build-time support for 2013–2017 Intel
+MacBook Airs with Broadcom BCM4360 (`14e4:43a0`) Wi-Fi without altering
+behaviour on ThinkPad/Dell hardware:
+
+- **Build-time module compilation (no DKMS on device):** `image/mkosi.conf`
+  enables Debian's `non-free` component only to install `broadcom-sta-source`
+  plus pinned kernel headers (`image/kernel.env`) and `gcc-14` in mkosi's
+  ephemeral build overlay (`BuildPackages=`). `image/mkosi.build.chroot`
+  compiles `wl.ko` against the exact shipped kernel, verifies its `vermagic`,
+  and copies only `wl.ko` plus Broadcom's copyright/README notices into the
+  final erofs root. No compilers, headers or DKMS enter the image.
+- **Device-scoped loading, no global open-driver blacklist:** `wl` declares a
+  wildcard PCI class modalias (`bc02sc80`), so `KernelModulesInitrdExclude=^wl\.ko$`
+  keeps `wl.ko` out of `kernel-modules.initrd` and `/etc/modprobe.d/carrel-broadcom-wl.conf`
+  blacklists `wl` from generic modalias autoloading once the root filesystem is
+  mounted. `/usr/lib/udev/rules.d/70-carrel-broadcom-wl.rules` matches only the
+  explicit `wl`-supported Broadcom PCI IDs (leaving `brcmfmac` devices and
+  Intel/Atheros/Realtek cards untouched), sets `driver_override=wl` on that PCI
+  slot only, and runs `/usr/lib/carrel/broadcom-wl-bind` to unbind any competing
+  driver (`bcma`/`b43`/`ssb`/`brcmsmac`), load `wl`, write a runtime
+  `/run/NetworkManager/conf.d/20-carrel-broadcom-wl.conf` (`wifi.powersave = 2`)
+  only on `wl` machines, and preserve Carrel's boot-time `rfkill` block.
+- **Suspend/resume & fan control:** `/usr/lib/systemd/system-sleep/50-carrel-broadcom-wl`
+  unloads/reloads `wl` around suspend (no-op if `wl` is not loaded) while
+  preserving `rfkill` state. `mbpfan` is disabled by `99-carrel.preset` and
+  started via udev only when `applesmc` binds on Apple hardware.
+- **Secure Boot:** The UEFI chain stays Debian-signed (`shim` → `systemd-boot`
+  → `vmlinuz`). `wl.ko` is unsigned and never loads on Intel/Atheros/Realtek
+  machines, so Secure Boot stays enforcing on PCs; 2013–2017 Intel Macs do not
+  implement UEFI Secure Boot.
 
 ## Release file
 
