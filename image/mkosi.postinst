@@ -31,6 +31,13 @@ do
 done
 rm -f "$BUILDROOT/etc/systemd/system/getty.target.wants/getty@tty1.service"
 
+# Mask mbpfan's unconditional `coretemp` modules-load.d drop-in so
+# systemd-modules-load.service does not fail in QEMU or on CPUs without
+# coretemp.  On Intel Macs, coretemp auto-loads via CPU modalias and
+# mbpfan.service's ExecStartPre ensures it is present before mbpfan starts.
+install -d -m 0755 "$BUILDROOT/etc/modules-load.d"
+ln -sfn /dev/null "$BUILDROOT/etc/modules-load.d/mbpfan.depend.conf"
+
 mkosi-chroot systemctl set-default graphical.target
 
 # Secure Boot chain (WP7c).  Stage Debian's signed binaries, unchanged, on the

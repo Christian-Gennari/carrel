@@ -1,0 +1,65 @@
+#!/bin/sh
+# Compile Broadcom STA (`wl.ko`) inside the mkosi build overlay against the
+# exact pinned kernel headers and install only the resulting module plus
+# Broadcom's required license/copyright files into $DESTDIR.
+set -eu
+
+# shellcheck source=image/kernel.env
+. "$SRCDIR/image/kernel.env"
+
+kbuild="/lib/modules/$KERNEL_VERSION/build"
+if [ ! -d "$kbuild" ]; then
+    kbuild="/usr/lib/modules/$KERNEL_VERSION/build"
+fi
+if [ ! -f "$kbuild/Makefile" ]; then
+    echo "mkosi.build.chroot: missing kernel build tree for $KERNEL_VERSION" >&2
+    exit 1
+fi
+
+src_archive="/usr/src/broadcom-sta.tar.xz"
+if [ ! -f "$src_archive" ]; then
+    echo "mkosi.build.chroot: $src_archive is missing" >&2
+    exit 1
+fi
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+tar -xJf "$src_archive" -C "$tmp"
+srcdir="$tmp/modules/broadcom-sta"
+if [ ! -f "$srcdir/Makefile" ]; then
+    echo "mkosi.build.chroot: unexpected archive layout in $src_archive" >&2
+    exit 1
+fi
+
+# Build against the pinned kernel tree (never the container host's `uname -r`).
+make -C "$srcdir" \
+    KVER="$KERNEL_VERSION" \
+    KBUILD_DIR="$kbuild" \
+    API=CFG80211
+
+if [ ! -f "$srcdir/wl.ko" ]; then
+    echo "mkosi.build.chroot: wl.ko was not produced" >&2
+    exit 1
+fi
+
+# Fail the build loudly if vermagic does not match the shipped kernel.
+vermagic="$(modinfo -F vermagic "$srcdir/wl.ko")"
+case "$vermagic" in
+    "$KERNEL_VERSION "*) ;;
+    *)
+        echo "mkosi.build.chroot: wl.ko vermagic '$vermagic' does not match $KERNEL_VERSION" >&2
+        exit 1
+        ;;
+esac
+
+install -D -m 0644 "$srcdir/wl.ko" \
+    "$DESTDIR/usr/lib/modules/$KERNEL_VERSION/updates/wl.ko"
+
+# Preserve Broadcom's proprietary license text and notices as required for
+# binary redistribution (Debian `non-free` copyright + upstream README.txt).
+install -d -m 0755 "$DESTDIR/usr/share/doc/broadcom-sta"
+install -m 0644 /usr/share/doc/broadcom-sta-source/copyright \
+    "$DESTDIR/usr/share/doc/broadcom-sta/copyright"
+install -m 0644 "$srcdir/README.txt" \
+    "$DESTDIR/usr/share/doc/broadcom-sta/README.txt"

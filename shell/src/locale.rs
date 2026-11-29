@@ -29,6 +29,7 @@ pub const KEYBOARDS: &[(&str, &str)] = &[
     ("pt", "Portuguese"),
     ("br", "Brazilian"),
     ("se", "Swedish"),
+    ("se(mac)", "Swedish (Mac)"),
     ("no", "Norwegian"),
     ("dk", "Danish"),
     ("pl", "Polish"),
@@ -78,24 +79,25 @@ pub fn cycle(list: &[&str], current: &str, delta: i32) -> String {
 
 /// The layout's name in the current language; an unknown code shows itself.
 pub fn keyboard_label(code: &str) -> &str {
-    const KEYS: [&str; 13] = [
-        "keyboard.us",
-        "keyboard.gb",
-        "keyboard.de",
-        "keyboard.fr",
-        "keyboard.es",
-        "keyboard.it",
-        "keyboard.pt",
-        "keyboard.br",
-        "keyboard.se",
-        "keyboard.no",
-        "keyboard.dk",
-        "keyboard.pl",
-        "keyboard.tr",
+    const KEYS: [(&str, &str); 14] = [
+        ("us", "keyboard.us"),
+        ("gb", "keyboard.gb"),
+        ("de", "keyboard.de"),
+        ("fr", "keyboard.fr"),
+        ("es", "keyboard.es"),
+        ("it", "keyboard.it"),
+        ("pt", "keyboard.pt"),
+        ("br", "keyboard.br"),
+        ("se", "keyboard.se"),
+        ("se(mac)", "keyboard.se_mac"),
+        ("no", "keyboard.no"),
+        ("dk", "keyboard.dk"),
+        ("pl", "keyboard.pl"),
+        ("tr", "keyboard.tr"),
     ];
     KEYS.into_iter()
-        .find(|key| key.strip_prefix("keyboard.") == Some(code))
-        .map(tr)
+        .find(|(layout, _)| *layout == code)
+        .map(|(_, key)| tr(key))
         .unwrap_or(code)
 }
 
@@ -134,11 +136,28 @@ pub fn parse_xkb_layout(raw: &str) -> Option<String> {
     }
 }
 
+/// Combine `XKB_DEFAULT_LAYOUT` and optional `XKB_DEFAULT_VARIANT` into the
+/// layout string stored in `settings.keyboard` (e.g. `"se"` + `Some("mac")` ->
+/// `"se(mac)"`).
+pub fn parse_xkb_session(layout: &str, variant: Option<&str>) -> Option<String> {
+    let base = parse_xkb_layout(layout)?;
+    let variant = variant
+        .and_then(|raw| raw.split(',').next())
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    match variant {
+        Some(variant) => Some(format!("{base}({variant})")),
+        None => Some(base),
+    }
+}
+
 /// The keyboard layout the running compositor started with, if set via
-/// `XKB_DEFAULT_LAYOUT` by `/usr/lib/carrel/session-env`.
+/// `XKB_DEFAULT_LAYOUT` (and `XKB_DEFAULT_VARIANT`) by
+/// `/usr/lib/carrel/session-env`.
 pub fn session_keyboard_from_env() -> Option<String> {
-    let raw = std::env::var("XKB_DEFAULT_LAYOUT").ok()?;
-    parse_xkb_layout(&raw)
+    let layout = std::env::var("XKB_DEFAULT_LAYOUT").ok()?;
+    let variant = std::env::var("XKB_DEFAULT_VARIANT").ok();
+    parse_xkb_session(&layout, variant.as_deref())
 }
 
 #[cfg(test)]
@@ -166,7 +185,9 @@ mod tests {
     fn keyboards_cycle_by_code_and_show_a_label() {
         assert_eq!(keyboard_cycle("us", 1), "gb");
         assert_eq!(keyboard_cycle("us", -1), "tr");
+        assert_eq!(keyboard_cycle("se", 1), "se(mac)");
         assert_eq!(keyboard_label("de"), "German");
+        assert_eq!(keyboard_label("se(mac)"), "Swedish (Mac)");
         assert_eq!(keyboard_label("xx"), "xx");
     }
 
@@ -177,5 +198,20 @@ mod tests {
         assert_eq!(parse_xkb_layout("de(nodeadkeys)").as_deref(), Some("de"));
         assert_eq!(parse_xkb_layout(""), None);
         assert_eq!(parse_xkb_layout("  "), None);
+    }
+
+    #[test]
+    fn parses_xkb_session_layout_and_variant() {
+        assert_eq!(parse_xkb_session("se", None).as_deref(), Some("se"));
+        assert_eq!(parse_xkb_session("se", Some("")).as_deref(), Some("se"));
+        assert_eq!(
+            parse_xkb_session("se", Some("mac")).as_deref(),
+            Some("se(mac)")
+        );
+        assert_eq!(
+            parse_xkb_session("se,us", Some("mac,")).as_deref(),
+            Some("se(mac)")
+        );
+        assert_eq!(parse_xkb_session("", Some("mac")), None);
     }
 }

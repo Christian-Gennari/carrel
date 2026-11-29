@@ -180,11 +180,17 @@ fn every_carrel_keyboard_layout_maps_to_xkb_and_vconsole() {
     for (code, _label) in KEYBOARDS {
         fs::write(&settings_file, format!(r#"{{"keyboard":"{code}"}}"#)).unwrap();
         let xkb = run_keyboard_helper(&settings_file, &missing_etc, "--xkb");
-        assert_eq!(xkb, format!("XKB_DEFAULT_LAYOUT={code}\n"));
+        let expected_xkb = if let Some((layout, rest)) = code.split_once('(') {
+            let variant = rest.trim_end_matches(')');
+            format!("XKB_DEFAULT_LAYOUT={layout}\nXKB_DEFAULT_VARIANT={variant}\n")
+        } else {
+            format!("XKB_DEFAULT_LAYOUT={code}\n")
+        };
+        assert_eq!(xkb, expected_xkb);
         let vconsole = run_keyboard_helper(&settings_file, &missing_etc, "--vconsole");
         let vconsole = vconsole.trim();
         assert!(!vconsole.is_empty(), "layout {code} has no vconsole keymap");
-        if *code == "se" {
+        if *code == "se" || *code == "se(mac)" {
             assert_eq!(vconsole, "se-latin1");
         }
         if *code == "gb" {

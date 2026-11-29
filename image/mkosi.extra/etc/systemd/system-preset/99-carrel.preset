@@ -26,3 +26,7 @@ disable systemd-sysupdate-reboot.timer
 # the default tty1 instance removes the getty.target.wants symlink.
 disable getty@tty1.service
 disable serial-getty@ttyS0.service
+
+# Apple MacBook fan control starts only via udev when `applesmc` binds
+# (70-carrel-broadcom-wl.rules), never at boot on non-Apple hardware.
+disable mbpfan.service

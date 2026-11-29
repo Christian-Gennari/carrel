@@ -1,0 +1,55 @@
+#!/bin/sh
+# Bind Broadcom's `wl` driver to a single matched Broadcom PCI device.
+#
+# Invoked by /usr/lib/udev/rules.d/70-carrel-broadcom-wl.rules on PCI `add`.
+# Never blacklists open-source drivers globally: it sets `driver_override=wl`
+# on this device only, unbinds any competing driver (e.g. bcma-pci-bridge) if
+# already attached, explicitly loads `wl`, and triggers PCI probe.
+set -eu
+
+dev="${1:-}"
+[ -n "$dev" ] || exit 0
+
+sysdev="/sys/bus/pci/devices/$dev"
+[ -d "$sysdev" ] || exit 0
+
+# Lock this PCI slot to `wl` so competing Broadcom drivers cannot claim it.
+if [ -w "$sysdev/driver_override" ]; then
+    printf '%s\n' wl >"$sysdev/driver_override" || true
+fi
+
+# If a competing driver (e.g. bcma-pci-bridge, b43-pci-bridge, ssb, brcmsmac)
+# already bound before udev ran, unbind it from this device only.
+if [ -L "$sysdev/driver" ]; then
+    current="$(basename "$(readlink "$sysdev/driver")")"
+    if [ "$current" != "wl" ] && [ -w "$sysdev/driver/unbind" ]; then
+        printf '%s\n' "$dev" >"$sysdev/driver/unbind" || true
+    fi
+fi
+
+# Explicit `modprobe wl` ignores `blacklist wl` in modprobe.d.
+/usr/sbin/modprobe wl || exit 0
+
+# If loading `wl` did not already bind the device during pci_register_driver,
+# ask the PCI bus to probe it now.
+if [ ! -L "$sysdev/driver" ] && [ -w /sys/bus/pci/drivers_probe ]; then
+    printf '%s\n' "$dev" >/sys/bus/pci/drivers_probe || true
+fi
+
+# Disable NetworkManager Wi-Fi power saving only when `wl` is actually bound
+# (`wl` can stall or drop links under NM powersave).  Written to /run so
+# Intel/Atheros/Realtek laptops keep their default power management untouched.
+mkdir -p /run/NetworkManager/conf.d
+cat >/run/NetworkManager/conf.d/20-carrel-broadcom-wl.conf <<'EOF'
+[connection]
+wifi.powersave = 2
+EOF
+if command -v nmcli >/dev/null 2>&1; then
+    nmcli general reload conf >/dev/null 2>&1 || true
+fi
+
+# Honour Carrel rule 2 (Wi-Fi radio blocked at boot): if carrel-rfkill.service
+# already ran before `wl` created its wlan rfkill switch, block it now.
+if command -v rfkill >/dev/null 2>&1; then
+    rfkill block wifi || true
+fi

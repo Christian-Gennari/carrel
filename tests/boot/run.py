@@ -809,6 +809,30 @@ def check_image(image: Path, update_dir: Path, out: Path) -> None:
            "installer still mentions USB stick or Try Carrel", failures)
     update_url = root_file("/usr/lib/carrel/update-url").read_text().strip()
     expect(update_url.startswith("http"), f"update URL is not a URL: {update_url!r}", failures)
+    wl_modules = list(root_file("/usr/lib/modules").glob("*/updates/wl.ko"))
+    expect(len(wl_modules) == 1, f"expected one wl.ko, found {wl_modules}", failures)
+    for path in (
+        "/usr/share/doc/broadcom-sta/copyright",
+        "/usr/share/doc/broadcom-sta/README.txt",
+        "/etc/modprobe.d/carrel-broadcom-wl.conf",
+        "/usr/lib/udev/rules.d/70-carrel-broadcom-wl.rules",
+        "/usr/lib/carrel/broadcom-wl-bind",
+        "/usr/lib/systemd/system-sleep/50-carrel-broadcom-wl",
+        "/etc/systemd/system/mbpfan.service.d/10-carrel-apple-only.conf",
+    ):
+        expect(root_file(path).exists(), f"image missing {path}", failures)
+    for wants in (
+        "/etc/systemd/system/sysinit.target.wants/mbpfan.service",
+        "/etc/systemd/system/multi-user.target.wants/mbpfan.service",
+    ):
+        expect(not root_file(wants).is_symlink() and not root_file(wants).exists(),
+               f"mbpfan.service must be udev-triggered only, not enabled at {wants}", failures)
+    modprobe_wl = root_file("/etc/modprobe.d/carrel-broadcom-wl.conf").read_text()
+    expect("blacklist wl" in modprobe_wl,
+           "image must blacklist wl from wildcard modalias autoload", failures)
+    for forbidden in ("/usr/bin/gcc", "/usr/bin/gcc-14", "/usr/sbin/dkms", "/usr/src/broadcom-sta.tar.xz"):
+        expect(not root_file(forbidden).exists(),
+               f"build-only file leaked into rootfs: {forbidden}", failures)
     expect(root_file("/usr/lib/systemd/import-pubring.gpg").stat().st_size > 100,
            "the update public keyring is empty", failures)
 
