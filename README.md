@@ -50,7 +50,8 @@ There is no browser to open and no desktop to arrange.
 Download the image from [carrel.nostos.page](https://carrel.nostos.page) or from
 [GitHub Releases](https://github.com/Christian-Gennari/carrel/releases).
 
-1. Download `carrel-<version>.img.xz`. Check it with the `.sha256` file; the
+1. Download `carrel-<version>.img.xz`, or `carrel-<version>-mac.img.xz` for an
+   Intel MacBook Air (see Hardware). Check it with the `.sha256` file; the
    `.asc` file is the release signature
    ([how to verify](image/README.md#verify-a-download)).
 2. Flash it to a USB stick or external drive (8 GB or more) with
@@ -73,13 +74,16 @@ or AMD graphics. Tested and supported first: ThinkPad X230, T430, X250, T450,
 T480 and T14 Gen 1, and Dell Latitude E7450. Other laptops with Intel graphics
 and Intel Wi-Fi should work. NVIDIA Optimus and Chromebooks are not supported.
 
-- **Intel MacBook Air (2013–2017, experimental):** Supported directly in the
-  standard Carrel image, which compiles Broadcom's proprietary `wl` driver (for
-  BCM4360 Wi-Fi) at build time and loads it only when a matching Broadcom card
-  is present, alongside udev-triggered `mbpfan` fan control. To boot from USB on
-  a Mac, hold **Option (⌥)** at power-on and pick **EFI Boot**. Caveat:
+- **Intel MacBook Air (2011–2017, experimental):** Use
+  `carrel-<version>-mac.img.xz`. The standard image stops at a black screen
+  after the boot menu on the 2011 13-inch model (MacBookAir4,2); the Mac image
+  starts through GRUB instead. The Mac image does not boot with Secure Boot on,
+  so do not use it on a PC. Both images have Broadcom's proprietary `wl` driver,
+  which loads only when a matching Broadcom Wi-Fi card is present, and `mbpfan`
+  fan control. To boot from USB on a Mac, hold **Option (⌥)** at power-on and
+  pick **EFI Boot**. Caveat:
   Broadcom's `wl` driver is a proprietary binary module, supports WPA2 (not
-  WPA3), and is unsigned — 2013–2017 MacBook Airs do not use UEFI Secure Boot,
+  WPA3), and is unsigned — 2011–2017 MacBook Airs do not use UEFI Secure Boot,
   while PCs with Intel/Atheros/Realtek Wi-Fi never load `wl` and keep Secure
   Boot enforcing.
 
@@ -101,7 +105,7 @@ the network goes off again. The protocol is in
 
 ## Status
 
-Carrel OS 0.2.6 is a preview release. The whole system is tested automatically
+Carrel OS 0.2.7 is a preview release. The whole system is tested automatically
 in QEMU: boot on UEFI, Secure Boot and BIOS, install to a blank disk, power
 cut, update with rollback, recovery menu, and the signed release image.
 Testing on real laptops starts with this release, so expect rough edges and

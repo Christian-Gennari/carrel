@@ -30,6 +30,11 @@ Scenarios (all run by `make test-boot`):
              Boot enforcing (shim -> Debian systemd-boot -> Debian kernel);
              assert the installer made Carrel the first UEFI boot entry
   update-secureboot  update + forced rollback on the Secure Boot install
+  mac        turn a copy of the image into the Mac image (image/mac.py) and, on
+             UEFI without Secure Boot, boot it unchanged, install it, roll back
+             a broken update and boot a good online update through its GRUB.
+             QEMU cannot imitate Apple's firmware.
+  release-mac  flash the Mac release .img.xz and choose Start Carrel on UEFI
   release    flash the release .img.xz onto a fresh, larger virtual external
              drive and choose Start Carrel on UEFI, UEFI Secure Boot and BIOS
   actions    walk the user-facing action inventory (spec/actions.md) via QMP
@@ -61,6 +66,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pefile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "image"))
+import mac as mac_image  # noqa: E402
 
 OVMF_CODE = "/usr/share/OVMF/OVMF_CODE_4M.fd"
 OVMF_VARS = "/usr/share/OVMF/OVMF_VARS_4M.fd"
@@ -1094,8 +1102,9 @@ def wait_installer(qemu: Qemu, marker: str, timeout: float = 600.0) -> None:
 
 
 def scenario_install(image: Path, out: Path, timeout: float,
-                     secure: bool = False) -> Path:
-    label = "install-secureboot" if secure else "install"
+                     secure: bool = False, mac: bool = False) -> Path:
+    label = ("install-mac" if mac
+             else "install-secureboot" if secure else "install")
     base = out / "test" / label
     base.mkdir(parents=True, exist_ok=True)
     source = qcow2_overlay(image, base / "usb.qcow2")
@@ -1120,17 +1129,22 @@ def scenario_install(image: Path, out: Path, timeout: float,
         installer_log = qemu.text()
         qemu.stop()
 
-    # The installer must have made Carrel the first UEFI boot entry.
     match = re.search(r"UEFI boot entry Carrel is first \(Boot([0-9A-Fa-f]{4})\)",
                       installer_log)
-    if not match:
-        raise BootError("the installer did not register a Carrel UEFI boot entry")
-    entry = match.group(1).upper()
-    if not re.search(rf"BootOrder: {entry}\b", installer_log):
-        raise BootError(f"Boot{entry} (Carrel) is not first in BootOrder")
-    if not re.search(rf"Boot{entry}\* Carrel.*\\EFI\\carrel\\shimx64\.efi",
-                     installer_log, re.IGNORECASE):
-        raise BootError("the Carrel boot entry does not point at shim")
+    if mac:
+        # An entry for shim would bypass the Mac image's GRUB.
+        if match or "Mac image; no UEFI boot entry" not in installer_log:
+            raise BootError("the Mac image changed the firmware boot entries")
+    else:
+        # The installer must have made Carrel the first UEFI boot entry.
+        if not match:
+            raise BootError("the installer did not register a Carrel UEFI boot entry")
+        entry = match.group(1).upper()
+        if not re.search(rf"BootOrder: {entry}\b", installer_log):
+            raise BootError(f"Boot{entry} (Carrel) is not first in BootOrder")
+        if not re.search(rf"Boot{entry}\* Carrel.*\\EFI\\carrel\\shimx64\.efi",
+                         installer_log, re.IGNORECASE):
+            raise BootError("the Carrel boot entry does not point at shim")
 
     parts = read_gpt(target)
     data = part_named(parts, "carrel-data")
@@ -1139,7 +1153,8 @@ def scenario_install(image: Path, out: Path, timeout: float,
 
     # Boot the installed disk without the USB stick, with the firmware
     # variables the installer wrote (so the Carrel entry is used).
-    installed = "installed-secureboot" if secure else "installed"
+    installed = ("installed-mac" if mac
+                 else "installed-secureboot" if secure else "installed")
     nvram = out / "test" / label / "OVMF_VARS.fd"
     with Qemu(installed, out, "uefi", [{"path": target, "format": "raw"}],
               secure=secure, vars_from=nvram) as qemu:
@@ -1147,8 +1162,9 @@ def scenario_install(image: Path, out: Path, timeout: float,
         runtime_check(qemu)
         qemu.type_text("The quiet morning")
         time.sleep(1.5)
-        qemu.screenshot(out / ("screenshot-install-secureboot.png" if secure
-                               else "screenshot-install.png"))
+        if mac and "BOOT_IMAGE=" not in qemu.text():
+            raise BootError("the installed Mac image did not boot through GRUB")
+        qemu.screenshot(out / f"screenshot-{label}.png")
         qemu.powerdown()
     print(f"{label}: PASS", flush=True)
     return target
@@ -1982,8 +1998,8 @@ def scenario_online_update(disk: Path, release_dir: Path, out: Path,
 
 
 def scenario_update(disk: Path, update_dir: Path, out: Path, timeout: float,
-                    mode: str, secure: bool = False) -> None:
-    label = "secureboot" if secure else mode
+                    mode: str, secure: bool = False, mac: bool = False) -> None:
+    label = "mac" if mac else "secureboot" if secure else mode
     overlay = qcow2_overlay(disk, out / "test" / f"update-{label}" / "disk.qcow2")
     with Qemu(f"update-{label}", out, mode,
               [{"path": overlay, "format": "qcow2"}], secure=secure) as qemu:
@@ -1999,7 +2015,7 @@ def scenario_update(disk: Path, update_dir: Path, out: Path, timeout: float,
             time.sleep(12)
             if attempt < 3:
                 qemu.reset()
-        if mode == "bios":
+        if mode == "bios" or mac:
             # GRUB decrements to 0 on the third B attempt; the *next* boot
             # sees 0 and selects A.
             qemu.reset()
@@ -2034,6 +2050,93 @@ def flash_release(archive: Path, out: Path) -> Path:
         if xz.wait() != 0:
             raise BootError(f"xz could not decompress {archive}")
     return usb
+
+
+def mac_editor_check(qemu: Qemu, shot: Path, timeout: float) -> None:
+    """Wait for the session of an unchanged Mac image.
+
+    It has no serial console, so only Carrel's own log lines reach the serial
+    port.  The screenshot check fails when the screen stays dark.
+    """
+    qemu.wait(r"CARREL-BOOT: slot a marked good", timeout)
+    time.sleep(8)
+    qemu.screenshot(shot)
+    if "Linux version" in qemu.text():
+        raise BootError(f"[{qemu.name}] the Mac image still uses the serial console")
+
+
+def scenario_mac(image: Path, update_dir: Path, release_dir: Path, out: Path,
+                 timeout: float, expect_version: str) -> None:
+    base = out / "test" / "mac"
+    base.mkdir(parents=True, exist_ok=True)
+    copy = base / "carrel-mac.img"
+    copy.unlink(missing_ok=True)
+    run("cp", "--sparse=always", image, copy)
+    mac_image.apply(copy)
+    esp = part_typed(read_gpt(copy), ESP_GUID)
+
+    failures: list[str] = []
+    with mounted(copy, esp, "vfat", root=out / "test") as boot:
+        expect(not pe_is_signed(boot / "EFI/BOOT/BOOTX64.EFI"),
+               "the Mac image's BOOTX64.EFI is not the standalone GRUB", failures)
+        expect((boot / "carrel/mac-image").is_file(),
+               "the Mac image has no marker", failures)
+        expect("ttyS0" not in (boot / "grub/grub.cfg").read_text(),
+               "the Mac GRUB menu uses the serial console", failures)
+    if failures:
+        raise BootError("; ".join(failures))
+
+    # The unchanged image.  The first disk is a decoy with the same marker but
+    # no menu: GRUB must use the partition it was started from.
+    decoy = base / "decoy.img"
+    decoy.unlink(missing_ok=True)
+    run("truncate", "-s", "64M", decoy)
+    run("mkfs.vfat", "-n", "CARREL-ESP", decoy, stdout=subprocess.DEVNULL)
+    run("mmd", "-i", decoy, "::/carrel")
+    marker = base / "mac-image"
+    marker.write_text("decoy\n")
+    run("mcopy", "-i", decoy, marker, "::/carrel/mac-image")
+    overlay = qcow2_overlay(copy, base / "boot.qcow2")
+    with Qemu("boot-mac", out, "uefi",
+              [{"path": decoy, "format": "raw"},
+               {"path": overlay, "format": "qcow2"}]) as qemu:
+        mac_editor_check(qemu, out / "screenshot-mac.png", timeout)
+        qemu.powerdown()
+    overlay.unlink()
+    print("boot-mac: PASS (unchanged image, decoy disk ignored)", flush=True)
+
+    # The other checks read kernel and systemd messages, so give this test
+    # copy its serial console back.
+    with mounted(copy, esp, "vfat", writable=True, root=out / "test") as boot:
+        cfg = boot / "grub/grub.cfg"
+        cfg.write_text(cfg.read_text().replace(
+            mac_image.MAC_CONSOLE, mac_image.SERIAL_CONSOLE))
+    installed = scenario_install(copy, out, timeout, mac=True)
+    stage_update(installed, update_dir, out)
+    scenario_update(installed, update_dir, out, timeout, "uefi", mac=True)
+    clear_update(installed, out)
+    scenario_online_update(installed, release_dir, out, timeout, expect_version)
+    copy.unlink()
+    print("mac: PASS", flush=True)
+
+
+def scenario_release_mac(archive: Path, out: Path, timeout: float) -> None:
+    """Start Carrel from the flashed, unchanged Mac release image."""
+    usb = flash_release(archive, out)
+    with Qemu("release-mac", out, "uefi", [],
+              usb={"path": usb, "format": "raw"}) as qemu:
+        wait_installer(qemu, "main menu", timeout)
+        time.sleep(2)
+        qemu.screenshot(out / "screenshot-release-mac-menu.png", light=False)
+        qemu.key("ret")
+        wait_installer(qemu, "start selected", 60)
+        mac_editor_check(qemu, out / "screenshot-release-mac.png", timeout)
+        qemu.powerdown()
+    data = part_named(read_gpt(usb), "carrel-data")
+    if data["size"] < 10 * 1024**3:
+        raise BootError("[release-mac] the data partition did not grow")
+    usb.unlink()
+    print("release-mac: PASS (flashed image, Start Carrel)", flush=True)
 
 
 def scenario_release(archive: Path, out: Path, timeout: float) -> None:
@@ -2380,13 +2483,15 @@ def main() -> int:
     parser.add_argument("--release-dir", type=Path,
                         help="directory with the signed online release")
     parser.add_argument("--release-image", type=Path,
-                        help="release .img.xz for the 'release' scenario")
+                        help="release .img.xz for the 'release' and "
+                             "'release-mac' scenarios")
     parser.add_argument("--scenario", default="all",
                         choices=("all", "checks", "uefi", "bios", "keyboard",
                                  "install", "recovery", "powercut", "shutdown-sync",
                                  "palette-power", "typing-slow-disk", "update",
                                  "online", "secureboot",
-                                 "update-secureboot", "release", "actions"))
+                                 "update-secureboot", "mac", "release",
+                                 "release-mac", "actions"))
     parser.add_argument("--swedish", action="store_true",
                         help="enable Swedish layout typing checks in the 'actions' scenario")
     parser.add_argument("--timeout", type=float, default=300.0,
@@ -2473,10 +2578,15 @@ def main() -> int:
             scenario_update(installed_sb, args.update_dir, args.out, args.timeout,
                             "uefi", secure=True)
             clear_update(installed_sb, args.out)
-        if args.scenario == "release":
+        if args.scenario in ("all", "mac"):
+            scenario_mac(args.image, args.update_dir, args.release_dir, args.out,
+                         args.timeout, args.expect_version)
+        if args.scenario in ("release", "release-mac"):
             if args.release_image is None or not args.release_image.is_file():
                 raise BootError("--release-image must name the release .img.xz")
-            scenario_release(args.release_image.resolve(), args.out, args.timeout)
+            scenario = (scenario_release_mac if args.scenario == "release-mac"
+                        else scenario_release)
+            scenario(args.release_image.resolve(), args.out, args.timeout)
     except BootError as exc:
         errors.append(str(exc))
         print(f"FAILED: {exc}", file=sys.stderr)

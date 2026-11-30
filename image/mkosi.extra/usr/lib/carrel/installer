@@ -35,6 +35,10 @@ fi
 
 log "external drive boot on /dev/$src_disk"
 
+# Read this before the copy: afterwards two disks have the same ESP UUID.
+mac_image=0
+[ -e /boot/carrel/mac-image ] && mac_image=1
+
 if [ -x /usr/lib/carrel/keyboard-layout ]; then
     /usr/lib/carrel/keyboard-layout --apply-vconsole 2>/dev/null || true
 fi
@@ -52,6 +56,13 @@ carrel_entries() {
 register_boot_entry() {
     local disk="/dev/$1" esp number new order rest
     [ -d /sys/firmware/efi ] || { log "BIOS boot; no UEFI boot entry"; return 0; }
+    # The Mac image (image/mac.py) starts through GRUB in EFI/BOOT/BOOTX64.EFI,
+    # which Apple firmware finds without a boot entry.  An entry for shim would
+    # bypass that GRUB.
+    if [ "$mac_image" = 1 ]; then
+        log "Mac image; no UEFI boot entry"
+        return 0
+    fi
     if ! mountpoint -q /sys/firmware/efi/efivars; then
         mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null || true
     fi

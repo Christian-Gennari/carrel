@@ -33,7 +33,7 @@ systemd-repart creates the table from `mkosi.repart/`:
 | data | ≥ 2 GiB | ext4 | grows to fill the disk |
 
 The two root slots are labelled `carrel-root-<version>`
-(`carrel-root-0.2.6` and `carrel-root-0` in a fresh image). The version in the
+(`carrel-root-0.2.7` and `carrel-root-0` in a fresh image). The version in the
 label is what systemd-sysupdate compares; both slots deliberately share the
 same label prefix so sysupdate can pick the older one. The data and hash
 partition UUIDs are fixed (`1111…`/`2222…` for roots, `5555…`/`6666…` for
@@ -261,7 +261,7 @@ the kernel version, not the release version, so `carreld update` and
 asserts on a wildcard followed by a slash in `MatchPattern`). The kernel pass
 runs before the root/entry pass. 0.3.0 and later entries (and the GRUB menu)
 name `/carrel/<kernel-version>/initrd`; every release before 0.3.0 (0.2.2,
-0.2.3, 0.2.4, 0.2.5, 0.2.6) keeps the shared `/carrel/initrd` because a 0.1.0/0.2.0
+0.2.3, 0.2.4, 0.2.5, 0.2.6, 0.2.7) keeps the shared `/carrel/initrd` because a 0.1.0/0.2.0
 device cannot install a new initrd and updates straight to the newest release.
 0.2.1 shipped 6.12.117 without the kernel transfer, so it cannot boot a 0.2.2
 payload and stays on 0.2.1 safely.
@@ -272,9 +272,10 @@ payload and stays on 0.2.1 safely.
 
 ## Broadcom Wi-Fi & Intel MacBook Air support (experimental)
 
-The standard Carrel image includes build-time support for 2013–2017 Intel
-MacBook Airs with Broadcom BCM4360 (`14e4:43a0`) Wi-Fi without altering
-behaviour on ThinkPad/Dell hardware:
+Both images include build-time support for the Broadcom Wi-Fi chips that `wl`
+supports, such as the BCM4360 (`14e4:43a0`) in 2013–2017 Intel MacBook Airs,
+without altering behaviour on ThinkPad/Dell hardware. The PCI IDs are in
+`70-carrel-broadcom-wl.rules`:
 
 - **Build-time module compilation (no DKMS on device):** `image/mkosi.conf`
   enables Debian's `non-free` component only to install `broadcom-sta-source`
@@ -303,6 +304,34 @@ behaviour on ThinkPad/Dell hardware:
   machines, so Secure Boot stays enforcing on PCs; 2013–2017 Intel Macs do not
   implement UEFI Secure Boot.
 
+## Mac image
+
+`image/mac.py IMAGE-COPY` turns a copy of the finished image into the Mac
+image. `make release` runs it on its working copy after the PC image is
+packed, so the PC image and its signed boot chain do not change. Only the ESP
+differs:
+
+- `EFI/BOOT/BOOTX64.EFI` is a standalone, unsigned GRUB built from Debian's
+  `grub-efi-amd64-bin`. It opens `/grub/grub.cfg` on the partition it was
+  started from (`$fw_path` in Debian's GRUB, `$cmdpath` upstream). It does not
+  start with a search, because a USB stick and the disk installed from it have
+  the same labels and files. It searches for the marker file, then the label,
+  only if neither variable is usable.
+- `grub/grub.cfg` is the BIOS A/B menu without the serial console. Updates,
+  boot counting and rollback use `grubenv`, as on BIOS. GRUB writes the boot
+  counter to the ESP through the firmware. As on BIOS, the menu names one
+  kernel directory, so it does not follow a kernel change in an update.
+- `carrel/mac-image` is the marker. With it, the installer does not write
+  firmware boot entries: the usual entry starts shim and would bypass GRUB.
+  Apple firmware finds `EFI/BOOT/BOOTX64.EFI` on the internal disk by itself.
+
+The Mac image does not boot with Secure Boot on. Online updates are the same
+files for both images; they never replace `BOOTX64.EFI` or `grub.cfg`.
+
+`tests/boot/run.py --scenario mac` (also part of `make test-boot`) checks the
+boot, install, rollback and online update on UEFI. QEMU does not have Apple's
+firmware, so also test each change to this path on a real Mac.
+
 ## Release file
 
 `make release` writes, next to the update payloads, `out/dist/`:
@@ -312,6 +341,7 @@ behaviour on ThinkPad/Dell hardware:
 | `carrel-<version>.img.xz` | The disk image for users to flash (xz-compressed raw image). |
 | `carrel-<version>.img.xz.sha256` | `sha256sum` line for the `.img.xz`. |
 | `carrel-<version>.img.xz.asc` | Detached, armoured GPG signature of the `.img.xz` by the release (update) key. |
+| `carrel-<version>-mac.img.xz` | The Mac image (see above), also with `.sha256` and `.asc`. |
 
 `<version>` is the `ImageVersion` the image was built with
 (`image/mkosi.conf`); the online update payloads in `out/release/` use the same
@@ -360,7 +390,8 @@ environment; users never need it.
 decompresses the file onto a fresh 16 GiB virtual external drive with `dd`,
 boots it in QEMU on UEFI, UEFI with Secure Boot enforcing and BIOS, chooses
 **Start Carrel**, reaches the editor and asserts that the data partition grew
-to fill the external drive.
+to fill the external drive. `--scenario release-mac` with
+`carrel-<version>-mac.img.xz` does the same on UEFI without Secure Boot.
 
 ## Recovery
 
