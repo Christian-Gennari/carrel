@@ -83,6 +83,8 @@ ROOT_GUID = "4f68bce3-e8cd-4db1-96e7-fbcaf984b709"
 LINUX_GUID = "0fc63daf-8483-4772-8e79-3d69d8477de4"
 VERITY_GUID = "2c7357ed-ebd2-46d9-aec1-23d437ec2bf5"
 VERITY_SIG_GUID = "41092b05-9fc8-4523-994f-2def0408b176"
+ESP_UUID = "44444444-4444-4444-8444-444444444444"
+DATA_UUID = "33333333-3333-4333-8333-333333333333"
 ROOT_A_UUID = "11111111-1111-4111-8111-111111111111"
 ROOT_B_UUID = "22222222-2222-4222-8222-222222222222"
 HASH_A_UUID = "55555555-5555-4555-8555-555555555555"
@@ -1101,8 +1103,30 @@ def wait_installer(qemu: Qemu, marker: str, timeout: float = 600.0) -> None:
     qemu.wait(rf"CARREL-INSTALLER: {re.escape(marker)}", timeout)
 
 
+def make_previous_install(previous: Path, target: Path) -> None:
+    """An internal disk that already has Carrel on it.
+
+    Its ESP and data partition keep the PARTUUIDs every Carrel disk has.  The
+    root slots get new ones, so the external drive's root is the one that
+    starts (on a real computer the root hash decides that).
+    """
+    run("cp", "--sparse=always", previous, target)
+    run("truncate", "-s", "16G", target)
+    keep = {ESP_UUID.upper(), DATA_UUID.upper()}
+    table = json.loads(subprocess.run(
+        [tool("sfdisk"), "-J", str(target)], check=True, capture_output=True,
+        text=True).stdout)["partitiontable"]
+    for part in table["partitions"]:
+        if part["uuid"].upper() not in keep:
+            number = re.search(r"(\d+)$", part["node"]).group(1)
+            run(tool("sfdisk"), "-q", "--part-uuid", target, number,
+                str(uuid.uuid4()), stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL)
+
+
 def scenario_install(image: Path, out: Path, timeout: float,
-                     secure: bool = False, mac: bool = False) -> Path:
+                     secure: bool = False, mac: bool = False,
+                     previous: Path | None = None) -> Path:
     label = ("install-mac" if mac
              else "install-secureboot" if secure else "install")
     base = out / "test" / label
@@ -1111,7 +1135,10 @@ def scenario_install(image: Path, out: Path, timeout: float,
     target = base / "disk.img"
     if target.exists():
         target.unlink()
-    run("qemu-img", "create", "-q", "-f", "raw", target, "16G")
+    if previous is None:
+        run("qemu-img", "create", "-q", "-f", "raw", target, "16G")
+    else:
+        make_previous_install(previous, target)
 
     with Qemu(label, out, "uefi", [{"path": target, "format": "raw"}],
               usb={"path": source, "format": "qcow2"}, secure=secure) as qemu:
@@ -1131,25 +1158,40 @@ def scenario_install(image: Path, out: Path, timeout: float,
 
     match = re.search(r"UEFI boot entry Carrel is first \(Boot([0-9A-Fa-f]{4})\)",
                       installer_log)
-    if mac:
-        # An entry for shim would bypass the Mac image's GRUB.
-        if match or "Mac image; no UEFI boot entry" not in installer_log:
-            raise BootError("the Mac image changed the firmware boot entries")
-    else:
-        # The installer must have made Carrel the first UEFI boot entry.
-        if not match:
-            raise BootError("the installer did not register a Carrel UEFI boot entry")
-        entry = match.group(1).upper()
-        if not re.search(rf"BootOrder: {entry}\b", installer_log):
-            raise BootError(f"Boot{entry} (Carrel) is not first in BootOrder")
-        if not re.search(rf"Boot{entry}\* Carrel.*\\EFI\\carrel\\shimx64\.efi",
-                         installer_log, re.IGNORECASE):
-            raise BootError("the Carrel boot entry does not point at shim")
+    # The installer must have made Carrel the first UEFI boot entry: shim on a
+    # PC, the standalone GRUB on the Mac image (Apple firmware otherwise starts
+    # the disk only from the Option menu).
+    if not match:
+        raise BootError("the installer did not register a Carrel UEFI boot entry")
+    entry = match.group(1).upper()
+    if not re.search(rf"BootOrder: {entry}\b", installer_log):
+        raise BootError(f"Boot{entry} (Carrel) is not first in BootOrder")
+    loader = r"\\EFI\\BOOT\\BOOTX64\.EFI" if mac else r"\\EFI\\carrel\\shimx64\.efi"
+    if not re.search(rf"Boot{entry}\* Carrel.*{loader}", installer_log, re.IGNORECASE):
+        raise BootError(f"the Carrel boot entry does not point at {loader}")
+
+    # The live system must use the external drive's ESP, also when the
+    # internal disk has an older Carrel with the same ESP PARTUUID.  Otherwise
+    # the old, mounted ESP is written back over the copy.
+    source = re.search(r"CARREL-INSTALLER: external drive boot on /dev/(\w+)", installer_log)
+    boot = re.search(r"CARREL-INSTALLER: boot is on /dev/(\w*), data is on /dev/(\w*)",
+                     installer_log)
+    if not source or not boot or boot.groups() != (source.group(1),) * 2:
+        raise BootError("the live system did not mount /boot and /data from the "
+                        "external drive")
 
     parts = read_gpt(target)
     data = part_named(parts, "carrel-data")
     if data["size"] < 10 * 1024**3:
         raise BootError(f"installer did not grow data: {data['size'] // 1024**3} GiB")
+    if mac:
+        with mounted(target, part_typed(parts, ESP_GUID), "vfat",
+                     root=out / "test") as boot:
+            env = (boot / "grub/grubenv").read_text(errors="replace")
+            if not (boot / "carrel/mac-image").is_file() \
+                    or mac_image.SERIAL_CONSOLE in (boot / "grub/grub.cfg").read_text() \
+                    or not re.search(r"^carrel_a_roothash=[0-9a-f]{64}$", env, re.M):
+                raise BootError("the installed Mac ESP is not the Mac image's ESP")
 
     # Boot the installed disk without the USB stick, with the firmware
     # variables the installer wrote (so the Carrel entry is used).
@@ -2111,7 +2153,9 @@ def scenario_mac(image: Path, update_dir: Path, release_dir: Path, out: Path,
         cfg = boot / "grub/grub.cfg"
         cfg.write_text(cfg.read_text().replace(
             mac_image.MAC_CONSOLE, mac_image.SERIAL_CONSOLE))
-    installed = scenario_install(copy, out, timeout, mac=True)
+    # Install over an older Carrel (the PC image, with its serial-console
+    # menu), as on the MacBook Air that showed "Invalid root digest".
+    installed = scenario_install(copy, out, timeout, mac=True, previous=image)
     stage_update(installed, update_dir, out)
     scenario_update(installed, update_dir, out, timeout, "uefi", mac=True)
     clear_update(installed, out)

@@ -321,9 +321,10 @@ differs:
   boot counting and rollback use `grubenv`, as on BIOS. GRUB writes the boot
   counter to the ESP through the firmware. As on BIOS, the menu names one
   kernel directory, so it does not follow a kernel change in an update.
-- `carrel/mac-image` is the marker. With it, the installer does not write
-  firmware boot entries: the usual entry starts shim and would bypass GRUB.
-  Apple firmware finds `EFI/BOOT/BOOTX64.EFI` on the internal disk by itself.
+- `carrel/mac-image` is the marker. With it, the installer's firmware boot
+  entry starts `\EFI\BOOT\BOOTX64.EFI` (this GRUB) instead of shim. Without
+  an entry, Apple firmware starts the installed disk only from the Option
+  menu.
 
 The Mac image does not boot with Secure Boot on. Online updates are the same
 files for both images; they never replace `BOOTX64.EFI` or `grub.cfg`.
@@ -417,9 +418,19 @@ writer to type `ERASE`, copies the external drive to the chosen internal disk
 with `dd`, grows the data partition with systemd-repart and reboots.
 When the computer booted in UEFI mode, the installer then makes Carrel the
 first UEFI boot entry with `efibootmgr` (an entry `Carrel` for
-`\EFI\carrel\shimx64.efi`, put first in `BootOrder`; an older Carrel entry is
-removed). Booting an internal disk is not removable, so the installer does not
-run again.
+`\EFI\carrel\shimx64.efi`, or `\EFI\BOOT\BOOTX64.EFI` on the Mac image, put
+first in `BootOrder`; an older Carrel entry is removed). Booting an internal
+disk is not removable, so the installer does not run again.
+
+Every Carrel disk has the same PARTUUIDs, so on a computer with an older
+Carrel on its internal disk the fstab links can name that disk's ESP and data
+partition. `carrel-boot-disk-generator` mounts `/boot` and `/data` from the
+disk that holds the running root instead, and `grow-data` grows only that
+disk. Before `dd`, the installer unmounts everything on the target (and stops
+if the root or `/data` is on it): a mounted old ESP would otherwise be written
+back over the copy, which left a Mac with the PC menu and an empty
+`roothash=`. A target smaller than the external drive is refused before
+anything is written.
 
 ## Boot test
 

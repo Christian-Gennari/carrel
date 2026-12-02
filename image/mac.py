@@ -13,8 +13,8 @@ Only the ESP changes:
   (which have the same labels) cannot be mixed up.
 * ``grub/grub.cfg`` is the A/B menu BIOS computers already use, without the
   serial console.  Updates and rollback go through ``grubenv`` as on BIOS.
-* ``carrel/mac-image`` marks the image: the installer then leaves the
-  firmware's boot entries alone, because its usual entry starts shim.
+* ``carrel/mac-image`` marks the image: the installer's firmware boot entry
+  then starts this GRUB, not shim.
 
 This GRUB is not signed, so the Mac image does not boot with Secure Boot on.
 """

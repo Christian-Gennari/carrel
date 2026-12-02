@@ -35,9 +35,45 @@ fi
 
 log "external drive boot on /dev/$src_disk"
 
-# Read this before the copy: afterwards two disks have the same ESP UUID.
+ESP_UUID=44444444-4444-4444-8444-444444444444
+
+# The partition of disk $1 with PARTUUID $2 (read from the GPT, not from udev
+# links: every Carrel disk has the same PARTUUIDs).
+part_with_uuid() {
+    local part
+    for part in $(lsblk -lnpo NAME,TYPE "/dev/$1" 2>/dev/null | awk '$2=="part"{print $1}'); do
+        if [ "$(blkid -p -o value -s PART_ENTRY_UUID "$part" 2>/dev/null)" = "$2" ]; then
+            echo "$part"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# The disk a mounted file system is on, or nothing.
+disk_of_mount() {
+    local src
+    src="$(findmnt -n -o SOURCE "$1" 2>/dev/null || true)"
+    [ -n "$src" ] || return 0
+    lsblk -srno NAME "$src" 2>/dev/null | tail -1 | tr -d ' '
+}
+
+# Read this from the external drive's own ESP.  /boot is normally that ESP
+# (carrel-boot-disk-generator), but check: an older Carrel on an internal disk
+# has the same ESP PARTUUID.
 mac_image=0
-[ -e /boot/carrel/mac-image ] && mac_image=1
+src_esp="$(part_with_uuid "$src_disk" "$ESP_UUID" || true)"
+if [ "$(disk_of_mount /boot)" = "$src_disk" ]; then
+    [ -e /boot/carrel/mac-image ] && mac_image=1
+elif [ -n "$src_esp" ]; then
+    esp_dir="$(mktemp -d)"
+    if mount -o ro -t vfat "$src_esp" "$esp_dir" 2>/dev/null; then
+        [ -e "$esp_dir/carrel/mac-image" ] && mac_image=1
+        umount "$esp_dir"
+    fi
+    rmdir "$esp_dir"
+fi
+log "boot is on /dev/$(disk_of_mount /boot), data is on /dev/$(disk_of_mount /data); mac_image=$mac_image"
 
 if [ -x /usr/lib/carrel/keyboard-layout ]; then
     /usr/lib/carrel/keyboard-layout --apply-vconsole 2>/dev/null || true
@@ -56,13 +92,12 @@ carrel_entries() {
 register_boot_entry() {
     local disk="/dev/$1" esp number new order rest
     [ -d /sys/firmware/efi ] || { log "BIOS boot; no UEFI boot entry"; return 0; }
-    # The Mac image (image/mac.py) starts through GRUB in EFI/BOOT/BOOTX64.EFI,
-    # which Apple firmware finds without a boot entry.  An entry for shim would
-    # bypass that GRUB.
-    if [ "$mac_image" = 1 ]; then
-        log "Mac image; no UEFI boot entry"
-        return 0
-    fi
+    # The Mac image (image/mac.py) starts through the standalone GRUB in
+    # EFI/BOOT/BOOTX64.EFI.  An entry for shim would bypass that GRUB, and
+    # without an entry Apple firmware starts the disk only from the Option
+    # menu.
+    local loader='\EFI\carrel\shimx64.efi'
+    [ "$mac_image" = 1 ] && loader='\EFI\BOOT\BOOTX64.EFI'
     if ! mountpoint -q /sys/firmware/efi/efivars; then
         mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null || true
     fi
@@ -70,8 +105,7 @@ register_boot_entry() {
     udevadm settle >/dev/null 2>&1 || true
     blockdev --rereadpt "$disk" >/dev/null 2>&1 || true
     udevadm settle >/dev/null 2>&1 || true
-    esp="$(lsblk -nlo PATH,PARTUUID "$disk" 2>/dev/null \
-        | awk 'tolower($2)=="44444444-4444-4444-8444-444444444444"{print $1; exit}')"
+    esp="$(part_with_uuid "${disk#/dev/}" "$ESP_UUID" || true)"
     if [ -z "$esp" ]; then
         log "no ESP found on $disk; no UEFI boot entry"
         return 0
@@ -84,7 +118,7 @@ register_boot_entry() {
         efibootmgr -q -b "$old" -B >/dev/null 2>&1 || true
     done
     if ! efibootmgr -q -c -d "$disk" -p "$number" -L Carrel \
-            -l '\EFI\carrel\shimx64.efi' >/dev/null 2>&1; then
+            -l "$loader" >/dev/null 2>&1; then
         log "efibootmgr could not create the Carrel entry"
         return 0
     fi
@@ -102,6 +136,29 @@ register_boot_entry() {
     fi
     efibootmgr -v 2>&1 | while read -r line; do log "efibootmgr: $line"; done
     log "UEFI boot entry Carrel is first (Boot${new:-????})"
+}
+
+# Unmount every file system on disk $1.  Fails when one stays mounted, and
+# without unmounting anything when the root or /data (with /var and /etc on
+# it) is on that disk.
+unmount_disk() {
+    local part mnt
+    if [ "$(disk_of_mount /)" = "$1" ] || [ "$(disk_of_mount /data)" = "$1" ]; then
+        log "/ or /data is on /dev/$1"
+        return 1
+    fi
+    sync
+    for part in $(lsblk -lnpo NAME "/dev/$1" 2>/dev/null); do
+        findmnt -rn -S "$part" -o TARGET 2>/dev/null | sort -r | while read -r mnt; do
+            log "unmounting $mnt ($part)"
+            umount "$mnt" 2>/dev/null || true
+        done
+        if findmnt -rn -S "$part" >/dev/null 2>&1; then
+            log "$part is still mounted"
+            return 1
+        fi
+    done
+    return 0
 }
 
 menu() {
@@ -162,6 +219,26 @@ while true; do
         continue
     fi
 
+    # dd copies the whole external drive, including its grown data partition.
+    src_bytes="$(lsblk -b -dno SIZE "/dev/$src_disk" 2>/dev/null || echo 0)"
+    if [ "$size_bytes" -lt "$src_bytes" ]; then
+        log "target smaller than the external drive"
+        whiptail --title "Install Carrel" --msgbox \
+            "/dev/$target ($((size_bytes / 1000000000)) GB) is smaller than the external drive ($((src_bytes / 1000000000)) GB). Carrel copies the whole external drive, so it cannot be installed on this disk. Nothing was changed." \
+            11 70
+        continue
+    fi
+
+    # Nothing on the target may stay mounted: the kernel would later write its
+    # cached data for the old file systems over the new copy.
+    if ! unmount_disk "$target"; then
+        log "target is in use"
+        whiptail --title "Install Carrel" --msgbox \
+            "/dev/$target is in use by the running system, so it cannot be erased. Start the computer from the external drive only, then try again. Nothing was changed." \
+            11 70
+        continue
+    fi
+
     log "erase prompt"
     answer="$(whiptail --title "Install Carrel" --inputbox \
         "This erases everything on /dev/$target, including other operating systems and files.
@@ -178,12 +255,25 @@ Type ERASE (in capitals) to continue." \
     log "installing /dev/$src_disk -> /dev/$target"
     whiptail --title "Installing Carrel" --infobox \
         "Writing Carrel to /dev/$target. Do not unplug the computer." 8 70
-    if ! dd if="/dev/$src_disk" of="/dev/$target" bs=4M conv=fsync status=none; then
+    # Write everything to the external drive first, and keep /boot read-only
+    # during the copy so the copied ESP is consistent.
+    sync
+    boot_ro=0
+    if [ "$(disk_of_mount /boot)" = "$src_disk" ] \
+            && mount -o remount,ro /boot 2>/dev/null; then
+        boot_ro=1
+    fi
+    if ! unmount_disk "$target" \
+            || ! dd if="/dev/$src_disk" of="/dev/$target" bs=4M conv=fsync status=none; then
+        [ "$boot_ro" = 1 ] && mount -o remount,rw /boot 2>/dev/null
         whiptail --title "Install Carrel" --msgbox \
-            "Writing to /dev/$target failed. Nothing was changed." 9 70
+            "Writing to /dev/$target failed. The disk may no longer start an operating system. Try the installation again." \
+            10 70
         log "dd failed"
         continue
     fi
+    [ "$boot_ro" = 1 ] && mount -o remount,rw /boot 2>/dev/null
+    blockdev --flushbufs "/dev/$target" 2>/dev/null || true
     sync
     log "image written; growing the data partition"
     /usr/lib/carrel/grow-data "/dev/$target" >>/dev/ttyS0 2>&1 || true

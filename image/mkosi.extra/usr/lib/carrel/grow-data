@@ -2,8 +2,9 @@
 # Grow the data partition to fill its disk.
 #
 # With an argument, operate on that whole disk (the installer passes the new
-# internal disk before rebooting).  Without one, find the disk that carries
-# /dev/disk/by-partlabel/carrel-data.
+# internal disk before rebooting).  Without one, use the disk that holds the
+# running root.  Every Carrel disk has the same partition labels and UUIDs, so
+# the by-partlabel link may name another Carrel disk in the same computer.
 set -eu
 
 log() {
@@ -13,15 +14,12 @@ log() {
 
 disk="${1:-}"
 if [ -z "$disk" ]; then
-    part="$(readlink -f /dev/disk/by-partlabel/carrel-data 2>/dev/null || true)"
-    if [ -z "$part" ]; then
-        # udev may not have created the by-partlabel link yet; ask blkid.
-        part="$(blkid -t PARTLABEL=carrel-data -o device 2>/dev/null | head -1 || true)"
-    fi
-    [ -n "$part" ] || exit 0
-    parent="$(lsblk -no PKNAME "$part" 2>/dev/null | head -1)"
+    root_src="$(findmnt -n -o SOURCE / 2>/dev/null || true)"
+    [ -n "$root_src" ] || exit 0
+    parent="$(lsblk -srno NAME "$root_src" 2>/dev/null | tail -1 | tr -d ' ' || true)"
     [ -n "$parent" ] || exit 0
     disk="/dev/$parent"
+    lsblk -nro PARTLABEL "$disk" 2>/dev/null | grep -qx carrel-data || exit 0
 fi
 
 [ -b "$disk" ] || exit 0
