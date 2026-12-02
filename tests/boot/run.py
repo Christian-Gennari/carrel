@@ -1185,11 +1185,14 @@ def scenario_install(image: Path, out: Path, timeout: float,
     if data["size"] < 10 * 1024**3:
         raise BootError(f"installer did not grow data: {data['size'] // 1024**3} GiB")
     if mac:
+        # The PC menu (which the older Carrel had) sets up the serial terminal;
+        # the Mac menu never does.  This test's copy has the serial console on
+        # the kernel command line only.
         with mounted(target, part_typed(parts, ESP_GUID), "vfat",
                      root=out / "test") as boot:
             env = (boot / "grub/grubenv").read_text(errors="replace")
             if not (boot / "carrel/mac-image").is_file() \
-                    or mac_image.SERIAL_CONSOLE in (boot / "grub/grub.cfg").read_text() \
+                    or "serial --unit" in (boot / "grub/grub.cfg").read_text() \
                     or not re.search(r"^carrel_a_roothash=[0-9a-f]{64}$", env, re.M):
                 raise BootError("the installed Mac ESP is not the Mac image's ESP")
 
