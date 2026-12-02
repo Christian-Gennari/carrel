@@ -15,9 +15,9 @@ log() {
 disk="${1:-}"
 if [ -z "$disk" ]; then
     root_src="$(findmnt -n -o SOURCE / 2>/dev/null || true)"
-    [ -n "$root_src" ] || exit 0
+    [ -n "$root_src" ] || { log "no root mount"; exit 0; }
     parent="$(lsblk -srno NAME "$root_src" 2>/dev/null | tail -1 | tr -d ' ' || true)"
-    [ -n "$parent" ] || exit 0
+    [ -n "$parent" ] || { log "no disk for $root_src"; exit 0; }
     disk="/dev/$parent"
     # This runs before udev has finished, so read the labels from the GPT.
     found=0
