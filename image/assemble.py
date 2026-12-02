@@ -311,6 +311,31 @@ def entry_conf(
 FIRST_PER_KERNEL_INITRD = (0, 3, 0)
 
 
+INITRD_EXTRA = Path(__file__).resolve().parent / "initrd-extra"
+
+
+def append_initrd_extra(initrd: Path) -> None:
+    """Append image/initrd-extra/ to mkosi's initrd as a second cpio archive.
+
+    The kernel unpacks concatenated archives in order, so these files are
+    added to (or replace) the ones in the default initrd.  mkosi 25 can only
+    change its default initrd by building a separate subimage.
+    """
+    if b"usr/lib/carrel/root-disk-match" in initrd.read_bytes()[-65536:]:
+        return  # already appended (assemble.py ran twice on this image)
+    names = sorted(
+        str(p.relative_to(INITRD_EXTRA)) for p in INITRD_EXTRA.rglob("*")
+    )
+    data = subprocess.run(
+        ["cpio", "--quiet", "-o", "-H", "newc", "-R", "0:0"],
+        input=("\n".join(names) + "\n").encode(), cwd=INITRD_EXTRA,
+        capture_output=True, check=True,
+    ).stdout
+    with initrd.open("ab") as f:
+        f.write(b"\0" * (-f.tell() % 4))
+        f.write(data)
+
+
 def uses_shared_initrd(version: str) -> bool:
     try:
         parts = tuple(int(part) for part in version.split(".")[:3])
@@ -490,6 +515,8 @@ def main() -> int:
         # unchanged-kernel update boot without downloading it again.
         shared_initrd = work / "initrd"
         esp.copy_out("/carrel/initrd", shared_initrd)
+        append_initrd_extra(shared_initrd)
+        esp.copy_in(shared_initrd, "/carrel/initrd")
         esp.copy_in(shared_initrd, f"/carrel/{kver}/initrd")
 
         # Drop what mkosi installed: its single-slot UKI, its loader entries

@@ -423,8 +423,13 @@ first in `BootOrder`; an older Carrel entry is removed). Booting an internal
 disk is not removable, so the installer does not run again.
 
 Every Carrel disk has the same PARTUUIDs, so on a computer with an older
-Carrel on its internal disk the fstab links can name that disk's ESP and data
-partition. `carrel-boot-disk-generator` mounts `/boot` and `/data` from the
+Carrel on its internal disk the PARTUUID links can name that disk's
+partitions. In the initrd, `61-carrel-root-disk.rules` (from
+`image/initrd-extra/`, which `assemble.py` appends to mkosi's initrd as a
+second cpio archive) removes the links of a disk whose verity hash partition
+does not give `roothash=`, so verity never gets the other disk's root or
+hash tree. In the running system the fstab links can still name the other
+disk's ESP and data partition. `carrel-boot-disk-generator` mounts `/boot` and `/data` from the
 disk that holds the running root instead, and `grow-data` grows only that
 disk. Before `dd`, the installer unmounts everything on the target (and stops
 if the root or `/data` is on it): a mounted old ESP would otherwise be written

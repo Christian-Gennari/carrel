@@ -1104,24 +1104,24 @@ def wait_installer(qemu: Qemu, marker: str, timeout: float = 600.0) -> None:
 
 
 def make_previous_install(previous: Path, target: Path) -> None:
-    """An internal disk that already has Carrel on it.
+    """An internal disk that already has another Carrel version on it.
 
-    Its ESP and data partition keep the PARTUUIDs every Carrel disk has.  The
-    root slots get new ones, so the external drive's root is the one that
-    starts (on a real computer the root hash decides that).
+    It keeps every PARTUUID (all Carrel disks share them), so the PARTUUID
+    links can name either disk.  Its verity trees get a different top-level
+    block, as another version's would: its root hashes no longer match the
+    external drive's roothash=.  The initrd must start the external drive's
+    root, and the live system must mount its /boot and /data.
     """
     run("cp", "--sparse=always", previous, target)
     run("truncate", "-s", "16G", target)
-    keep = {ESP_UUID.upper(), DATA_UUID.upper()}
-    table = json.loads(subprocess.run(
-        [tool("sfdisk"), "-J", str(target)], check=True, capture_output=True,
-        text=True).stdout)["partitiontable"]
-    for part in table["partitions"]:
-        if part["uuid"].upper() not in keep:
-            number = re.search(r"(\d+)$", part["node"]).group(1)
-            run(tool("sfdisk"), "-q", "--part-uuid", target, number,
-                str(uuid.uuid4()), stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL)
+    with target.open("r+b") as disk:
+        for part in read_gpt(target):
+            if part["uuid"] in (HASH_A_UUID, HASH_B_UUID):
+                # Block 0 is the verity superblock, block 1 the top level.
+                disk.seek(part["first"] * 512 + 4096)
+                byte = disk.read(1)
+                disk.seek(-1, 1)
+                disk.write(bytes([byte[0] ^ 0xFF]))
 
 
 def scenario_install(image: Path, out: Path, timeout: float,
