@@ -19,7 +19,14 @@ if [ -z "$disk" ]; then
     parent="$(lsblk -srno NAME "$root_src" 2>/dev/null | tail -1 | tr -d ' ' || true)"
     [ -n "$parent" ] || exit 0
     disk="/dev/$parent"
-    lsblk -nro PARTLABEL "$disk" 2>/dev/null | grep -qx carrel-data || exit 0
+    # This runs before udev has finished, so read the labels from the GPT.
+    found=0
+    for part in $(lsblk -lnpo NAME,TYPE "$disk" 2>/dev/null | awk '$2=="part"{print $1}'); do
+        if [ "$(blkid -p -o value -s PART_ENTRY_NAME "$part" 2>/dev/null)" = carrel-data ]; then
+            found=1
+        fi
+    done
+    [ "$found" = 1 ] || { log "no carrel-data partition on $disk"; exit 0; }
 fi
 
 [ -b "$disk" ] || exit 0
