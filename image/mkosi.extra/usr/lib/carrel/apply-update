@@ -72,7 +72,7 @@ if [ -n "$entry" ]; then
     # consumed.  Strip the suffix for loader.conf.
     id="$(basename "$entry")"
     id="${id%%+*}.conf"
-    printf 'default %s\ntimeout 2\neditor no\n' "$id" >/boot/loader/loader.conf
+    printf 'default %s\ntimeout menu-hidden\neditor no\n' "$id" >/boot/loader/loader.conf
     log "default is $id (boot counting)"
 fi
 

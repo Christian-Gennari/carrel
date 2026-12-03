@@ -396,7 +396,9 @@ to fill the external drive. `--scenario release-mac` with
 
 ## Recovery
 
-Holding a key at the systemd-boot/GRUB menu and choosing **Carrel recovery**
+Both boot menus are hidden so the device starts without a wait. Holding
+Space while systemd-boot starts, or pressing Esc in the first second of GRUB
+(Mac image and BIOS), shows the menu; choosing **Carrel recovery**
 boots `carrel-recovery.conf`, i.e. `systemd.unit=carrel-recovery.target`.
 `/usr/lib/carrel/recovery` is a whiptail menu with exactly four actions:
 
@@ -436,6 +438,18 @@ if the root or `/data` is on it): a mounted old ESP would otherwise be written
 back over the copy, which left a Mac with the PC menu and an empty
 `roothash=`. A target smaller than the external drive is refused before
 anything is written.
+
+## Start time
+
+`kernel-modules.initrd` holds only the modules that open the root, `/boot`
+and `/data` (`KernelModulesInitrdInclude=` in `mkosi.conf`): disk, USB and
+SD controllers, dm-verity, the file systems and their crypto. Graphics,
+sound, Wi-Fi and firmware load from the root after switch-root. The full set
+was ~140 MB compressed, which GRUB read through Apple's firmware and the
+kernel unpacked on every start; the boot test fails if a disk driver is
+missing or the file grows past 20 MB. The initrd also skips
+`systemd-fsck-root` for the erofs root (`image/initrd-extra/`), and both boot
+menus are hidden (see Recovery).
 
 ## Boot test
 

@@ -719,7 +719,26 @@ def check_image(image: Path, update_dir: Path, out: Path) -> None:
         expect("default carrel-a.conf" in loader, "loader.conf does not default to slot A",
                failures)
         expect("editor no" in loader, "loader.conf does not disable the editor", failures)
+        expect("timeout menu-hidden" in loader, "the systemd-boot menu is not hidden",
+               failures)
+        # The modules initrd holds only what opens the root, /boot and /data.
+        # A pattern that matches nothing leaves the disks unreachable.
+        for modules in boot.glob("carrel/*/kernel-modules.initrd"):
+            listing = subprocess.run(
+                f"zstd -dc '{modules}' | cpio -it --quiet", shell=True,
+                capture_output=True, text=True).stdout
+            for name in ("ahci", "nvme", "virtio_blk", "xhci-pci", "ehci-pci",
+                         "usb-storage", "uas", "sdhci-pci", "dm-verity", "erofs",
+                         "ext4", "vfat", "nls_cp437", "nls_iso8859-1"):
+                expect(re.search(rf"/{re.escape(name)}\.ko", listing) is not None,
+                       f"{modules.parent.name}/kernel-modules.initrd lacks {name}",
+                       failures)
+            expect("/firmware/iwlwifi" not in listing and "/drivers/gpu/" not in listing,
+                   "kernel-modules.initrd still carries Wi-Fi or graphics", failures)
+            expect(modules.stat().st_size < 20 * 1024 * 1024,
+                   f"kernel-modules.initrd is {modules.stat().st_size} bytes", failures)
         grub = (boot / "grub/grub.cfg").read_text()
+        expect("set timeout_style=hidden" in grub, "the GRUB menu is not hidden", failures)
         expect("Carrel recovery" in grub, "GRUB menu has no recovery entry", failures)
         expect("carrel_tries" in grub and "save_env --file /grub/grubenv" in grub,
                "GRUB menu has no boot counter", failures)
@@ -1327,7 +1346,7 @@ def scenario_recovery(disk: Path, out: Path, timeout: float) -> None:
     with mounted(disk, esp, "vfat", writable=True, root=out / "test") as boot:
         loader = boot / loader_path
         original = loader.read_text()
-        loader.write_text("default carrel-recovery.conf\ntimeout 2\neditor no\n")
+        loader.write_text("default carrel-recovery.conf\ntimeout menu-hidden\neditor no\n")
     failures: list[str] = []
     try:
         for fstype in filesystems:

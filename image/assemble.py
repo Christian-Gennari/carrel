@@ -394,7 +394,11 @@ def grub_cfg(kver: str, version: str) -> str:
         "fi\n"
     )
     return (
-        "set timeout=2\n"
+        # The menu stays hidden: Esc (or F4) in the first second shows it,
+        # as the systemd-boot menu shows when a key is held (timeout
+        # menu-hidden in loader.conf).
+        "set timeout_style=hidden\n"
+        "set timeout=1\n"
         "serial --unit=0 --speed=115200\n"
         "terminal_output serial console\n"
         "if [ -f /grub/grubenv ]; then\n"
@@ -558,7 +562,7 @@ def main() -> int:
             "/loader/entries/carrel-recovery.conf", work, "carrel-recovery.conf",
         )
         esp.write(
-            "default carrel-a.conf\ntimeout 2\neditor no\n", "/loader/loader.conf",
+            "default carrel-a.conf\ntimeout menu-hidden\neditor no\n", "/loader/loader.conf",
             work, "loader.conf",
         )
 

@@ -31,7 +31,7 @@ boot_previous() {
     fi
     if whiptail --title "Carrel recovery" --yesno \
         "Boot the previous system (slot $other) now?" 9 60; then
-        printf 'default carrel-%s.conf\ntimeout 2\neditor no\n' "$other" >/boot/loader/loader.conf
+        printf 'default carrel-%s.conf\ntimeout menu-hidden\neditor no\n' "$other" >/boot/loader/loader.conf
         if [ -f /boot/grub/grubenv ]; then
             grub-editenv /boot/grub/grubenv set \
                 "carrel_default=$other" carrel_tries=good
