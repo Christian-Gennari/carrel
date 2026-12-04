@@ -314,26 +314,128 @@ FIRST_PER_KERNEL_INITRD = (0, 3, 0)
 INITRD_EXTRA = Path(__file__).resolve().parent / "initrd-extra"
 
 
-def append_initrd_extra(initrd: Path) -> None:
-    """Append image/initrd-extra/ to mkosi's initrd as a second cpio archive.
+# Files of mkosi's default initrd that nothing before switch-root uses.  The
+# initrd only finds the root disk, opens dm-verity and mounts erofs; LVM,
+# btrfs, networking, Perl (debconf's), iconv modules and udev's hardware
+# database (vendor names, keyboard quirks) all work from the root.  Units and
+# links that name a removed file go with it.
+INITRD_DROP = re.compile(
+    r"^(?:"
+    r"usr/bin/perl[0-9.]*|usr/lib/x86_64-linux-gnu/perl-base(?:/.*)?|usr/share/perl5(?:/.*)?"
+    r"|usr/lib/x86_64-linux-gnu/gconv(?:/.*)?"
+    r"|usr/lib/udev/hwdb\.bin"
+    r"|usr/share/(?:man|info|lintian|bug|bash-completion|fish|menu)(?:/.*)?"
+    r"|usr/sbin/(?:lvm|dmeventd|lvmpolld|fsadm|lvmdump|blkdeactivate|lvm_import_vdo"
+    r"|lvresize_fs_helper)"
+    r"|usr/lib/x86_64-linux-gnu/(?:liblvm2cmd|libdevmapper-event)[^/]*"
+    r"|usr/lib/x86_64-linux-gnu/device-mapper(?:/.*)?"
+    r"|etc/lvm(?:/.*)?"
+    r"|usr/lib/udev/rules\.d/(?:56|69)-lvm\.rules"
+    r"|usr/lib/systemd/system/(?:lvm2-|dm-event|blk-availability)[^/]*"
+    r"|var/lib/systemd/deb-systemd-helper-[^/]+/.*(?:lvm2-|dm-event|blk-availability)[^/]*"
+    r"|usr/s?bin/(?:btrfs[^/]*|mkfs\.btrfs|fsck\.btrfs)"
+    r"|usr/bin/networkctl|etc/systemd/networkd\.conf"
+    r"|usr/lib/systemd/systemd-networkd[^/]*"
+    r"|usr/lib/systemd/system/systemd-networkd[^/]*"
+    r"|etc/systemd/system/[^/]+\.wants/systemd-networkd[^/]*"
+    r"|usr/lib/systemd/network/[^/]+\.network(?:\.example)?"
+    r")$"
+)
+CPIO_MAGIC = b"070701"
+# finalize_initrd() looks for this file to see that it already ran.
+INITRD_EXTRA_MARKER = b"usr/lib/carrel/root-disk-match"
 
-    The kernel unpacks concatenated archives in order, so these files are
-    added to (or replace) the ones in the default initrd.  mkosi 25 can only
-    change its default initrd by building a separate subimage.
+
+def cpio_entries(data: bytes):
+    """Yield (name, raw entry bytes, mode, file data, inode, nlink) of a newc cpio."""
+    pos = 0
+    while pos + 110 <= len(data):
+        header = data[pos:pos + 110]
+        if header[:6] != CPIO_MAGIC:
+            raise SystemExit(f"initrd: no cpio header at {pos}")
+        fields = [int(header[6 + 8 * i:14 + 8 * i], 16) for i in range(13)]
+        mode, filesize, namesize = fields[1], fields[6], fields[11]
+        name_end = pos + 110 + namesize
+        name = data[pos + 110:name_end - 1].decode()
+        data_start = name_end + (-name_end % 4)
+        data_end = data_start + filesize
+        end = data_end + (-data_end % 4)
+        yield name, data[pos:end], mode, data[data_start:data_end], fields[0], fields[4]
+        pos = end
+        if name == "TRAILER!!!":
+            return
+
+
+def slim_initrd_cpio(data: bytes) -> tuple[bytes, list[str]]:
+    """Drop INITRD_DROP and the symlinks into it from one newc archive."""
+    entries = list(cpio_entries(data))
+    dropped = set()
+    for name, *_ in entries:
+        if INITRD_DROP.match(name.removeprefix("./")):
+            dropped.add(name.removeprefix("./"))
+    # Links such as usr/sbin/lvcreate -> lvm, and links to removed units.
+    changed = True
+    while changed:
+        changed = False
+        for name, _, mode, body, _, _ in entries:
+            rel = name.removeprefix("./")
+            if rel in dropped or mode & 0o170000 != 0o120000:
+                continue
+            target = body.decode(errors="replace")
+            resolved = os.path.normpath(
+                target.lstrip("/") if target.startswith("/")
+                else os.path.join(os.path.dirname(rel), target))
+            if resolved in dropped:
+                dropped.add(rel)
+                changed = True
+    # newc stores a hard link's data once, with the last name of the group:
+    # a group must be dropped whole, or the names that stay would be empty.
+    groups: dict[int, set[bool]] = {}
+    for name, _, mode, _, ino, nlink in entries:
+        if nlink > 1 and mode & 0o170000 == 0o100000:
+            groups.setdefault(ino, set()).add(name.removeprefix("./") in dropped)
+    if any(len(kept) > 1 for kept in groups.values()):
+        raise SystemExit("initrd: a hard link group is only partly dropped")
+    out = b"".join(raw for name, raw, *_ in entries
+                   if name.removeprefix("./") not in dropped)
+    return out + b"\0" * (-len(out) % 512), sorted(dropped)
+
+
+def finalize_initrd(initrd: Path, microcode: Path | None) -> None:
+    """Make mkosi's shared initrd smaller, then put microcode in front of it.
+
+    mkosi 25 can only change its default initrd by building a separate
+    subimage, so the archive is edited here:
+      1. INITRD_DROP is removed and the rest recompressed (zstd -19).
+      2. image/initrd-extra/ is appended as an uncompressed cpio.  The kernel
+         unpacks concatenated archives in order.
+      3. mkosi's early-microcode cpio (uncompressed, kernel/x86/microcode/)
+         goes first: the kernel only loads microcode from the first archive,
+         and no boot entry named microcode.initrd.
     """
-    if b"usr/lib/carrel/root-disk-match" in initrd.read_bytes()[-65536:]:
-        return  # already appended (assemble.py ran twice on this image)
+    data = initrd.read_bytes()
+    if INITRD_EXTRA_MARKER in data[-65536:]:
+        return  # already done (assemble.py ran twice on this image)
+    archive = subprocess.run(["zstd", "-dc"], input=data, capture_output=True,
+                             check=True).stdout
+    slim, dropped = slim_initrd_cpio(archive)
+    print(f"assemble: initrd drops {len(dropped)} files", flush=True)
+    packed = subprocess.run(["zstd", "-q", "-19", "-T0", "-c"], input=slim,
+                            capture_output=True, check=True).stdout
     names = sorted(
         str(p.relative_to(INITRD_EXTRA)) for p in INITRD_EXTRA.rglob("*")
     )
-    data = subprocess.run(
+    extra = subprocess.run(
         ["cpio", "--quiet", "-o", "-H", "newc", "-R", "0:0"],
         input=("\n".join(names) + "\n").encode(), cwd=INITRD_EXTRA,
         capture_output=True, check=True,
     ).stdout
-    with initrd.open("ab") as f:
-        f.write(b"\0" * (-f.tell() % 4))
-        f.write(data)
+    head = microcode.read_bytes() if microcode is not None else b""
+    if head and not head.startswith(CPIO_MAGIC):
+        raise SystemExit("microcode.initrd is not an uncompressed cpio")
+    head += b"\0" * (-len(head) % 4)
+    packed += b"\0" * (-len(packed) % 4)
+    initrd.write_bytes(head + packed + extra)
 
 
 def uses_shared_initrd(version: str) -> bool:
@@ -519,7 +621,12 @@ def main() -> int:
         # unchanged-kernel update boot without downloading it again.
         shared_initrd = work / "initrd"
         esp.copy_out("/carrel/initrd", shared_initrd)
-        append_initrd_extra(shared_initrd)
+        microcode = None
+        if "microcode" in esp.mdir("/carrel"):
+            microcode = work / "microcode.initrd"
+            esp.copy_out("/carrel/microcode.initrd", microcode)
+            esp.remove("/carrel/microcode.initrd")
+        finalize_initrd(shared_initrd, microcode)
         esp.copy_in(shared_initrd, "/carrel/initrd")
         esp.copy_in(shared_initrd, f"/carrel/{kver}/initrd")
 

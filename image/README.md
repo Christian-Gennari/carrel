@@ -451,6 +451,24 @@ missing or the file grows past 20 MB. The initrd also skips
 `systemd-fsck-root` for the erofs root (`image/initrd-extra/`), and both boot
 menus are hidden (see Recovery).
 
+`assemble.py` (`finalize_initrd`) also edits mkosi's shared initrd, because
+mkosi 25 can only change its default initrd through a separate subimage:
+
+1. It removes what nothing before switch-root uses (`INITRD_DROP`: LVM,
+   btrfs tools, networkd, Perl, iconv modules, udev's hwdb, manuals) and the
+   links and units that name those files, then recompresses with zstd -19.
+   35 MB becomes about 19 MB.
+2. It appends `image/initrd-extra/` as an uncompressed cpio.
+3. It puts mkosi's early-microcode cpio in front. The kernel loads CPU
+   microcode only from the first archive, and before this no boot entry
+   named `microcode.initrd`, so the microcode in the image was never
+   applied. The unused `/carrel/microcode.initrd` is removed from the ESP.
+
+The root has no manuals, package docs (copyright files stay), system
+translations (the system runs in C.UTF-8; `carrel-shell` has its own),
+Chromium `.bdic` dictionaries or shell completions (`WithDocs=no` and
+`RemoveFiles=` in `mkosi.conf`).
+
 ## Boot test
 
 `make test-boot` runs `tests/boot/run.py` in QEMU (UEFI, UEFI with Secure

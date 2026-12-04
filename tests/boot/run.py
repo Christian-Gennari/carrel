@@ -721,6 +721,35 @@ def check_image(image: Path, update_dir: Path, out: Path) -> None:
         expect("editor no" in loader, "loader.conf does not disable the editor", failures)
         expect("timeout menu-hidden" in loader, "the systemd-boot menu is not hidden",
                failures)
+        # The shared initrd: early microcode first (uncompressed), then
+        # mkosi's initrd without LVM, Perl, btrfs and networkd, then
+        # image/initrd-extra/.
+        for initrd in [boot / "carrel/initrd", *boot.glob("carrel/*/initrd")]:
+            raw = initrd.read_bytes()
+            first = subprocess.run(["cpio", "-it", "--quiet"], input=raw,
+                                   capture_output=True).stdout.decode(errors="replace")
+            expect(raw.startswith(b"070701")
+                   and "kernel/x86/microcode/GenuineIntel.bin" in first
+                   and "kernel/x86/microcode/AuthenticAMD.bin" in first,
+                   f"{initrd.relative_to(boot)} does not start with microcode", failures)
+            # The zstd archive ends where the uncompressed initrd-extra cpio
+            # starts; zstd still prints what it decompressed.
+            packed = raw[raw.find(b"\x28\xb5\x2f\xfd"):]
+            archive = subprocess.run(["zstd", "-dc"], input=packed,
+                                     capture_output=True).stdout
+            listing = subprocess.run(["cpio", "-it", "--quiet"], input=archive,
+                                     capture_output=True).stdout.decode(errors="replace")
+            for name in ("usr/lib/systemd/systemd-veritysetup", "usr/bin/udevadm",
+                         "usr/lib/x86_64-linux-gnu/libcryptsetup.so.12"):
+                expect(name in listing, f"{initrd.relative_to(boot)} lacks {name}", failures)
+            for name in ("usr/sbin/lvm", "usr/bin/perl", "usr/bin/btrfs",
+                         "usr/lib/systemd/systemd-networkd", "usr/lib/udev/hwdb.bin"):
+                expect(name not in listing, f"{initrd.relative_to(boot)} still has {name}",
+                       failures)
+            expect(initrd.stat().st_size < 50 * 1024 * 1024,
+                   f"{initrd.relative_to(boot)} is {initrd.stat().st_size} bytes", failures)
+        expect(not (boot / "carrel/microcode.initrd").exists(),
+               "the ESP still has the unused microcode.initrd", failures)
         # The modules initrd holds only what opens the root, /boot and /data.
         # A pattern that matches nothing leaves the disks unreachable.
         for modules in boot.glob("carrel/*/kernel-modules.initrd"):
@@ -729,7 +758,7 @@ def check_image(image: Path, update_dir: Path, out: Path) -> None:
                 capture_output=True, text=True).stdout
             for name in ("ahci", "nvme", "virtio_blk", "xhci-pci", "ehci-pci",
                          "usb-storage", "uas", "sdhci-pci", "dm-verity", "erofs",
-                         "ext4", "vfat", "nls_cp437", "nls_iso8859-1"):
+                         "ext4", "vfat", "nls_cp437", "nls_iso8859-1", "autofs4"):
                 expect(re.search(rf"/{re.escape(name)}\.ko", listing) is not None,
                        f"{modules.parent.name}/kernel-modules.initrd lacks {name}",
                        failures)
@@ -850,6 +879,11 @@ def check_image(image: Path, update_dir: Path, out: Path) -> None:
         "/etc/systemd/system/mbpfan.service.d/10-carrel-apple-only.conf",
     ):
         expect(root_file(path).exists(), f"image missing {path}", failures)
+    expect(root_file("/usr/share/hunspell/en_US.dic").exists(),
+           "image missing the en_US spelling dictionary", failures)
+    for path in ("/usr/share/hunspell-bdic", "/usr/share/man/man1",
+                 "/usr/share/locale/de/LC_MESSAGES"):
+        expect(not root_file(path).exists(), f"image still has {path}", failures)
     for wants in (
         "/etc/systemd/system/sysinit.target.wants/mbpfan.service",
         "/etc/systemd/system/multi-user.target.wants/mbpfan.service",
@@ -1031,6 +1065,8 @@ def runtime_check(qemu: Qemu) -> None:
         expect("BOOT_IMAGE=" in text, "BIOS boot did not use GRUB", failures)
         expect("EFI stub" not in text, "BIOS boot unexpectedly used the EFI stub", failures)
 
+    expect("Failed to insert module" not in text,
+           "systemd could not load a kernel module", failures)
     expect(not re.search(r"getty@tty[1-6]\.service", text),
            "a getty started on tty1-6", failures)
     expect("serial-getty@" not in text, "a serial getty started", failures)
