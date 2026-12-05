@@ -118,6 +118,9 @@ pub struct Updater {
     sysupdate: PathBuf,
     systemctl: PathBuf,
     slot: Option<char>,
+    /// The running release (`IMAGE_VERSION` in os-release). A release that is
+    /// not newer is never offered.
+    running: Option<String>,
 }
 
 impl Updater {
@@ -141,12 +144,17 @@ impl Updater {
             .ok()
             .and_then(|value| value.chars().next())
             .or_else(current_slot);
+        let running = std::env::var("CARREL_RUNNING_VERSION")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(running_version);
         Self {
             dir,
             url,
             sysupdate,
             systemctl,
             slot,
+            running,
         }
     }
 
@@ -158,11 +166,30 @@ impl Updater {
         self
     }
 
+    /// The release URL, when the image has one.
+    pub fn url(&self) -> Option<&str> {
+        self.url.as_deref()
+    }
+
     pub fn status(&self) -> UpdateState {
-        fs::read_to_string(self.dir.join(STATUS_FILE))
+        let state: UpdateState = fs::read_to_string(self.dir.join(STATUS_FILE))
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // A release staged before this one was installed (or before a newer
+        // release replaced the one that was staged) is not an update.
+        match &state.version {
+            Some(version) if !self.is_newer(version) => UpdateState::none(),
+            _ => state,
+        }
+    }
+
+    /// True when `version` is newer than the running release, or when the
+    /// running release is not known.
+    fn is_newer(&self, version: &str) -> bool {
+        self.running
+            .as_deref()
+            .is_none_or(|running| compare_versions(version, running).is_gt())
     }
 
     fn write_status(&self, state: &UpdateState) -> Result<()> {
@@ -220,7 +247,12 @@ impl Updater {
             .find(|line| !line.is_empty())
             .unwrap_or_default()
             .to_owned();
-        if version.is_empty() {
+        if version.is_empty() || !self.is_newer(&version) {
+            // sysupdate compares with the staging directory, not with the
+            // running release, so it offers the newest release even when this
+            // device already runs it. Drop what was staged for an older one.
+            fs::remove_dir_all(&staged).with_context(|| format!("remove {}", staged.display()))?;
+            let _ = fs::remove_file(self.dir.join(READY_FILE));
             let none = UpdateState::none();
             self.write_status(&none)?;
             return Ok(none);
@@ -382,6 +414,46 @@ fn read_update_url() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// `IMAGE_VERSION` from os-release (mkosi writes it from `ImageVersion=`,
+/// and `make release` from the release version).
+fn running_version() -> Option<String> {
+    let text = fs::read_to_string("/usr/lib/os-release").ok()?;
+    text.lines().find_map(|line| {
+        let value = line.strip_prefix("IMAGE_VERSION=")?;
+        let value = value.trim().trim_matches('"').trim_matches('\'');
+        (!value.is_empty()).then(|| value.to_owned())
+    })
+}
+
+/// Compare release versions the way systemd-sysupdate orders them for
+/// Carrel's `0.2.7`-style versions: numeric parts as numbers, other parts as
+/// text, a missing part sorts first.
+pub fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
+    let split = |value: &str| -> Vec<String> {
+        value
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let (left, right) = (split(left), split(right));
+    for index in 0..left.len().max(right.len()) {
+        let order = match (left.get(index), right.get(index)) {
+            (Some(a), Some(b)) => match (a.parse::<u64>(), b.parse::<u64>()) {
+                (Ok(a), Ok(b)) => a.cmp(&b),
+                _ => a.cmp(b),
+            },
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (None, None) => std::cmp::Ordering::Equal,
+        };
+        if order.is_ne() {
+            return order;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
 fn current_slot() -> Option<char> {
     let cmdline = fs::read_to_string("/proc/cmdline").ok()?;
     cmdline
@@ -482,9 +554,86 @@ mod tests {
             sysupdate: PathBuf::from("/bin/false"),
             systemctl: PathBuf::from("/bin/false"),
             slot: Some('a'),
+            running: None,
         };
         updater.write_status(&UpdateState::ready("0.2.0")).unwrap();
         assert_eq!(updater.status(), UpdateState::ready("0.2.0"));
+    }
+
+    fn updater_running(temp: &TempDir, running: &str) -> Updater {
+        Updater {
+            dir: temp.path().join("update"),
+            url: None,
+            sysupdate: PathBuf::from("/bin/false"),
+            systemctl: PathBuf::from("/bin/false"),
+            slot: Some('a'),
+            running: Some(running.into()),
+        }
+    }
+
+    #[test]
+    fn versions_compare_by_number() {
+        use std::cmp::Ordering::*;
+        assert_eq!(compare_versions("0.2.7", "0.2.6"), Greater);
+        assert_eq!(compare_versions("0.2.6", "0.2.7"), Less);
+        assert_eq!(compare_versions("0.2.7", "0.2.7"), Equal);
+        assert_eq!(compare_versions("0.2.10", "0.2.9"), Greater);
+        assert_eq!(compare_versions("0.3.0", "0.2.99"), Greater);
+        assert_eq!(compare_versions("0.2.7.1", "0.2.7"), Greater);
+    }
+
+    #[test]
+    fn a_staged_release_that_is_not_newer_is_not_offered() {
+        let temp = TempDir::new().unwrap();
+        let updater = updater_running(&temp, "0.2.7");
+        for version in ["0.2.6", "0.2.7"] {
+            updater.write_status(&UpdateState::ready(version)).unwrap();
+            assert_eq!(updater.status(), UpdateState::none(), "{version}");
+            updater
+                .write_status(&UpdateState::available(version))
+                .unwrap();
+            assert_eq!(updater.status(), UpdateState::none(), "{version}");
+        }
+        updater.write_status(&UpdateState::ready("0.2.8")).unwrap();
+        assert_eq!(updater.status(), UpdateState::ready("0.2.8"));
+        updater.write_status(&UpdateState::downloading(40)).unwrap();
+        assert_eq!(updater.status(), UpdateState::downloading(40));
+    }
+
+    #[test]
+    fn apply_refuses_a_release_that_is_not_newer() {
+        let temp = TempDir::new().unwrap();
+        let updater = updater_running(&temp, "0.2.7");
+        let dir = temp.path().join("update");
+        fs::create_dir_all(dir.join("staged")).unwrap();
+        fs::write(dir.join(READY_FILE), "0.2.6\n").unwrap();
+        updater.write_status(&UpdateState::ready("0.2.6")).unwrap();
+        let error = updater.apply().unwrap_err().to_string();
+        assert!(error.contains("no update is ready"), "{error}");
+        assert!(!dir.join("payload").exists());
+    }
+
+    #[test]
+    fn the_running_release_is_not_staged_again() {
+        let temp = TempDir::new().unwrap();
+        let check = temp.path().join("sysupdate");
+        fs::write(&check, "#!/bin/sh\necho 0.2.7\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&check, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut updater = updater_running(&temp, "0.2.7");
+        updater.url = Some("https://example.invalid/".into());
+        updater.sysupdate = check;
+        let dir = temp.path().join("update");
+        let staged = dir.join("staged");
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(staged.join("carrel-root-0.2.6.raw"), b"old").unwrap();
+        fs::write(dir.join(READY_FILE), "0.2.6\n").unwrap();
+        updater.write_status(&UpdateState::ready("0.2.6")).unwrap();
+
+        assert_eq!(updater.check_and_stage().unwrap(), UpdateState::none());
+        assert!(!staged.exists());
+        assert!(!dir.join(READY_FILE).exists());
+        assert_eq!(updater.status(), UpdateState::none());
     }
 
     #[test]
@@ -496,6 +645,7 @@ mod tests {
             sysupdate: PathBuf::from("/bin/false"),
             systemctl: PathBuf::from("/bin/false"),
             slot: Some('a'),
+            running: None,
         };
         let error = updater.apply().unwrap_err().to_string();
         assert!(error.contains("no update is ready"), "{error}");
@@ -526,6 +676,7 @@ mod tests {
             sysupdate: PathBuf::from("/bin/false"),
             systemctl: script,
             slot: Some('a'),
+            running: None,
         };
         updater.write_status(&UpdateState::ready("0.2.0")).unwrap();
         updater.apply().unwrap();
