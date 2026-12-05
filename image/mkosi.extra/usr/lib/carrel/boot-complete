@@ -45,7 +45,7 @@ if systemctl list-units --state=failed --no-legend --plain 2>/dev/null | grep -q
     good="/boot/loader/entries/carrel-$other.conf"
     if [ -n "$counted" ] && [ "${tries:-1}" = "0" ] && [ -f "$good" ]; then
         rm -f "$counted"
-        printf 'default carrel-%s.conf\ntimeout 2\neditor no\n' "$other" >/boot/loader/loader.conf
+        printf 'default carrel-%s.conf\ntimeout menu-hidden\neditor no\n' "$other" >/boot/loader/loader.conf
         if [ -f /boot/grub/grubenv ]; then
             grub-editenv /boot/grub/grubenv set \
                 "carrel_default=$other" carrel_tries=good
@@ -68,7 +68,7 @@ if [ -d /sys/firmware/efi ] && [ -d /boot/loader/entries ]; then
         log "renamed $(basename "$counted") to $(basename "$good")"
     fi
     if [ -f "$good" ]; then
-        printf 'default carrel-%s.conf\ntimeout 2\neditor no\n' "$slot" >/boot/loader/loader.conf
+        printf 'default carrel-%s.conf\ntimeout menu-hidden\neditor no\n' "$slot" >/boot/loader/loader.conf
     fi
 fi
 

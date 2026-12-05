@@ -33,7 +33,7 @@ systemd-repart creates the table from `mkosi.repart/`:
 | data | ≥ 2 GiB | ext4 | grows to fill the disk |
 
 The two root slots are labelled `carrel-root-<version>`
-(`carrel-root-0.2.6` and `carrel-root-0` in a fresh image). The version in the
+(`carrel-root-0.2.7` and `carrel-root-0` in a fresh image). The version in the
 label is what systemd-sysupdate compares; both slots deliberately share the
 same label prefix so sysupdate can pick the older one. The data and hash
 partition UUIDs are fixed (`1111…`/`2222…` for roots, `5555…`/`6666…` for
@@ -261,7 +261,7 @@ the kernel version, not the release version, so `carreld update` and
 asserts on a wildcard followed by a slash in `MatchPattern`). The kernel pass
 runs before the root/entry pass. 0.3.0 and later entries (and the GRUB menu)
 name `/carrel/<kernel-version>/initrd`; every release before 0.3.0 (0.2.2,
-0.2.3, 0.2.4, 0.2.5, 0.2.6) keeps the shared `/carrel/initrd` because a 0.1.0/0.2.0
+0.2.3, 0.2.4, 0.2.5, 0.2.6, 0.2.7) keeps the shared `/carrel/initrd` because a 0.1.0/0.2.0
 device cannot install a new initrd and updates straight to the newest release.
 0.2.1 shipped 6.12.117 without the kernel transfer, so it cannot boot a 0.2.2
 payload and stays on 0.2.1 safely.
@@ -272,9 +272,10 @@ payload and stays on 0.2.1 safely.
 
 ## Broadcom Wi-Fi & Intel MacBook Air support (experimental)
 
-The standard Carrel image includes build-time support for 2013–2017 Intel
-MacBook Airs with Broadcom BCM4360 (`14e4:43a0`) Wi-Fi without altering
-behaviour on ThinkPad/Dell hardware:
+Both images include build-time support for the Broadcom Wi-Fi chips that `wl`
+supports, such as the BCM4360 (`14e4:43a0`) in 2013–2017 Intel MacBook Airs,
+without altering behaviour on ThinkPad/Dell hardware. The PCI IDs are in
+`70-carrel-broadcom-wl.rules`:
 
 - **Build-time module compilation (no DKMS on device):** `image/mkosi.conf`
   enables Debian's `non-free` component only to install `broadcom-sta-source`
@@ -303,6 +304,35 @@ behaviour on ThinkPad/Dell hardware:
   machines, so Secure Boot stays enforcing on PCs; 2013–2017 Intel Macs do not
   implement UEFI Secure Boot.
 
+## Mac image
+
+`image/mac.py IMAGE-COPY` turns a copy of the finished image into the Mac
+image. `make release` runs it on its working copy after the PC image is
+packed, so the PC image and its signed boot chain do not change. Only the ESP
+differs:
+
+- `EFI/BOOT/BOOTX64.EFI` is a standalone, unsigned GRUB built from Debian's
+  `grub-efi-amd64-bin`. It opens `/grub/grub.cfg` on the partition it was
+  started from (`$fw_path` in Debian's GRUB, `$cmdpath` upstream). It does not
+  start with a search, because a USB stick and the disk installed from it have
+  the same labels and files. It searches for the marker file, then the label,
+  only if neither variable is usable.
+- `grub/grub.cfg` is the BIOS A/B menu without the serial console. Updates,
+  boot counting and rollback use `grubenv`, as on BIOS. GRUB writes the boot
+  counter to the ESP through the firmware. As on BIOS, the menu names one
+  kernel directory, so it does not follow a kernel change in an update.
+- `carrel/mac-image` is the marker. With it, the installer's firmware boot
+  entry starts `\EFI\BOOT\BOOTX64.EFI` (this GRUB) instead of shim. Without
+  an entry, Apple firmware starts the installed disk only from the Option
+  menu.
+
+The Mac image does not boot with Secure Boot on. Online updates are the same
+files for both images; they never replace `BOOTX64.EFI` or `grub.cfg`.
+
+`tests/boot/run.py --scenario mac` (also part of `make test-boot`) checks the
+boot, install, rollback and online update on UEFI. QEMU does not have Apple's
+firmware, so also test each change to this path on a real Mac.
+
 ## Release file
 
 `make release` writes, next to the update payloads, `out/dist/`:
@@ -312,6 +342,7 @@ behaviour on ThinkPad/Dell hardware:
 | `carrel-<version>.img.xz` | The disk image for users to flash (xz-compressed raw image). |
 | `carrel-<version>.img.xz.sha256` | `sha256sum` line for the `.img.xz`. |
 | `carrel-<version>.img.xz.asc` | Detached, armoured GPG signature of the `.img.xz` by the release (update) key. |
+| `carrel-<version>-mac.img.xz` | The Mac image (see above), also with `.sha256` and `.asc`. |
 
 `<version>` is the `ImageVersion` the image was built with
 (`image/mkosi.conf`); the online update payloads in `out/release/` use the same
@@ -360,11 +391,14 @@ environment; users never need it.
 decompresses the file onto a fresh 16 GiB virtual external drive with `dd`,
 boots it in QEMU on UEFI, UEFI with Secure Boot enforcing and BIOS, chooses
 **Start Carrel**, reaches the editor and asserts that the data partition grew
-to fill the external drive.
+to fill the external drive. `--scenario release-mac` with
+`carrel-<version>-mac.img.xz` does the same on UEFI without Secure Boot.
 
 ## Recovery
 
-Holding a key at the systemd-boot/GRUB menu and choosing **Carrel recovery**
+Both boot menus are hidden so the device starts without a wait. Holding
+Space while systemd-boot starts, or pressing Esc in the first second of GRUB
+(Mac image and BIOS), shows the menu; choosing **Carrel recovery**
 boots `carrel-recovery.conf`, i.e. `systemd.unit=carrel-recovery.target`.
 `/usr/lib/carrel/recovery` is a whiptail menu with exactly four actions:
 
@@ -386,9 +420,54 @@ writer to type `ERASE`, copies the external drive to the chosen internal disk
 with `dd`, grows the data partition with systemd-repart and reboots.
 When the computer booted in UEFI mode, the installer then makes Carrel the
 first UEFI boot entry with `efibootmgr` (an entry `Carrel` for
-`\EFI\carrel\shimx64.efi`, put first in `BootOrder`; an older Carrel entry is
-removed). Booting an internal disk is not removable, so the installer does not
-run again.
+`\EFI\carrel\shimx64.efi`, or `\EFI\BOOT\BOOTX64.EFI` on the Mac image, put
+first in `BootOrder`; an older Carrel entry is removed). Booting an internal
+disk is not removable, so the installer does not run again.
+
+Every Carrel disk has the same PARTUUIDs, so on a computer with an older
+Carrel on its internal disk the PARTUUID links can name that disk's
+partitions. In the initrd, `61-carrel-root-disk.rules` (from
+`image/initrd-extra/`, which `assemble.py` appends to mkosi's initrd as a
+second cpio archive) removes the links of a disk whose verity hash partition
+does not give `roothash=`, so verity never gets the other disk's root or
+hash tree. In the running system the fstab links can still name the other
+disk's ESP and data partition. `carrel-boot-disk-generator` mounts `/boot` and `/data` from the
+disk that holds the running root instead, and `grow-data` grows only that
+disk. Before `dd`, the installer unmounts everything on the target (and stops
+if the root or `/data` is on it): a mounted old ESP would otherwise be written
+back over the copy, which left a Mac with the PC menu and an empty
+`roothash=`. A target smaller than the external drive is refused before
+anything is written.
+
+## Start time
+
+`kernel-modules.initrd` holds only the modules that open the root, `/boot`
+and `/data` (`KernelModulesInitrdInclude=` in `mkosi.conf`): disk, USB and
+SD controllers, dm-verity, the file systems and their crypto. Graphics,
+sound, Wi-Fi and firmware load from the root after switch-root. The full set
+was ~140 MB compressed, which GRUB read through Apple's firmware and the
+kernel unpacked on every start; the boot test fails if a disk driver is
+missing or the file grows past 20 MB. The initrd also skips
+`systemd-fsck-root` for the erofs root (`image/initrd-extra/`), and both boot
+menus are hidden (see Recovery).
+
+`assemble.py` (`finalize_initrd`) also edits mkosi's shared initrd, because
+mkosi 25 can only change its default initrd through a separate subimage:
+
+1. It removes what nothing before switch-root uses (`INITRD_DROP`: LVM,
+   btrfs tools, networkd, Perl, iconv modules, udev's hwdb, manuals) and the
+   links and units that name those files, then recompresses with zstd -19.
+   35 MB becomes about 19 MB.
+2. It appends `image/initrd-extra/` as an uncompressed cpio.
+3. It puts mkosi's early-microcode cpio in front. The kernel loads CPU
+   microcode only from the first archive, and before this no boot entry
+   named `microcode.initrd`, so the microcode in the image was never
+   applied. The unused `/carrel/microcode.initrd` is removed from the ESP.
+
+The root has no manuals, package docs (copyright files stay), system
+translations (the system runs in C.UTF-8; `carrel-shell` has its own),
+Chromium `.bdic` dictionaries or shell completions (`WithDocs=no` and
+`RemoveFiles=` in `mkosi.conf`).
 
 ## Boot test
 

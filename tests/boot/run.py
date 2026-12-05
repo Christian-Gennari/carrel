@@ -30,6 +30,11 @@ Scenarios (all run by `make test-boot`):
              Boot enforcing (shim -> Debian systemd-boot -> Debian kernel);
              assert the installer made Carrel the first UEFI boot entry
   update-secureboot  update + forced rollback on the Secure Boot install
+  mac        turn a copy of the image into the Mac image (image/mac.py) and, on
+             UEFI without Secure Boot, boot it unchanged, install it, roll back
+             a broken update and boot a good online update through its GRUB.
+             QEMU cannot imitate Apple's firmware.
+  release-mac  flash the Mac release .img.xz and choose Start Carrel on UEFI
   release    flash the release .img.xz onto a fresh, larger virtual external
              drive and choose Start Carrel on UEFI, UEFI Secure Boot and BIOS
   actions    walk the user-facing action inventory (spec/actions.md) via QMP
@@ -62,6 +67,9 @@ from pathlib import Path
 
 import pefile
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "image"))
+import mac as mac_image  # noqa: E402
+
 OVMF_CODE = "/usr/share/OVMF/OVMF_CODE_4M.fd"
 OVMF_VARS = "/usr/share/OVMF/OVMF_VARS_4M.fd"
 # Secure Boot enforcing, with the Microsoft keys (and so Debian's shim)
@@ -75,6 +83,8 @@ ROOT_GUID = "4f68bce3-e8cd-4db1-96e7-fbcaf984b709"
 LINUX_GUID = "0fc63daf-8483-4772-8e79-3d69d8477de4"
 VERITY_GUID = "2c7357ed-ebd2-46d9-aec1-23d437ec2bf5"
 VERITY_SIG_GUID = "41092b05-9fc8-4523-994f-2def0408b176"
+ESP_UUID = "44444444-4444-4444-8444-444444444444"
+DATA_UUID = "33333333-3333-4333-8333-333333333333"
 ROOT_A_UUID = "11111111-1111-4111-8111-111111111111"
 ROOT_B_UUID = "22222222-2222-4222-8222-222222222222"
 HASH_A_UUID = "55555555-5555-4555-8555-555555555555"
@@ -709,7 +719,55 @@ def check_image(image: Path, update_dir: Path, out: Path) -> None:
         expect("default carrel-a.conf" in loader, "loader.conf does not default to slot A",
                failures)
         expect("editor no" in loader, "loader.conf does not disable the editor", failures)
+        expect("timeout menu-hidden" in loader, "the systemd-boot menu is not hidden",
+               failures)
+        # The shared initrd: early microcode first (uncompressed), then
+        # mkosi's initrd without LVM, Perl, btrfs and networkd, then
+        # image/initrd-extra/.
+        for initrd in [boot / "carrel/initrd", *boot.glob("carrel/*/initrd")]:
+            raw = initrd.read_bytes()
+            first = subprocess.run(["cpio", "-it", "--quiet"], input=raw,
+                                   capture_output=True).stdout.decode(errors="replace")
+            expect(raw.startswith(b"070701")
+                   and "kernel/x86/microcode/GenuineIntel.bin" in first
+                   and "kernel/x86/microcode/AuthenticAMD.bin" in first,
+                   f"{initrd.relative_to(boot)} does not start with microcode", failures)
+            # The zstd archive ends where the uncompressed initrd-extra cpio
+            # starts; zstd still prints what it decompressed.
+            packed = raw[raw.find(b"\x28\xb5\x2f\xfd"):]
+            archive = subprocess.run(["zstd", "-dc"], input=packed,
+                                     capture_output=True).stdout
+            listing = subprocess.run(["cpio", "-it", "--quiet"], input=archive,
+                                     capture_output=True).stdout.decode(errors="replace")
+            for name in ("usr/lib/systemd/systemd-veritysetup", "usr/bin/udevadm",
+                         "usr/lib/x86_64-linux-gnu/libcryptsetup.so.12"):
+                expect(name in listing, f"{initrd.relative_to(boot)} lacks {name}", failures)
+            for name in ("usr/sbin/lvm", "usr/bin/perl", "usr/bin/btrfs",
+                         "usr/lib/systemd/systemd-networkd", "usr/lib/udev/hwdb.bin"):
+                expect(name not in listing, f"{initrd.relative_to(boot)} still has {name}",
+                       failures)
+            expect(initrd.stat().st_size < 50 * 1024 * 1024,
+                   f"{initrd.relative_to(boot)} is {initrd.stat().st_size} bytes", failures)
+        expect(not (boot / "carrel/microcode.initrd").exists(),
+               "the ESP still has the unused microcode.initrd", failures)
+        # The modules initrd holds only what opens the root, /boot and /data.
+        # A pattern that matches nothing leaves the disks unreachable.
+        for modules in boot.glob("carrel/*/kernel-modules.initrd"):
+            listing = subprocess.run(
+                f"zstd -dc '{modules}' | cpio -it --quiet", shell=True,
+                capture_output=True, text=True).stdout
+            for name in ("ahci", "nvme", "virtio_blk", "xhci-pci", "ehci-pci",
+                         "usb-storage", "uas", "sdhci-pci", "dm-verity", "erofs",
+                         "ext4", "vfat", "nls_cp437", "nls_iso8859-1", "autofs4"):
+                expect(re.search(rf"/{re.escape(name)}\.ko", listing) is not None,
+                       f"{modules.parent.name}/kernel-modules.initrd lacks {name}",
+                       failures)
+            expect("/firmware/iwlwifi" not in listing and "/drivers/gpu/" not in listing,
+                   "kernel-modules.initrd still carries Wi-Fi or graphics", failures)
+            expect(modules.stat().st_size < 20 * 1024 * 1024,
+                   f"kernel-modules.initrd is {modules.stat().st_size} bytes", failures)
         grub = (boot / "grub/grub.cfg").read_text()
+        expect("set timeout_style=hidden" in grub, "the GRUB menu is not hidden", failures)
         expect("Carrel recovery" in grub, "GRUB menu has no recovery entry", failures)
         expect("carrel_tries" in grub and "save_env --file /grub/grubenv" in grub,
                "GRUB menu has no boot counter", failures)
@@ -821,6 +879,11 @@ def check_image(image: Path, update_dir: Path, out: Path) -> None:
         "/etc/systemd/system/mbpfan.service.d/10-carrel-apple-only.conf",
     ):
         expect(root_file(path).exists(), f"image missing {path}", failures)
+    expect(root_file("/usr/share/hunspell/en_US.dic").exists(),
+           "image missing the en_US spelling dictionary", failures)
+    for path in ("/usr/share/hunspell-bdic", "/usr/share/man/man1",
+                 "/usr/share/locale/de/LC_MESSAGES"):
+        expect(not root_file(path).exists(), f"image still has {path}", failures)
     for wants in (
         "/etc/systemd/system/sysinit.target.wants/mbpfan.service",
         "/etc/systemd/system/multi-user.target.wants/mbpfan.service",
@@ -1002,6 +1065,8 @@ def runtime_check(qemu: Qemu) -> None:
         expect("BOOT_IMAGE=" in text, "BIOS boot did not use GRUB", failures)
         expect("EFI stub" not in text, "BIOS boot unexpectedly used the EFI stub", failures)
 
+    expect("Failed to insert module" not in text,
+           "systemd could not load a kernel module", failures)
     expect(not re.search(r"getty@tty[1-6]\.service", text),
            "a getty started on tty1-6", failures)
     expect("serial-getty@" not in text, "a serial getty started", failures)
@@ -1093,16 +1158,42 @@ def wait_installer(qemu: Qemu, marker: str, timeout: float = 600.0) -> None:
     qemu.wait(rf"CARREL-INSTALLER: {re.escape(marker)}", timeout)
 
 
+def make_previous_install(previous: Path, target: Path) -> None:
+    """An internal disk that already has another Carrel version on it.
+
+    It keeps every PARTUUID (all Carrel disks share them), so the PARTUUID
+    links can name either disk.  Its verity trees get a different top-level
+    block, as another version's would: its root hashes no longer match the
+    external drive's roothash=.  The initrd must start the external drive's
+    root, and the live system must mount its /boot and /data.
+    """
+    run("cp", "--sparse=always", previous, target)
+    run("truncate", "-s", "16G", target)
+    with target.open("r+b") as disk:
+        for part in read_gpt(target):
+            if part["uuid"] in (HASH_A_UUID, HASH_B_UUID):
+                # Block 0 is the verity superblock, block 1 the top level.
+                disk.seek(part["first"] * 512 + 4096)
+                byte = disk.read(1)
+                disk.seek(-1, 1)
+                disk.write(bytes([byte[0] ^ 0xFF]))
+
+
 def scenario_install(image: Path, out: Path, timeout: float,
-                     secure: bool = False) -> Path:
-    label = "install-secureboot" if secure else "install"
+                     secure: bool = False, mac: bool = False,
+                     previous: Path | None = None) -> Path:
+    label = ("install-mac" if mac
+             else "install-secureboot" if secure else "install")
     base = out / "test" / label
     base.mkdir(parents=True, exist_ok=True)
     source = qcow2_overlay(image, base / "usb.qcow2")
     target = base / "disk.img"
     if target.exists():
         target.unlink()
-    run("qemu-img", "create", "-q", "-f", "raw", target, "16G")
+    if previous is None:
+        run("qemu-img", "create", "-q", "-f", "raw", target, "16G")
+    else:
+        make_previous_install(previous, target)
 
     with Qemu(label, out, "uefi", [{"path": target, "format": "raw"}],
               usb={"path": source, "format": "qcow2"}, secure=secure) as qemu:
@@ -1120,26 +1211,50 @@ def scenario_install(image: Path, out: Path, timeout: float,
         installer_log = qemu.text()
         qemu.stop()
 
-    # The installer must have made Carrel the first UEFI boot entry.
     match = re.search(r"UEFI boot entry Carrel is first \(Boot([0-9A-Fa-f]{4})\)",
                       installer_log)
+    # The installer must have made Carrel the first UEFI boot entry: shim on a
+    # PC, the standalone GRUB on the Mac image (Apple firmware otherwise starts
+    # the disk only from the Option menu).
     if not match:
         raise BootError("the installer did not register a Carrel UEFI boot entry")
     entry = match.group(1).upper()
     if not re.search(rf"BootOrder: {entry}\b", installer_log):
         raise BootError(f"Boot{entry} (Carrel) is not first in BootOrder")
-    if not re.search(rf"Boot{entry}\* Carrel.*\\EFI\\carrel\\shimx64\.efi",
-                     installer_log, re.IGNORECASE):
-        raise BootError("the Carrel boot entry does not point at shim")
+    loader = r"\\EFI\\BOOT\\BOOTX64\.EFI" if mac else r"\\EFI\\carrel\\shimx64\.efi"
+    if not re.search(rf"Boot{entry}\* Carrel.*{loader}", installer_log, re.IGNORECASE):
+        raise BootError(f"the Carrel boot entry does not point at {loader}")
+
+    # The live system must use the external drive's ESP, also when the
+    # internal disk has an older Carrel with the same ESP PARTUUID.  Otherwise
+    # the old, mounted ESP is written back over the copy.
+    source = re.search(r"CARREL-INSTALLER: external drive boot on /dev/(\w+)", installer_log)
+    boot = re.search(r"CARREL-INSTALLER: boot is on /dev/(\w*), data is on /dev/(\w*)",
+                     installer_log)
+    if not source or not boot or boot.groups() != (source.group(1),) * 2:
+        raise BootError("the live system did not mount /boot and /data from the "
+                        "external drive")
 
     parts = read_gpt(target)
     data = part_named(parts, "carrel-data")
     if data["size"] < 10 * 1024**3:
         raise BootError(f"installer did not grow data: {data['size'] // 1024**3} GiB")
+    if mac:
+        # The PC menu (which the older Carrel had) sets up the serial terminal;
+        # the Mac menu never does.  This test's copy has the serial console on
+        # the kernel command line only.
+        with mounted(target, part_typed(parts, ESP_GUID), "vfat",
+                     root=out / "test") as boot:
+            env = (boot / "grub/grubenv").read_text(errors="replace")
+            if not (boot / "carrel/mac-image").is_file() \
+                    or "serial --unit" in (boot / "grub/grub.cfg").read_text() \
+                    or not re.search(r"^carrel_a_roothash=[0-9a-f]{64}$", env, re.M):
+                raise BootError("the installed Mac ESP is not the Mac image's ESP")
 
     # Boot the installed disk without the USB stick, with the firmware
     # variables the installer wrote (so the Carrel entry is used).
-    installed = "installed-secureboot" if secure else "installed"
+    installed = ("installed-mac" if mac
+                 else "installed-secureboot" if secure else "installed")
     nvram = out / "test" / label / "OVMF_VARS.fd"
     with Qemu(installed, out, "uefi", [{"path": target, "format": "raw"}],
               secure=secure, vars_from=nvram) as qemu:
@@ -1147,8 +1262,9 @@ def scenario_install(image: Path, out: Path, timeout: float,
         runtime_check(qemu)
         qemu.type_text("The quiet morning")
         time.sleep(1.5)
-        qemu.screenshot(out / ("screenshot-install-secureboot.png" if secure
-                               else "screenshot-install.png"))
+        if mac and "BOOT_IMAGE=" not in qemu.text():
+            raise BootError("the installed Mac image did not boot through GRUB")
+        qemu.screenshot(out / f"screenshot-{label}.png")
         qemu.powerdown()
     print(f"{label}: PASS", flush=True)
     return target
@@ -1266,7 +1382,7 @@ def scenario_recovery(disk: Path, out: Path, timeout: float) -> None:
     with mounted(disk, esp, "vfat", writable=True, root=out / "test") as boot:
         loader = boot / loader_path
         original = loader.read_text()
-        loader.write_text("default carrel-recovery.conf\ntimeout 2\neditor no\n")
+        loader.write_text("default carrel-recovery.conf\ntimeout menu-hidden\neditor no\n")
     failures: list[str] = []
     try:
         for fstype in filesystems:
@@ -1982,8 +2098,8 @@ def scenario_online_update(disk: Path, release_dir: Path, out: Path,
 
 
 def scenario_update(disk: Path, update_dir: Path, out: Path, timeout: float,
-                    mode: str, secure: bool = False) -> None:
-    label = "secureboot" if secure else mode
+                    mode: str, secure: bool = False, mac: bool = False) -> None:
+    label = "mac" if mac else "secureboot" if secure else mode
     overlay = qcow2_overlay(disk, out / "test" / f"update-{label}" / "disk.qcow2")
     with Qemu(f"update-{label}", out, mode,
               [{"path": overlay, "format": "qcow2"}], secure=secure) as qemu:
@@ -1999,7 +2115,7 @@ def scenario_update(disk: Path, update_dir: Path, out: Path, timeout: float,
             time.sleep(12)
             if attempt < 3:
                 qemu.reset()
-        if mode == "bios":
+        if mode == "bios" or mac:
             # GRUB decrements to 0 on the third B attempt; the *next* boot
             # sees 0 and selects A.
             qemu.reset()
@@ -2034,6 +2150,95 @@ def flash_release(archive: Path, out: Path) -> Path:
         if xz.wait() != 0:
             raise BootError(f"xz could not decompress {archive}")
     return usb
+
+
+def mac_editor_check(qemu: Qemu, shot: Path, timeout: float) -> None:
+    """Wait for the session of an unchanged Mac image.
+
+    It has no serial console, so only Carrel's own log lines reach the serial
+    port.  The screenshot check fails when the screen stays dark.
+    """
+    qemu.wait(r"CARREL-BOOT: slot a marked good", timeout)
+    time.sleep(8)
+    qemu.screenshot(shot)
+    if "Linux version" in qemu.text():
+        raise BootError(f"[{qemu.name}] the Mac image still uses the serial console")
+
+
+def scenario_mac(image: Path, update_dir: Path, release_dir: Path, out: Path,
+                 timeout: float, expect_version: str) -> None:
+    base = out / "test" / "mac"
+    base.mkdir(parents=True, exist_ok=True)
+    copy = base / "carrel-mac.img"
+    copy.unlink(missing_ok=True)
+    run("cp", "--sparse=always", image, copy)
+    mac_image.apply(copy)
+    esp = part_typed(read_gpt(copy), ESP_GUID)
+
+    failures: list[str] = []
+    with mounted(copy, esp, "vfat", root=out / "test") as boot:
+        expect(not pe_is_signed(boot / "EFI/BOOT/BOOTX64.EFI"),
+               "the Mac image's BOOTX64.EFI is not the standalone GRUB", failures)
+        expect((boot / "carrel/mac-image").is_file(),
+               "the Mac image has no marker", failures)
+        expect("ttyS0" not in (boot / "grub/grub.cfg").read_text(),
+               "the Mac GRUB menu uses the serial console", failures)
+    if failures:
+        raise BootError("; ".join(failures))
+
+    # The unchanged image.  The first disk is a decoy with the same marker but
+    # no menu: GRUB must use the partition it was started from.
+    decoy = base / "decoy.img"
+    decoy.unlink(missing_ok=True)
+    run("truncate", "-s", "64M", decoy)
+    run("mkfs.vfat", "-n", "CARREL-ESP", decoy, stdout=subprocess.DEVNULL)
+    run("mmd", "-i", decoy, "::/carrel")
+    marker = base / "mac-image"
+    marker.write_text("decoy\n")
+    run("mcopy", "-i", decoy, marker, "::/carrel/mac-image")
+    overlay = qcow2_overlay(copy, base / "boot.qcow2")
+    with Qemu("boot-mac", out, "uefi",
+              [{"path": decoy, "format": "raw"},
+               {"path": overlay, "format": "qcow2"}]) as qemu:
+        mac_editor_check(qemu, out / "screenshot-mac.png", timeout)
+        qemu.powerdown()
+    overlay.unlink()
+    print("boot-mac: PASS (unchanged image, decoy disk ignored)", flush=True)
+
+    # The other checks read kernel and systemd messages, so give this test
+    # copy its serial console back.
+    with mounted(copy, esp, "vfat", writable=True, root=out / "test") as boot:
+        cfg = boot / "grub/grub.cfg"
+        cfg.write_text(cfg.read_text().replace(
+            mac_image.MAC_CONSOLE, mac_image.SERIAL_CONSOLE))
+    # Install over an older Carrel (the PC image, with its serial-console
+    # menu), as on the MacBook Air that showed "Invalid root digest".
+    installed = scenario_install(copy, out, timeout, mac=True, previous=image)
+    stage_update(installed, update_dir, out)
+    scenario_update(installed, update_dir, out, timeout, "uefi", mac=True)
+    clear_update(installed, out)
+    scenario_online_update(installed, release_dir, out, timeout, expect_version)
+    copy.unlink()
+    print("mac: PASS", flush=True)
+
+
+def scenario_release_mac(archive: Path, out: Path, timeout: float) -> None:
+    """Start Carrel from the flashed, unchanged Mac release image."""
+    usb = flash_release(archive, out)
+    with Qemu("release-mac", out, "uefi", [],
+              usb={"path": usb, "format": "raw"}) as qemu:
+        wait_installer(qemu, "main menu", timeout)
+        time.sleep(2)
+        qemu.screenshot(out / "screenshot-release-mac-menu.png", light=False)
+        qemu.key("ret")
+        wait_installer(qemu, "start selected", 60)
+        mac_editor_check(qemu, out / "screenshot-release-mac.png", timeout)
+        qemu.powerdown()
+    data = part_named(read_gpt(usb), "carrel-data")
+    if data["size"] < 10 * 1024**3:
+        raise BootError("[release-mac] the data partition did not grow")
+    usb.unlink()
+    print("release-mac: PASS (flashed image, Start Carrel)", flush=True)
 
 
 def scenario_release(archive: Path, out: Path, timeout: float) -> None:
@@ -2380,13 +2585,15 @@ def main() -> int:
     parser.add_argument("--release-dir", type=Path,
                         help="directory with the signed online release")
     parser.add_argument("--release-image", type=Path,
-                        help="release .img.xz for the 'release' scenario")
+                        help="release .img.xz for the 'release' and "
+                             "'release-mac' scenarios")
     parser.add_argument("--scenario", default="all",
                         choices=("all", "checks", "uefi", "bios", "keyboard",
                                  "install", "recovery", "powercut", "shutdown-sync",
                                  "palette-power", "typing-slow-disk", "update",
                                  "online", "secureboot",
-                                 "update-secureboot", "release", "actions"))
+                                 "update-secureboot", "mac", "release",
+                                 "release-mac", "actions"))
     parser.add_argument("--swedish", action="store_true",
                         help="enable Swedish layout typing checks in the 'actions' scenario")
     parser.add_argument("--timeout", type=float, default=300.0,
@@ -2473,10 +2680,15 @@ def main() -> int:
             scenario_update(installed_sb, args.update_dir, args.out, args.timeout,
                             "uefi", secure=True)
             clear_update(installed_sb, args.out)
-        if args.scenario == "release":
+        if args.scenario in ("all", "mac"):
+            scenario_mac(args.image, args.update_dir, args.release_dir, args.out,
+                         args.timeout, args.expect_version)
+        if args.scenario in ("release", "release-mac"):
             if args.release_image is None or not args.release_image.is_file():
                 raise BootError("--release-image must name the release .img.xz")
-            scenario_release(args.release_image.resolve(), args.out, args.timeout)
+            scenario = (scenario_release_mac if args.scenario == "release-mac"
+                        else scenario_release)
+            scenario(args.release_image.resolve(), args.out, args.timeout)
     except BootError as exc:
         errors.append(str(exc))
         print(f"FAILED: {exc}", file=sys.stderr)

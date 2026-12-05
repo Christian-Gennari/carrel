@@ -24,6 +24,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import assemble  # noqa: E402
+import mac  # noqa: E402
 
 
 def run(*args: object, **kwargs: object) -> subprocess.CompletedProcess:
@@ -126,25 +127,36 @@ def shrink_image(image: Path, work: Path) -> None:
         raise SystemExit("shrinking the data partition did not give the expected table")
 
 
-def build_dist(image: Path, dist: Path, version: str, secret: Path) -> Path:
-    """``carrel-<version>.img.xz`` + ``.sha256`` + ``.asc`` for users to flash."""
+def pack_image(raw: Path, secret: Path) -> Path:
+    """Compress ``raw`` to ``<raw>.xz`` and write its ``.sha256`` and ``.asc``."""
+    archive = raw.with_name(raw.name + ".xz")
+    with archive.open("wb") as target:
+        run("xz", "-T4", "-6", "-c", raw, stdout=target)
+    digest = hashlib.sha256()
+    with archive.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    (archive.with_name(archive.name + ".sha256")).write_text(
+        f"{digest.hexdigest()}  {archive.name}\n")
+    sign_file(archive, secret)
+    return archive
+
+
+def build_dist(image: Path, dist: Path, version: str, secret: Path) -> list[Path]:
+    """The PC and Mac ``.img.xz`` + ``.sha256`` + ``.asc`` for users to flash."""
     if dist.exists():
         shutil.rmtree(dist)
     dist.mkdir(parents=True)
     raw = dist / f"carrel-{version}.img"
     run("cp", "--sparse=always", image, raw)
     shrink_image(image, raw)
-    archive = dist / f"carrel-{version}.img.xz"
-    with archive.open("wb") as target:
-        run("xz", "-T4", "-6", "-c", raw, stdout=target)
-    raw.unlink()
-    digest = hashlib.sha256()
-    with archive.open("rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(chunk)
-    (dist / f"{archive.name}.sha256").write_text(f"{digest.hexdigest()}  {archive.name}\n")
-    sign_file(archive, secret)
-    return archive
+    archives = [pack_image(raw, secret)]
+    # The PC image is packed; only now turn the working copy into the Mac one.
+    mac_raw = raw.rename(dist / f"carrel-{version}-mac.img")
+    mac.apply(mac_raw)
+    archives.append(pack_image(mac_raw, secret))
+    mac_raw.unlink()
+    return archives
 
 
 def main() -> int:
@@ -156,8 +168,9 @@ def main() -> int:
     parser.add_argument("--verity-cert", required=True, type=Path)
     parser.add_argument("--update-secret", required=True, type=Path)
     parser.add_argument("--dist", type=Path,
-                        help="also write carrel-<image-version>.img.xz, .sha256 and "
-                             ".asc to this directory")
+                        help="also write carrel-<image-version>.img.xz and "
+                             "carrel-<image-version>-mac.img.xz, each with "
+                             ".sha256 and .asc, to this directory")
     parser.add_argument("--image-version", default=assemble.VERSION,
                         help="version of the built image (file name of the .img.xz)")
     parser.add_argument("--previous-kernel",
@@ -300,9 +313,9 @@ The root hash is {roothash}.  The kernel is {current_kernel}.
     )
     print(f"release: {out} ({args.version}, roothash {roothash})")
     if args.dist is not None:
-        archive = build_dist(image, args.dist.resolve(), args.image_version,
-                             args.update_secret)
-        print(f"release: {archive} ({archive.stat().st_size // 1024**2} MiB)")
+        for archive in build_dist(image, args.dist.resolve(), args.image_version,
+                                  args.update_secret):
+            print(f"release: {archive} ({archive.stat().st_size // 1024**2} MiB)")
     return 0
 
 

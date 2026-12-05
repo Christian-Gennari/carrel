@@ -1,0 +1,53 @@
+#!/bin/sh
+# Mount /boot and /data from the disk that holds the running root.
+#
+# Every Carrel disk is a copy of one image, so its partitions have the same
+# PARTUUIDs.  When a computer has two Carrel disks (an external drive started
+# on a computer where Carrel is already installed, or an internal disk with a
+# Carrel drive plugged in), the PARTUUID links in fstab can point at the other
+# disk.  The installer then copies over a disk whose partitions are mounted,
+# and the old file system's cached writes land on the new copy.
+#
+# The root is already mounted when generators run, so its disk is known.
+# Point the fstab mounts at that disk's partitions.  Without a match, fstab
+# stays as it is.
+set -u
+
+early="${2:-}"
+[ -n "$early" ] || exit 0
+
+root_src="$(findmnt -n -o SOURCE / 2>/dev/null || true)"
+[ -n "$root_src" ] || exit 0
+disk="$(lsblk -srno NAME "$root_src" 2>/dev/null | tail -1 | tr -d ' ' || true)"
+[ -n "$disk" ] && [ -b "/dev/$disk" ] || exit 0
+
+# Write the whole mount unit: generator.early wins over fstab-generator's unit,
+# including its fsck dependency on the PARTUUID link.  The .wants links that
+# fstab-generator writes (local-fs.target, systemd-growfs@) still apply.
+mount_unit() {
+    unit="$1" where="$2" type="$3" options="$4" partuuid="$5"
+    for part in $(lsblk -lnpo NAME,TYPE "/dev/$disk" 2>/dev/null | awk '$2=="part"{print $1}'); do
+        uuid="$(blkid -p -o value -s PART_ENTRY_UUID "$part" 2>/dev/null || true)"
+        [ "$uuid" = "$partuuid" ] || continue
+        fsck="systemd-fsck@$(systemd-escape --path "$part").service"
+        cat >"$early/$unit" <<UNIT
+# Written by carrel-boot-disk-generator: the partition on the root's disk.
+[Unit]
+Documentation=man:fstab(5) man:systemd-fstab-generator(8)
+Before=local-fs.target
+Requires=$fsck
+After=$fsck
+
+[Mount]
+What=$part
+Where=$where
+Type=$type
+Options=$options
+UNIT
+        return 0
+    done
+}
+
+mount_unit boot.mount /boot vfat umask=0077 44444444-4444-4444-8444-444444444444
+mount_unit data.mount /data ext4 defaults,noatime 33333333-3333-4333-8333-333333333333
+exit 0

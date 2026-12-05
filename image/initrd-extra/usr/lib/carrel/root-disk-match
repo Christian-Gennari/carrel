@@ -1,0 +1,56 @@
+#!/bin/sh
+# Print CARREL_ROOT_DISK=match or =mismatch for disk $1: does its verity hash
+# partition (systemd.verity_root_hash=PARTUUID=...) give roothash=?  Print
+# nothing when that cannot be decided.  Used by 61-carrel-root-disk.rules.
+#
+# The root hash of a verity tree with a superblock (cryptsetup format 1) is
+# sha256(salt || top-level hash block), and the top level is the first hash
+# block after the superblock.
+set -u
+
+disk="${1:-}"
+[ -n "$disk" ] || exit 0
+roothash="" hashuuid=""
+for word in $(cat "${CARREL_CMDLINE:-/proc/cmdline}"); do
+    case "$word" in
+        roothash=*) roothash="${word#roothash=}" ;;
+        systemd.verity_root_hash=PARTUUID=*) hashuuid="${word#systemd.verity_root_hash=PARTUUID=}" ;;
+    esac
+done
+[ "${#roothash}" = 64 ] && [ -n "$hashuuid" ] || exit 0
+
+le() {  # unsigned little-endian integer: device, offset, size
+    od -An -tu"$3" -j "$2" -N "$3" "$1" 2>/dev/null | tr -d ' '
+}
+
+hashdev=""
+for part in /sys/class/block/"$disk"/"$disk"*; do
+    [ -e "$part/partition" ] || continue
+    dev="/dev/${part##*/}"
+    tries=0
+    while [ ! -b "$dev" ] && [ "$tries" -lt 20 ]; do sleep 0.1; tries=$((tries + 1)); done
+    if [ "$(blkid -p -o value -s PART_ENTRY_UUID "$dev" 2>/dev/null)" = "$hashuuid" ]; then
+        hashdev="$dev"
+        break
+    fi
+done
+# A disk without this hash partition is not a Carrel disk of this layout.
+[ -n "$hashdev" ] || exit 0
+
+[ "$(dd if="$hashdev" bs=8 count=1 2>/dev/null | tr -d '\000')" = verity ] \
+    || { echo CARREL_ROOT_DISK=mismatch; exit 0; }
+[ "$(le "$hashdev" 12 4)" = 1 ] || exit 0
+[ "$(dd if="$hashdev" bs=1 skip=32 count=32 2>/dev/null | tr -d '\000')" = sha256 ] || exit 0
+block="$(le "$hashdev" 68 4)"
+salt="$(le "$hashdev" 80 2)"
+[ -n "$block" ] && [ -n "$salt" ] && [ "$salt" -le 256 ] || exit 0
+
+actual="$({
+    dd if="$hashdev" bs=1 skip=88 count="$salt" 2>/dev/null
+    dd if="$hashdev" bs="$block" skip=1 count=1 2>/dev/null
+} | sha256sum | cut -d' ' -f1)"
+if [ "$actual" = "$roothash" ]; then
+    echo CARREL_ROOT_DISK=match
+else
+    echo CARREL_ROOT_DISK=mismatch
+fi
