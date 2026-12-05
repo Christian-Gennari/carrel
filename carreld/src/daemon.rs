@@ -35,7 +35,6 @@ use crate::pairing::{generate_device_pubkey, PairingSession};
 use crate::power::{BatteryStatus, Power, Session, LOW_BATTERY_PERCENT};
 use crate::radio::{RadioGuard, RadioManager};
 use crate::sync::{sync_once, SyncOptions, SyncReport};
-use crate::tls::TlsMode;
 use crate::update::Updater;
 
 /// History is committed after this long without a single changed file.
@@ -491,26 +490,13 @@ impl DaemonCore {
         let _guard: RadioGuard = self.radio.hold("sync")?;
         // A wrong clock breaks TLS (a renewed certificate is "not valid
         // yet"), so it is corrected first, from a server this sync contacts.
-        crate::clock::correct_from(&self.clock_sources()).await;
+        crate::clock::correct_from(&crate::clock::sources(&self.state_dir, self.update.url()))
+            .await;
         let summary = self.sync_backends().await?;
         // The radio guard is still alive here: updates are checked and
         // downloaded only inside a sync session's window (rule 2).
         self.check_updates().await;
         Ok(summary)
-    }
-
-    /// Servers whose `Date` may set the clock: the sync server when it uses
-    /// the public web PKI (a pinned self-hosted certificate proves no time),
-    /// then the update URL. No other host is contacted.
-    fn clock_sources(&self) -> Vec<String> {
-        let mut sources = Vec::new();
-        if let Ok(config) = SyncConfig::load(&self.state_dir) {
-            if matches!(config.tls_mode(), TlsMode::SystemRoots) {
-                sources.push(config.server_url);
-            }
-        }
-        sources.extend(self.update.url().map(str::to_owned));
-        sources
     }
 
     fn paired_backends(&self) -> Result<(bool, bool)> {

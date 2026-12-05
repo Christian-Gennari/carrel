@@ -13,9 +13,13 @@
 //! [`THRESHOLD_SECS`] or more, `systemd-timedated` moves the system clock and
 //! the RTC by the difference.
 
+use std::path::Path;
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 use zbus::Connection;
 
+use crate::config::SyncConfig;
 use crate::http::HttpClient;
 use crate::tls::{TimeWindow, TlsMode};
 
@@ -25,6 +29,8 @@ pub const MIN_TIME: i64 = 1_796_083_200;
 /// Smaller differences are left alone: `Date` has one-second resolution and
 /// the request takes time.
 pub const THRESHOLD_SECS: i64 = 30;
+/// The longest one server may take to send its `Date`.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// The correction to apply, in seconds, or `None` to leave the clock alone.
 pub fn correction(local: i64, server: i64, window: TimeWindow) -> Option<i64> {
@@ -42,6 +48,20 @@ pub fn correction(local: i64, server: i64, window: TimeWindow) -> Option<i64> {
     }
     let delta = server - local;
     (delta.abs() >= THRESHOLD_SECS).then_some(delta)
+}
+
+/// Servers whose `Date` may set the clock: the sync server when it uses the
+/// public web PKI (a pinned self-hosted certificate proves no time), then the
+/// update URL. No other host is contacted.
+pub fn sources(state_dir: &Path, update_url: Option<&str>) -> Vec<String> {
+    let mut sources = Vec::new();
+    if let Ok(config) = SyncConfig::load(state_dir) {
+        if matches!(config.tls_mode(), TlsMode::SystemRoots) {
+            sources.push(config.server_url);
+        }
+    }
+    sources.extend(update_url.map(str::to_owned));
+    sources
 }
 
 /// Read the time from the first source that answers and correct the clock.
@@ -75,14 +95,18 @@ pub async fn correct_from(sources: &[String]) -> Option<i64> {
 
 async fn probe(url: &str) -> Result<(i64, TimeWindow)> {
     let client = HttpClient::new(url, TlsMode::ClockProbe)?;
-    let server = client.server_date().await?;
+    // A server that does not answer must not hold up the sync: the sync
+    // reports it with its own, longer timeout.
+    let server = tokio::time::timeout(PROBE_TIMEOUT, client.server_date())
+        .await
+        .context("the server did not answer in time")??;
     let window = client.observed_cert_window().unwrap_or_default();
     Ok((server, window))
 }
 
 /// `org.freedesktop.timedate1.SetTime(usec, relative = true, interactive =
 /// false)`: timedated moves the system clock and writes the RTC.
-async fn shift_clock(delta_secs: i64) -> Result<()> {
+pub async fn shift_clock(delta_secs: i64) -> Result<()> {
     let connection = Connection::system()
         .await
         .context("connect to the system bus")?;

@@ -542,3 +542,5 @@ Screenshots are written to `out/screenshot-*.png`.
 - `carrel-online-update-test.service` is a dormant QEMU test hook: it only
   runs when `/data/.carrel/update/test-url` exists, which production never
   creates.
+- `carrel-clock-test.service` is another one: it runs `carreld clock --shift`
+  in `carreld.service`'s sandbox only when `/data/.carrel/clock-test` exists.
