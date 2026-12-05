@@ -8,6 +8,9 @@
 //!   observed fingerprint is recorded and must match the one the server
 //!   reports, so a man-in-the-middle cannot silently swap certificates.
 //! - `SystemRoots`: normal CA verification for hosted services such as Nostos.
+//! - `ClockProbe`: the `SystemRoots` check, but a certificate that is valid
+//!   only at another time is accepted, and the time window it implies is
+//!   recorded. Used only to read the server's clock (see `clock.rs`).
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -18,7 +21,7 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::client::WebPkiServerVerifier;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{DigitallySignedStruct, Error, RootCertStore, SignatureScheme};
+use rustls::{CertificateError, DigitallySignedStruct, Error, RootCertStore, SignatureScheme};
 
 /// How the client decides whether to trust the server certificate.
 #[derive(Debug, Clone)]
@@ -29,6 +32,8 @@ pub enum TlsMode {
     AcceptAny,
     /// Normal web PKI roots (hosted servers).
     SystemRoots,
+    /// Web PKI roots, any time. Clock correction only; never send data.
+    ClockProbe,
 }
 
 /// Fingerprint observed during the TLS handshake, if recording was requested.
@@ -36,6 +41,16 @@ pub enum TlsMode {
 pub struct ObservedCert {
     inner: Arc<Mutex<Option<String>>>,
     publicly_trusted: Arc<Mutex<bool>>,
+    window: Arc<Mutex<Option<TimeWindow>>>,
+}
+
+/// The time span in which a `ClockProbe` certificate chain is valid, as far
+/// as the handshake showed it: `not_before` when the device clock was too
+/// early, `not_after` when it was too late (Unix seconds).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TimeWindow {
+    pub not_before: Option<i64>,
+    pub not_after: Option<i64>,
 }
 
 impl ObservedCert {
@@ -51,6 +66,17 @@ impl ObservedCert {
             .lock()
             .map(|value| *value)
             .unwrap_or(false)
+    }
+
+    /// The validity window a `ClockProbe` handshake accepted.
+    pub fn window(&self) -> Option<TimeWindow> {
+        self.window.lock().ok().and_then(|value| *value)
+    }
+
+    fn record_window(&self, window: TimeWindow) {
+        if let Ok(mut value) = self.window.lock() {
+            *value = Some(window);
+        }
     }
 
     fn record(&self, fingerprint: String, publicly_trusted: bool) {
@@ -91,6 +117,10 @@ pub fn client_config(mode: &TlsMode) -> Result<(rustls::ClientConfig, ObservedCe
         }),
         TlsMode::SystemRoots => Arc::new(SystemVerifier {
             inner: public_verifier(&provider)?,
+        }),
+        TlsMode::ClockProbe => Arc::new(ClockProbeVerifier {
+            inner: public_verifier(&provider)?,
+            observed: observed.clone(),
         }),
     };
 
@@ -290,6 +320,96 @@ impl ServerCertVerifier for SystemVerifier {
     }
 }
 
+/// The web PKI check at the first time the whole chain is valid. A device
+/// with a wrong clock (no RTC battery, a slow clock, a certificate renewed
+/// minutes ago) gets the server's time through the same chain, host name and
+/// signature checks; only the validity time moves, and it is recorded so the
+/// server's `Date` must fall inside it.
+struct ClockProbeVerifier {
+    inner: Arc<WebPkiServerVerifier>,
+    observed: ObservedCert,
+}
+
+impl fmt::Debug for ClockProbeVerifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ClockProbeVerifier")
+    }
+}
+
+impl ServerCertVerifier for ClockProbeVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        let mut at = now;
+        let mut window = TimeWindow::default();
+        // Each retry moves to the edge of the certificate that failed. A
+        // chain whose certificates share no valid time fails after a few.
+        for _ in 0..4 {
+            match self.inner.verify_server_cert(
+                end_entity,
+                intermediates,
+                server_name,
+                ocsp_response,
+                at,
+            ) {
+                Ok(verified) => {
+                    self.observed.record_window(window);
+                    return Ok(verified);
+                }
+                Err(Error::InvalidCertificate(CertificateError::NotValidYetContext {
+                    not_before,
+                    ..
+                })) => {
+                    let secs = not_before.as_secs() as i64;
+                    window.not_before = Some(window.not_before.map_or(secs, |v| v.max(secs)));
+                    at = not_before;
+                }
+                Err(Error::InvalidCertificate(CertificateError::ExpiredContext {
+                    not_after,
+                    ..
+                })) => {
+                    let secs = not_after.as_secs() as i64;
+                    window.not_after = Some(window.not_after.map_or(secs, |v| v.min(secs)));
+                    at = not_after;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(Error::General(
+            "the certificate chain is never valid at one time".into(),
+        ))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.inner
+            .verify_tls12_signature(message, certificate, signature)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.inner
+            .verify_tls13_signature(message, certificate, signature)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
 fn decode_hex_digest(bytes: &[u8]) -> [u8; 32] {
     let hex = sha256_hex(bytes);
     decode_sha256_hex(&hex).expect("sha256_hex always produces a 32-byte digest")
@@ -306,6 +426,7 @@ pub fn validate_fingerprint(fingerprint: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn pinned_config_rejects_bad_hex() {
@@ -316,8 +437,89 @@ mod tests {
     #[test]
     fn system_and_recording_configs_build() {
         assert!(client_config(&TlsMode::SystemRoots).is_ok());
+        assert!(client_config(&TlsMode::ClockProbe).is_ok());
         let (_, observed) = client_config(&TlsMode::AcceptAny).unwrap();
         assert!(observed.get().is_none());
+    }
+
+    /// A CA and a leaf for `carrel.test` valid from 2026-12-04 to 2027-03-04.
+    fn chain() -> (RootCertStore, CertificateDer<'static>) {
+        use rcgen::{date_time_ymd, BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.not_before = date_time_ymd(2026, 1, 1);
+        ca_params.not_after = date_time_ymd(2036, 1, 1);
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = Issuer::new(ca_params, ca_key);
+        let leaf_key = KeyPair::generate().unwrap();
+        let mut leaf_params = CertificateParams::new(vec!["carrel.test".to_string()]).unwrap();
+        leaf_params.not_before = date_time_ymd(2026, 12, 4);
+        leaf_params.not_after = date_time_ymd(2027, 3, 4);
+        let leaf = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(ca.der().clone()).unwrap();
+        (roots, leaf.der().clone())
+    }
+
+    fn probe(roots: RootCertStore) -> (ClockProbeVerifier, ObservedCert) {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .unwrap();
+        let observed = ObservedCert::default();
+        let verifier = ClockProbeVerifier {
+            inner,
+            observed: observed.clone(),
+        };
+        (verifier, observed)
+    }
+
+    #[test]
+    fn clock_probe_accepts_a_chain_valid_at_another_time() {
+        let (roots, leaf) = chain();
+        let (verifier, observed) = probe(roots);
+        let name = ServerName::try_from("carrel.test").unwrap();
+        let not_before = 1_796_342_400; // 2026-12-04T00:00:00Z
+        let not_after = 1_804_118_400; // 2027-03-04T00:00:00Z
+
+        // Valid now: no window is needed.
+        let inside = UnixTime::since_unix_epoch(Duration::from_secs(not_before as u64 + 60));
+        verifier
+            .verify_server_cert(&leaf, &[], &name, &[], inside)
+            .unwrap();
+        assert_eq!(observed.window(), Some(TimeWindow::default()));
+
+        // The clock is 843 s early: accepted, and the date must be later.
+        let early = UnixTime::since_unix_epoch(Duration::from_secs(not_before as u64 - 843));
+        verifier
+            .verify_server_cert(&leaf, &[], &name, &[], early)
+            .unwrap();
+        assert_eq!(observed.window().unwrap().not_before, Some(not_before));
+
+        // The clock is years late: accepted, and the date must be earlier.
+        let late = UnixTime::since_unix_epoch(Duration::from_secs(not_after as u64 + 86_400));
+        verifier
+            .verify_server_cert(&leaf, &[], &name, &[], late)
+            .unwrap();
+        assert_eq!(observed.window().unwrap().not_after, Some(not_after));
+    }
+
+    #[test]
+    fn clock_probe_still_checks_the_chain_and_the_name() {
+        let (roots, leaf) = chain();
+        let (verifier, _) = probe(roots);
+        let early = UnixTime::since_unix_epoch(Duration::from_secs(1_700_000_000));
+        let wrong_name = ServerName::try_from("other.test").unwrap();
+        assert!(verifier
+            .verify_server_cert(&leaf, &[], &wrong_name, &[], early)
+            .is_err());
+        let (other_roots, _) = chain();
+        let (stranger, _) = probe(other_roots);
+        let name = ServerName::try_from("carrel.test").unwrap();
+        assert!(stranger
+            .verify_server_cert(&leaf, &[], &name, &[], early)
+            .is_err());
     }
 
     #[test]

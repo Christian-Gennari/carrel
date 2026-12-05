@@ -45,6 +45,9 @@ enum Command {
     GdriveSync(GdriveSyncArgs),
     /// Check the release URL for a signed update and stage it.
     Update(UpdateArgs),
+    /// Correct the system clock from the sync server or the update URL, as
+    /// the start of a sync does.
+    Clock(ClockArgs),
 }
 
 #[derive(Debug, Args)]
@@ -147,6 +150,18 @@ struct UpdateArgs {
     apply: bool,
 }
 
+#[derive(Debug, Args)]
+struct ClockArgs {
+    /// State directory: the sync server configuration.
+    #[arg(long, env = "CARREL_STATE_DIR", default_value = "/data/.carrel")]
+    state: PathBuf,
+
+    /// Move the clock by this many seconds instead, without the network
+    /// (boot test of the systemd-timedated call).
+    #[arg(long, allow_hyphen_values = true)]
+    shift: Option<i64>,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -170,7 +185,26 @@ async fn main() -> Result<()> {
         Command::GdrivePair(args) => run_gdrive_pair(args).await,
         Command::GdriveSync(args) => run_gdrive_sync(args).await,
         Command::Update(args) => run_update(args),
+        Command::Clock(args) => run_clock(args).await,
     }
+}
+
+/// `carreld clock`: the clock correction of a sync, in a short radio window.
+async fn run_clock(args: ClockArgs) -> Result<()> {
+    if let Some(delta) = args.shift {
+        carreld::clock::shift_clock(delta).await?;
+        println!("shifted {delta}");
+        return Ok(());
+    }
+    let radio = Arc::new(RadioManager::new(Arc::new(SysfsRfkill::new())));
+    let _guard = radio.hold("clock")?;
+    let updater = Updater::new(&args.state);
+    let sources = carreld::clock::sources(&args.state, updater.url());
+    match carreld::clock::correct_from(&sources).await {
+        Some(delta) => println!("corrected {delta}"),
+        None => println!("unchanged"),
+    }
+    Ok(())
 }
 
 /// `carreld update`: check/download a signed release inside a short radio

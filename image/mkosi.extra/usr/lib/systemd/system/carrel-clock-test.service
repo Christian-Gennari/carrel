@@ -1,0 +1,26 @@
+[Unit]
+Description=Carrel clock correction test hook
+Documentation=file:///usr/share/doc/carrel
+# Only the QEMU test harness creates this file.  It checks that carreld, in
+# its own sandbox, may move the clock through systemd-timedated.
+ConditionPathExists=/data/.carrel/clock-test
+After=carreld.service dbus.service
+
+[Service]
+Type=oneshot
+StandardOutput=journal+console
+ExecStartPre=/bin/sh -c 'echo "CARREL-TEST-CLOCK: before $(date +%%s)"'
+ExecStart=/usr/bin/carreld clock --shift 3600
+ExecStartPost=/bin/sh -c 'echo "CARREL-TEST-CLOCK: after $(date +%%s)"'
+# The sandbox of carreld.service (the boot test checks they match).
+User=root
+Group=root
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/data /run
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_CHOWN CAP_FOWNER
+
+[Install]
+WantedBy=multi-user.target

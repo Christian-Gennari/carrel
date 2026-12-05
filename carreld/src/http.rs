@@ -160,6 +160,11 @@ impl HttpClient {
         self.inner.observed.publicly_trusted()
     }
 
+    /// The certificate validity window a `ClockProbe` handshake accepted.
+    pub fn observed_cert_window(&self) -> Option<crate::tls::TimeWindow> {
+        self.inner.observed.window()
+    }
+
     /// Send one request. `path` is appended to the server URL's path.
     pub async fn request(
         &self,
@@ -236,6 +241,43 @@ impl HttpClient {
 
     pub async fn delete(&self, path: &str) -> Result<HttpResponse> {
         self.request("DELETE", path, None, None).await
+    }
+
+    /// The server's `Date` header from a `HEAD /` request, as Unix seconds.
+    /// Used only to correct the device clock (see `clock.rs`); the response
+    /// body, status and every other header are ignored.
+    pub async fn server_date(&self) -> Result<i64> {
+        let mut stream = self.connect().await?;
+        let head = format!(
+            "HEAD / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\
+             User-Agent: carreld/{}\r\n\r\n",
+            host_header(&self.inner.host, self.inner.port),
+            env!("CARGO_PKG_VERSION")
+        );
+        tokio::time::timeout(self.inner.timeout, async {
+            stream.write_all(head.as_bytes()).await?;
+            stream.flush().await
+        })
+        .await
+        .context("writing request timed out")??;
+        let mut buffer = Vec::with_capacity(4096);
+        let header_end = loop {
+            if let Some(position) = find_header_end(&buffer) {
+                break position;
+            }
+            if buffer.len() > 128 * 1024 {
+                bail!("response headers are too large");
+            }
+            let mut chunk = [0u8; 4096];
+            let count = self.read_some(&mut stream, &mut chunk).await?;
+            if count == 0 {
+                bail!("connection closed before response headers");
+            }
+            buffer.extend_from_slice(&chunk[..count]);
+        };
+        let headers = std::str::from_utf8(&buffer[..header_end])
+            .context("response headers are not valid UTF-8")?;
+        parse_date_header(headers).context("the server sent no valid Date header")
     }
 
     async fn connect(&self) -> Result<TlsStream<TcpStream>> {
@@ -390,6 +432,20 @@ fn host_header(host: &str, port: u16) -> String {
     }
 }
 
+/// The `Date` header of a response head (RFC 9110 IMF-fixdate), as Unix
+/// seconds.
+fn parse_date_header(headers: &str) -> Option<i64> {
+    headers.split("\r\n").skip(1).find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        if !name.trim().eq_ignore_ascii_case("date") {
+            return None;
+        }
+        chrono::DateTime::parse_from_rfc2822(value.trim())
+            .ok()
+            .map(|date| date.timestamp())
+    })
+}
+
 fn find_header_end(buffer: &[u8]) -> Option<usize> {
     buffer.windows(4).position(|window| window == b"\r\n\r\n")
 }
@@ -526,6 +582,14 @@ mod tests {
         assert_eq!(host_header("example.com", 443), "example.com");
         assert_eq!(host_header("example.com", 8443), "example.com:8443");
         assert_eq!(host_header("::1", 8443), "[::1]:8443");
+    }
+
+    #[test]
+    fn parses_the_date_header() {
+        let head = "HTTP/1.1 200 OK\r\nServer: x\r\ndate: Sat, 05 Dec 2026 15:21:23 GMT";
+        assert_eq!(parse_date_header(head), Some(1_796_484_083));
+        assert_eq!(parse_date_header("HTTP/1.1 200 OK\r\nDate: soon"), None);
+        assert_eq!(parse_date_header("HTTP/1.1 200 OK\r\nServer: x"), None);
     }
 
     #[test]

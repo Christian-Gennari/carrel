@@ -488,6 +488,10 @@ impl DaemonCore {
         // The guard blocks the radio again when it drops, after both success and
         // failure. A panic unwinding through this function drops it as well.
         let _guard: RadioGuard = self.radio.hold("sync")?;
+        // A wrong clock breaks TLS (a renewed certificate is "not valid
+        // yet"), so it is corrected first, from a server this sync contacts.
+        crate::clock::correct_from(&crate::clock::sources(&self.state_dir, self.update.url()))
+            .await;
         let summary = self.sync_backends().await?;
         // The radio guard is still alive here: updates are checked and
         // downloaded only inside a sync session's window (rule 2).

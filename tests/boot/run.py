@@ -854,8 +854,25 @@ def check_image(image: Path, update_dir: Path, out: Path) -> None:
         "/usr/share/zoneinfo/America/New_York",
         "/usr/lib/systemd/system/carrel-online-update-test.service",
         "/usr/lib/carrel/online-update-test",
+        "/usr/lib/systemd/system/carrel-clock-test.service",
     ):
         expect(root_file(path).exists(), f"missing {path}", failures)
+    # The clock test hook proves what carreld may do only with its sandbox.
+    sandbox_keys = ("User", "Group", "NoNewPrivileges", "PrivateTmp", "ProtectHome",
+                    "ProtectSystem", "ReadWritePaths", "CapabilityBoundingSet")
+
+    def sandbox(unit: str) -> dict[str, str]:
+        lines = root_file(unit).read_text().splitlines()
+        return {key: value for key, _, value in (line.partition("=") for line in lines)
+                if key in sandbox_keys}
+
+    expect(sandbox("/usr/lib/systemd/system/carreld.service")
+           == sandbox("/usr/lib/systemd/system/carrel-clock-test.service"),
+           "carrel-clock-test.service does not use carreld.service's sandbox", failures)
+    expect(b"timedate1" in root_file("/usr/bin/carreld").read_bytes(),
+           "carreld does not call systemd-timedated", failures)
+    expect(root_file("/usr/lib/systemd/systemd-timedated").exists(),
+           "systemd-timedated is missing", failures)
     installer = root_file("/usr/lib/carrel/installer").read_text()
     expect("Start Carrel" in installer and "Install Carrel" in installer,
            "installer menu does not offer Start Carrel / Install Carrel", failures)
@@ -1613,6 +1630,32 @@ def scenario_shutdown_sync(image: Path, out: Path, timeout: float) -> None:
     if elapsed < 12:
         raise BootError(f"power off took {elapsed:.1f} s; it did not wait for the sync")
     print(f"shutdown-sync: PASS (power off took {elapsed:.1f} s)", flush=True)
+
+
+def scenario_clock(image: Path, out: Path, timeout: float) -> None:
+    """carreld, in its own sandbox, moves the clock through systemd-timedated
+    (the call a sync makes when the server's Date differs)."""
+    disk = out / "test" / "clock" / "disk.img"
+    disk.parent.mkdir(parents=True, exist_ok=True)
+    run("cp", "--sparse=always", image, disk)
+    parts = read_gpt(disk)
+    data = part_named(parts, "carrel-data")
+    with mounted(disk, data, "ext4", writable=True, root=out / "test") as root:
+        marker = root / ".carrel" / "clock-test"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("")
+    with Qemu("clock", out, "uefi", [{"path": disk, "format": "raw"}]) as qemu:
+        qemu.wait(r"CARREL-TEST-CLOCK: before \d+", timeout)
+        text = qemu.wait(r"CARREL-TEST-CLOCK: after \d+", 60)
+        tail = qemu.serial_tail()
+        qemu.powerdown()
+    before = int(re.findall(r"CARREL-TEST-CLOCK: before (\d+)", text)[-1])
+    after = int(re.findall(r"CARREL-TEST-CLOCK: after (\d+)", text)[-1])
+    if not 3590 <= after - before <= 3700:
+        raise BootError(
+            f"carreld clock --shift 3600 moved the clock by {after - before} s\n"
+            f"--- serial tail ---\n{tail}")
+    print(f"clock: PASS (moved {after - before} s)", flush=True)
 
 
 def palette_run(qemu: Qemu, query: str) -> None:
@@ -2593,7 +2636,7 @@ def main() -> int:
                                  "palette-power", "typing-slow-disk", "update",
                                  "online", "secureboot",
                                  "update-secureboot", "mac", "release",
-                                 "release-mac", "actions"))
+                                 "release-mac", "actions", "clock"))
     parser.add_argument("--swedish", action="store_true",
                         help="enable Swedish layout typing checks in the 'actions' scenario")
     parser.add_argument("--timeout", type=float, default=300.0,
@@ -2638,6 +2681,8 @@ def main() -> int:
                              swedish=args.swedish)
         if args.scenario in ("all", "shutdown-sync"):
             scenario_shutdown_sync(args.image, args.out, args.timeout)
+        if args.scenario in ("all", "clock"):
+            scenario_clock(args.image, args.out, args.timeout)
         if args.scenario in ("all", "palette-power"):
             scenario_palette_power(args.image, args.out, args.timeout)
         if args.scenario in ("all", "typing-slow-disk"):

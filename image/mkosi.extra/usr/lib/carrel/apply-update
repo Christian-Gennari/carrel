@@ -29,6 +29,22 @@ esac
 base=/data/.carrel/update
 [ -d "$base/payload" ] || exit 0
 
+# Never install a release that is not newer than the running one.  sysupdate
+# would skip the root, but the boot entry and grubenv below would still move
+# to the other slot and boot whatever it holds.
+running="$(sed -n 's/^IMAGE_VERSION=["'\'']\{0,1\}\([^"'\'']*\).*/\1/p' /usr/lib/os-release)"
+payload_root="$(ls -1 "$base/payload"/carrel-root-*.raw 2>/dev/null | head -1 || true)"
+version="${payload_root##*/carrel-root-}"
+version="${version%.raw}"
+if [ -n "$running" ] && [ -n "$payload_root" ] &&
+        [ "$(printf '%s\n%s\n' "$version" "$running" | sort -V | tail -1)" = "$running" ]; then
+    log "payload $version is not newer than the running $running; discarding it"
+    mv "$base" "$base.applied"
+    rm -rf "$base.applied"
+    sync
+    exit 0
+fi
+
 defs=/run/carrel-update.d
 kdefs=/run/carrel-update-kernel.d
 mkdir -p "$defs" "$kdefs"
