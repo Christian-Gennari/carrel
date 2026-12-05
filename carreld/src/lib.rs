@@ -5,6 +5,7 @@
 //! service (WP4). Policy lives in [`daemon`], D-Bus glue in [`dbus`]; everything
 //! outside the platform adapters is pure Rust and testable with fakes.
 
+pub mod clock;
 pub mod config;
 pub mod daemon;
 pub mod dbus;

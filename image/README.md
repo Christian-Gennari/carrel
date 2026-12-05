@@ -33,7 +33,7 @@ systemd-repart creates the table from `mkosi.repart/`:
 | data | ≥ 2 GiB | ext4 | grows to fill the disk |
 
 The two root slots are labelled `carrel-root-<version>`
-(`carrel-root-0.2.7` and `carrel-root-0` in a fresh image). The version in the
+(`carrel-root-0.2.8` and `carrel-root-0` in a fresh image). The version in the
 label is what systemd-sysupdate compares; both slots deliberately share the
 same label prefix so sysupdate can pick the older one. The data and hash
 partition UUIDs are fixed (`1111…`/`2222…` for roots, `5555…`/`6666…` for
@@ -238,6 +238,24 @@ window. `UpdateStatus()` returns `none`, `available <version>`,
 stages the verified payload and starts `carrel-update.service`. `carreld
 update --url …` is the manual equivalent used by the QEMU online test.
 
+sysupdate's `check-new` compares the release with the staging directory, not
+with the running system, so it always names the newest release. The daemon
+offers it only when it is newer than the running `IMAGE_VERSION` (from
+`/usr/lib/os-release`) and drops a staged release that is not; up to 0.2.7 a
+device offered its own or an older release again. `apply-update` also
+discards a payload that is not newer, because its boot entry and grubenv
+steps would switch to the other slot even when sysupdate wrote nothing.
+
+There is no NTP. At the start of each sync, before any backend, the daemon
+reads the `Date` header of the sync server (only when it uses the public web
+PKI; a pinned certificate proves no time) or of the update URL, over TLS that
+checks the chain and host name at a time the chain is valid. A date inside
+that validity window, after 2026-12-01 and 30 s or more away from the device
+clock moves the clock and the RTC through `systemd-timedated`
+(`carreld/src/clock.rs`). Before 0.2.8 a slow clock broke the sync for
+minutes after a server renewed its certificate ("certificate not valid
+yet").
+
 ## Kernel and updates
 
 Devices on 0.1.0 and 0.2.0 carry `6.12.116+deb13-amd64` on their ESP, and
@@ -261,7 +279,7 @@ the kernel version, not the release version, so `carreld update` and
 asserts on a wildcard followed by a slash in `MatchPattern`). The kernel pass
 runs before the root/entry pass. 0.3.0 and later entries (and the GRUB menu)
 name `/carrel/<kernel-version>/initrd`; every release before 0.3.0 (0.2.2,
-0.2.3, 0.2.4, 0.2.5, 0.2.6, 0.2.7) keeps the shared `/carrel/initrd` because a 0.1.0/0.2.0
+0.2.3, 0.2.4, 0.2.5, 0.2.6, 0.2.7, 0.2.8) keeps the shared `/carrel/initrd` because a 0.1.0/0.2.0
 device cannot install a new initrd and updates straight to the newest release.
 0.2.1 shipped 6.12.117 without the kernel transfer, so it cannot boot a 0.2.2
 payload and stays on 0.2.1 safely.
