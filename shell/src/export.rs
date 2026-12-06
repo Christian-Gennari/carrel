@@ -403,14 +403,12 @@ impl ExportState {
         })
     }
 
+    /// `carreld` takes one path below the writing folder (a file or a
+    /// folder) or `all` for everything.
     fn selection(&self) -> Vec<String> {
         match self.target {
-            ExportTarget::Current => self
-                .current_file
-                .clone()
-                .map(|path| vec![format!("current:{path}")])
-                .unwrap_or_default(),
-            ExportTarget::Folder => vec![format!("folder:{}", self.folder)],
+            ExportTarget::Current => self.current_file.clone().into_iter().collect(),
+            ExportTarget::Folder => vec![self.folder.clone()],
             ExportTarget::Everything => vec!["all".to_owned()],
         }
     }
@@ -541,14 +539,19 @@ fn cycle<T: Clone + PartialEq>(list: &[T], current: &T, delta: i32) -> T {
     list[((index + delta).rem_euclid(len)) as usize].clone()
 }
 
-/// The folder a finished export went into. The daemon may return the folder
-/// itself or the file it wrote; both read as the last real folder name.
+/// The folder on the drive a finished export went into, or nothing when it
+/// went to the drive's top level. The daemon returns the folder (or the file)
+/// it wrote under udisks2's mount point `/media/<user>/<drive>/`; that mount
+/// folder is named after the file system's UUID or label and means nothing
+/// to the writer, so only what lies below it counts.
 pub fn export_location(path: &str) -> Option<String> {
     let trimmed = path.trim_end_matches('/');
-    if trimmed.is_empty() {
-        return None;
-    }
-    let name = trimmed.rsplit('/').next()?;
+    let on_drive = match trimmed.strip_prefix("/media/") {
+        // Skip `<user>/<drive>`.
+        Some(rest) => rest.splitn(3, '/').nth(2).unwrap_or_default(),
+        None => trimmed.rsplit_once('/').map_or(trimmed, |(_, name)| name),
+    };
+    let name = on_drive.rsplit('/').next().unwrap_or_default();
     let looks_like_file = name
         .rsplit_once('.')
         .map(|(stem, extension)| {
@@ -559,13 +562,12 @@ pub fn export_location(path: &str) -> Option<String> {
         })
         .unwrap_or(false);
     let folder = if looks_like_file {
-        trimmed
-            .rsplit_once('/')
-            .map(|(parent, _)| parent.rsplit('/').next().unwrap_or_default())?
+        on_drive.rsplit_once('/').map(|(parent, _)| parent)?
     } else {
-        name
+        on_drive
     };
-    if folder.is_empty() || folder == "media" || folder == "carrel" {
+    let folder = folder.rsplit('/').next().unwrap_or_default();
+    if folder.is_empty() {
         None
     } else {
         Some(folder.to_owned())
@@ -586,7 +588,7 @@ pub fn imported_heading(files: usize, drive: &str) -> String {
     )
 }
 
-fn free_space(bytes: u64) -> String {
+fn drive_size(bytes: u64) -> String {
     const GB: f64 = 1_000_000_000.0;
     if bytes >= 1_000_000_000 {
         format!("{:.1} GB", bytes as f64 / GB)
@@ -1100,10 +1102,10 @@ impl ExportPage {
                 state.folder_label(),
                 state.current_drive().map(|drive| {
                     trf(
-                        "export.free",
+                        "export.drive",
                         &[
                             ("drive", &drive.label),
-                            ("size", &free_space(drive.free_bytes)),
+                            ("size", &drive_size(drive.size_bytes)),
                         ],
                     )
                 }),
@@ -1113,6 +1115,7 @@ impl ExportPage {
                 state.drives.len(),
             )
         };
+        let importing = self.state.borrow().mode == ExportMode::Import;
         for kind in self.state.borrow().rows() {
             let (name, value, dim, changeable) = match kind {
                 ExportRow::What => (
@@ -1137,7 +1140,11 @@ impl ExportPage {
                 ExportRow::Folder => (tr("export.folder"), folder.clone(), false, folder_count > 0),
                 ExportRow::Format => (tr("export.format"), format.label().to_owned(), false, true),
                 ExportRow::To => (
-                    tr("export.to"),
+                    if importing {
+                        tr("export.from")
+                    } else {
+                        tr("export.to")
+                    },
                     drive
                         .clone()
                         .unwrap_or_else(|| tr("export.insert_drive").to_owned()),
@@ -1189,7 +1196,7 @@ mod tests {
         Drive {
             id: "usb-1".into(),
             label: "CARREL USB".into(),
-            free_bytes: 12_400_000_000,
+            size_bytes: 12_400_000_000,
         }
     }
 
@@ -1283,7 +1290,7 @@ mod tests {
             Drive {
                 id: "usb-2".into(),
                 label: "ARCHIVE".into(),
-                free_bytes: 2_000_000_000,
+                size_bytes: 2_000_000_000,
             },
         ]);
         state.move_by(1);
@@ -1305,7 +1312,7 @@ mod tests {
             effect,
             ExportEffect::Export {
                 request: ExportRequest {
-                    selection: vec!["current:The quiet morning.md".into()],
+                    selection: vec!["The quiet morning.md".into()],
                     format: "docx".into(),
                     drive_id: "usb-1".into(),
                 },
@@ -1340,7 +1347,7 @@ mod tests {
         let ExportEffect::Export { request, .. } = state.choose().unwrap() else {
             panic!("expected an export");
         };
-        assert_eq!(request.selection, vec!["folder:Novel"]);
+        assert_eq!(request.selection, vec!["Novel"]);
     }
 
     #[test]
@@ -1391,10 +1398,26 @@ mod tests {
             Some("Carrel export 2026-11-13")
         );
         assert_eq!(
-            export_location("/media/carrel/usb-1/The quiet morning.docx").as_deref(),
-            Some("usb-1")
+            export_location("/media/carrel/usb-1/Novel/Part one.docx").as_deref(),
+            Some("Novel")
         );
         assert_eq!(export_location(""), None);
+    }
+
+    #[test]
+    fn the_drive_top_level_names_no_folder() {
+        // A single file goes to the top of the drive; the mount folder
+        // (named after the file system) is not a folder the writer knows.
+        assert_eq!(export_location("/media/root/C42E-EF92"), None);
+        assert_eq!(export_location("/media/root/C42E-EF92/"), None);
+        assert_eq!(
+            export_location("/media/root/C42E-EF92/The quiet morning.docx"),
+            None
+        );
+        assert_eq!(
+            export_location("/media/root/STICK/Novel").as_deref(),
+            Some("Novel")
+        );
     }
 
     #[test]
@@ -1515,16 +1538,16 @@ mod tests {
             Drive {
                 id: "usb-2".into(),
                 label: "ARCHIVE".into(),
-                free_bytes: 2_000_000_000,
+                size_bytes: 2_000_000_000,
             },
         ]);
         assert_eq!(state.current_drive().unwrap().label, "ARCHIVE");
     }
 
     #[test]
-    fn free_space_is_readable() {
-        assert_eq!(free_space(12_400_000_000), "12.4 GB");
-        assert_eq!(free_space(620_000_000), "620 MB");
+    fn drive_size_is_readable() {
+        assert_eq!(drive_size(12_400_000_000), "12.4 GB");
+        assert_eq!(drive_size(620_000_000), "620 MB");
     }
 
     #[test]

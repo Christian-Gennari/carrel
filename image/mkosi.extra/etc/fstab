@@ -4,4 +4,7 @@
 # Root itself is a read-only erofs slot and is mounted by the initrd, so it has
 # no fstab entry.
 PARTUUID=44444444-4444-4444-8444-444444444444 /boot vfat umask=0077,nofail,x-systemd.device-timeout=10s 0 2
+# udisks2 mounts USB drives for Export/Import under /media/root; the root is
+# read-only, so /media is a small tmpfs.
+tmpfs /media tmpfs mode=0755,nosuid,nodev,noexec,size=1M 0 0
 PARTUUID=33333333-3333-4333-8333-333333333333 /data ext4 defaults,noatime,nofail,x-systemd.growfs,x-systemd.device-timeout=10s 0 2

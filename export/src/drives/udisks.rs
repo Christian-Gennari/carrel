@@ -10,7 +10,7 @@ use super::{DriveInfo, Drives, MOUNT_OPTIONS};
 use crate::{Error, Result};
 
 const SERVICE: &str = "org.freedesktop.UDisks2";
-const MANAGER_PATH: &str = "/org/freedesktop/UDisks2";
+const MANAGER_PATH: &str = "/org/freedesktop/UDisks2/Manager";
 const MANAGER_INTERFACE: &str = "org.freedesktop.UDisks2.Manager";
 const BLOCK_INTERFACE: &str = "org.freedesktop.UDisks2.Block";
 const FILESYSTEM_INTERFACE: &str = "org.freedesktop.UDisks2.Filesystem";
@@ -151,7 +151,7 @@ impl Drives for UDisksDrives {
 }
 
 /// udisks accepts a comma-separated mount-options string and a flag that keeps
-/// the desktop from asking for a password. The daemon runs as `writer`.
+/// polkit from asking for a password. The daemon runs as root.
 fn mount_options() -> HashMap<&'static str, Value<'static>> {
     let mut options = HashMap::new();
     options.insert("options", Value::from(MOUNT_OPTIONS));

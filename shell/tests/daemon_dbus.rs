@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use carrel_protocol::{LibraryBook, LibraryItem, LibraryItemKind, LibraryPage};
 use carrel_shell::daemon::{DaemonClient, ZbusDaemon};
+use carrel_shell::export::{ExportEffect, ExportPrefs, ExportState};
 use carreld::library::LibraryCache;
 
 struct KillOnDrop(Child);
@@ -65,7 +66,13 @@ fn start_bus(dir: &Path) -> (KillOnDrop, String) {
     (KillOnDrop(child), address)
 }
 
-fn start_daemon(writing: &Path, state: &Path, rfkill: &Path, address: &str) -> KillOnDrop {
+fn start_daemon(
+    writing: &Path,
+    state: &Path,
+    rfkill: &Path,
+    usb: &Path,
+    address: &str,
+) -> KillOnDrop {
     let exe = std::env::current_exe().expect("the test binary");
     let child = Command::new(exe)
         .args(["--exact", "daemon_helper", "--nocapture"])
@@ -76,6 +83,8 @@ fn start_daemon(writing: &Path, state: &Path, rfkill: &Path, address: &str) -> K
         .env("CARREL_DBUS_ANONYMOUS", "1")
         // No /sys in the test: an empty rfkill directory means "no radio".
         .env("CARREL_RFKILL_DIR", rfkill)
+        // One fake USB drive backed by a folder, in place of udisks2.
+        .env(carreld::export::FAKE_DRIVES_ENV, usb)
         .env("RUST_LOG", "carreld=warn")
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
@@ -92,6 +101,8 @@ fn the_shell_client_commits_and_reads_history_through_the_real_daemon() {
     let rfkill = dir.path().join("rfkill");
     std::fs::create_dir_all(&writing).unwrap();
     std::fs::create_dir_all(&state).unwrap();
+    let usb = dir.path().join("usb");
+    std::fs::create_dir_all(&usb).unwrap();
     std::fs::create_dir_all(rfkill.join("rfkill0")).unwrap();
     std::fs::write(rfkill.join("rfkill0/type"), "wlan\n").unwrap();
     std::fs::write(rfkill.join("rfkill0/soft"), "1").unwrap();
@@ -137,7 +148,7 @@ fn the_shell_client_commits_and_reads_history_through_the_real_daemon() {
     }
 
     let (_bus, address) = start_bus(dir.path());
-    let _daemon = start_daemon(&writing, &state, &rfkill, &address);
+    let _daemon = start_daemon(&writing, &state, &rfkill, &usb, &address);
 
     std::fs::write(writing.join("note.md"), "first version").unwrap();
 
@@ -210,6 +221,34 @@ fn the_shell_client_commits_and_reads_history_through_the_real_daemon() {
     assert_eq!(options.books[0].title, "The Quiet Hours");
     assert_eq!(options.authors, vec!["Mara Ellison"]);
     assert_eq!(options.topics, vec!["writing"]);
+
+    // The Export screen lists the plugged-in drive and exports to it.
+    let drives = daemon.list_drives().expect("ListDrives over D-Bus");
+    assert_eq!(drives.len(), 1, "{drives:?}");
+    assert_eq!(drives[0].id, carreld::export::FAKE_DRIVE_ID);
+    assert_eq!(drives[0].label, carreld::export::FAKE_DRIVE_NAME);
+    assert!(drives[0].size_bytes > 0);
+    // The request is the one the Export screen makes for the open file.
+    let mut screen = ExportState::default();
+    screen.open(&ExportPrefs::default(), Some("note.md".into()), Vec::new());
+    screen.on_drives(drives.clone());
+    let Some(ExportEffect::Export { request, .. }) = screen.choose() else {
+        panic!("the Export screen did not offer an export");
+    };
+    let destination = daemon
+        .export(request.selection, request.format, request.drive_id)
+        .expect("Export over D-Bus");
+    let exported = std::fs::read_dir(&destination)
+        .unwrap_or_else(|error| panic!("read {destination}: {error}"))
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    assert!(
+        exported
+            .iter()
+            .any(|path| std::fs::read_to_string(path).ok().as_deref()
+                == Some("first version with more words")),
+        "the note is not on the drive: {exported:?}"
+    );
 }
 
 /// Runs only in the child process started by the test above.

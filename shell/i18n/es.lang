@@ -348,7 +348,7 @@ export.imported.other = {count} archivos importados de {drive}
 export.import_usb = Importar de una memoria USB
 export.instead = Mejor exportar
 export.untouched = No se quitó nada de tus textos.
-export.free = {drive} · {size} libres
+export.drive = {drive} · {size}
 export.what = Qué
 export.current = Archivo actual · {name}
 export.current_none = Archivo actual · ninguno abierto
@@ -357,6 +357,7 @@ export.everything = Todo
 export.folder = Carpeta
 export.format = Formato
 export.to = Destino
+export.from = Origen
 export.insert_drive = Conecta una memoria USB
 
 sync.title = Sincronización
@@ -438,7 +439,6 @@ wifi.locked = protegida
 wifi.open = abierta
 
 daemon.not_running = carreld no está en marcha. {message}
-daemon.no_drives = Las memorias USB llegan con el servicio de exportación (WP6).
 daemon.not_synced = Aún sin sincronizar.
 daemon.up_to_date = Ya está al día.
 daemon.paired_with = Vinculado con {name}.

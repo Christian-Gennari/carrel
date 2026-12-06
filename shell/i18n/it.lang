@@ -348,7 +348,7 @@ export.imported.other = {count} file importati da {drive}
 export.import_usb = Importa da chiavetta USB
 export.instead = Esporta invece
 export.untouched = Nulla è stato tolto dai tuoi scritti.
-export.free = {drive} · {size} liberi
+export.drive = {drive} · {size}
 export.what = Cosa
 export.current = File corrente · {name}
 export.current_none = File corrente · nessuno aperto
@@ -357,6 +357,7 @@ export.everything = Tutto
 export.folder = Cartella
 export.format = Formato
 export.to = Verso
+export.from = Da
 export.insert_drive = Inserisci una chiavetta USB
 
 sync.title = Sincronizzazione
@@ -438,7 +439,6 @@ wifi.locked = protetta
 wifi.open = aperta
 
 daemon.not_running = carreld non è in esecuzione. {message}
-daemon.no_drives = Le chiavette USB arrivano con il servizio di esportazione (WP6).
 daemon.not_synced = Non ancora sincronizzato.
 daemon.up_to_date = Già aggiornato.
 daemon.paired_with = Abbinato a {name}.

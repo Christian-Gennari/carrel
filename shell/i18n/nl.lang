@@ -348,7 +348,7 @@ export.imported.other = {count} bestanden geïmporteerd van {drive}
 export.import_usb = Importeren van USB-stick
 export.instead = Toch exporteren
 export.untouched = Er is niets uit je teksten verwijderd.
-export.free = {drive} · {size} vrij
+export.drive = {drive} · {size}
 export.what = Wat
 export.current = Huidig bestand · {name}
 export.current_none = Huidig bestand · niets open
@@ -357,6 +357,7 @@ export.everything = Alles
 export.folder = Map
 export.format = Formaat
 export.to = Naar
+export.from = Van
 export.insert_drive = Steek een USB-stick in
 
 sync.title = Synchronisatie
@@ -438,7 +439,6 @@ wifi.locked = beveiligd
 wifi.open = open
 
 daemon.not_running = carreld draait niet. {message}
-daemon.no_drives = USB-sticks komen met de exportdienst (WP6).
 daemon.not_synced = Nog niet gesynchroniseerd.
 daemon.up_to_date = Al bijgewerkt.
 daemon.paired_with = Gekoppeld met {name}.

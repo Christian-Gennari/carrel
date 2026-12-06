@@ -153,14 +153,35 @@ pub struct LibraryFilterOptions {
     pub topics: Vec<String>,
 }
 
-/// A removable drive for the Export screen. Owned by WP6; `ListDrives` is not
-/// on the D-Bus interface yet, so [`ZbusDaemon`] reports it as unsupported.
+/// A removable drive for the Export screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Drive {
     pub id: String,
     pub label: String,
-    /// Free space in bytes.
-    pub free_bytes: u64,
+    /// The drive's size in bytes. Free space is unknown until `carreld`
+    /// mounts the drive, which it does only for an export or import.
+    pub size_bytes: u64,
+}
+
+/// One entry of `ListDrives()` as `carreld::export::UsbDrive` sends it:
+/// `(id, name, size, mounted, mount_point)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, zbus::zvariant::Type)]
+struct WireDrive {
+    id: String,
+    name: String,
+    size: u64,
+    mounted: bool,
+    mount_point: String,
+}
+
+impl From<WireDrive> for Drive {
+    fn from(drive: WireDrive) -> Self {
+        Self {
+            id: drive.id,
+            label: drive.name,
+            size_bytes: drive.size,
+        }
+    }
 }
 
 /// A sync backend, with the exact strings `styłosd` accepts on `Pair`.
@@ -343,7 +364,7 @@ pub trait DaemonClient: Send + Sync + 'static {
     /// `Suspend()`: the same as closing the lid. The caller saves first.
     fn suspend(&self) -> Result<(), DaemonError>;
 
-    /// `ListDrives()`. Not on the daemon interface yet (WP6 adds it).
+    /// `ListDrives()`: removable drives, never mounted by the call.
     fn list_drives(&self) -> Result<Vec<Drive>, DaemonError>;
 
     /// `Export(selection, format, drive_id)` → the path written.
@@ -663,7 +684,16 @@ impl DaemonClient for ZbusDaemon {
     }
 
     fn list_drives(&self) -> Result<Vec<Drive>, DaemonError> {
-        Err(DaemonError::unsupported(tr("daemon.no_drives")))
+        self.block_on(async {
+            let connection = self.connector.connection().await.map_err(map_zbus)?;
+            let proxy = self.connector.proxy(&connection).await.map_err(map_zbus)?;
+            let reply = proxy
+                .call_method("ListDrives", &())
+                .await
+                .map_err(map_zbus)?;
+            let drives: Vec<WireDrive> = reply.body().deserialize().map_err(map_zbus)?;
+            Ok(drives.into_iter().map(Drive::from).collect())
+        })
     }
 
     fn export(
@@ -1024,7 +1054,7 @@ impl FakeDaemon {
                 drives: vec![Drive {
                     id: "usb-1".into(),
                     label: "CARREL USB".into(),
-                    free_bytes: 12_400_000_000,
+                    size_bytes: 12_400_000_000,
                 }],
                 // CARREL_FAKE_UPDATE=none: no update waiting (the website's
                 // Settings shot); otherwise one is ready, for Settings' top row.
@@ -1924,6 +1954,10 @@ mod tests {
         assert_eq!(
             <LibraryFilterOptions as Type>::SIGNATURE,
             <carreld::library::LibraryFilterOptions as Type>::SIGNATURE
+        );
+        assert_eq!(
+            <WireDrive as Type>::SIGNATURE,
+            <carreld::export::UsbDrive as Type>::SIGNATURE
         );
     }
 

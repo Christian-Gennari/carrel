@@ -413,8 +413,10 @@ class Qemu:
     def __init__(self, name: str, out: Path, mode: str,
                  disks: list[dict], *, usb: dict | None = None,
                  network: bool = False, secure: bool = False,
-                 vars_from: Path | None = None) -> None:
+                 vars_from: Path | None = None, xhci: bool = False) -> None:
         self.name = name
+        # A USB controller with no drive yet, for plug_usb().
+        self.xhci = xhci
         self.secure = secure
         self.vars_from = vars_from
         self.out = out
@@ -481,8 +483,9 @@ class Qemu:
                 "-drive", f"if=pflash,format=raw,file={self.vars}",
             ]
 
-        if self.usb is not None:
+        if self.usb is not None or self.xhci:
             cmd += ["-device", "qemu-xhci,id=xhci"]
+        if self.usb is not None:
             cmd += [
                 "-drive", f"if=none,id=usb,format={self.usb['format']},file={self.usb['path']}",
                 "-device", "usb-storage,drive=usb,bootindex=0",
@@ -595,6 +598,23 @@ class Qemu:
             if light and stddev < 0.01:
                 return f"[{self.name}] screenshot has no contrast (stddev={stddev})"
         return ""
+
+    def plug_usb(self, path: Path, ident: str = "stick") -> None:
+        """Hot-plug a raw disk as a USB stick, like a user plugging it in."""
+        assert self.qmp is not None and self.xhci
+        self.qmp.command("blockdev-add", **{
+            "node-name": ident, "driver": "raw",
+            "file": {"driver": "file", "filename": str(path)},
+        })
+        self.qmp.command("device_add", driver="usb-storage", drive=ident,
+                         id=ident, bus="xhci.0")
+
+    def unplug_usb(self, ident: str = "stick") -> None:
+        """Pull a stick that plug_usb() attached."""
+        assert self.qmp is not None
+        self.qmp.command("device_del", id=ident)
+        time.sleep(2.0)
+        self.qmp.command("blockdev-del", **{"node-name": ident})
 
     def reset(self) -> None:
         assert self.qmp is not None
@@ -2394,7 +2414,11 @@ def scenario_actions(image: Path, out: Path, timeout: float,
     shots = base / "shots"
     shots.mkdir(parents=True, exist_ok=True)
 
-    with Qemu("actions", out, "uefi", [{"path": disk, "format": "raw"}]) as qemu:
+    stick = base / "stick.img"
+    stick_part = make_usb_disk(stick, "vfat")
+
+    with Qemu("actions", out, "uefi", [{"path": disk, "format": "raw"}],
+              xhci=True) as qemu:
         # 1. First run -> editor.
         boot_to_editor(qemu, timeout, first_run=True)
         runtime_check(qemu)
@@ -2484,17 +2508,46 @@ def scenario_actions(image: Path, out: Path, timeout: float,
         qemu.key("esc")
         time.sleep(0.6)
 
-        # 10. Export & Import screen (Ctrl+E, I, E).
+        # 10. Export & Import screen (Ctrl+E, I, E), then plug in a USB stick
+        # while the screen is open and export the current file to it.
         qemu.key("ctrl-e")
         time.sleep(1.0)
-        _ocr_expect(qemu, shots / "export.png", r"Export",
-                    "Ctrl+E did not open Export")
+        _ocr_expect(qemu, shots / "export.png", r"Insert a USB drive",
+                    "Ctrl+E did not open Export without a drive")
         qemu.key("i")
         time.sleep(0.8)
         _ocr_expect(qemu, shots / "import.png", r"Import",
                     "I did not switch Export to Import")
         qemu.key("e")
         time.sleep(0.6)
+        qemu.plug_usb(stick)
+        # The screen asks carreld for drives every 2 s; a 512 MiB stick
+        # shows as about "535 MB".
+        _ocr_expect(qemu, shots / "export-drive.png", r"53\d MB|QEMU",
+                    "the Export screen did not show the plugged-in USB drive",
+                    retries=20)
+        qemu.key("ret")
+        _ocr_expect(qemu, shots / "export-done.png", r"Safe to remove",
+                    "the export to the USB drive did not finish", retries=30)
+        qemu.key("esc")
+        time.sleep(0.6)
+
+        # 10b. The export powered the stick off: pull it, plug it in again and
+        # import what is on it (the file just exported) into Imported/.
+        qemu.unplug_usb("stick")
+        qemu.key("ctrl-e")
+        time.sleep(1.0)
+        qemu.key("i")
+        time.sleep(0.8)
+        qemu.plug_usb(stick, "stick2")
+        # OCR misses the highlighted drive row here; the line under the title
+        # changes from "Plug in a drive…" to "Copies .md…" once one is listed.
+        _ocr_expect(qemu, shots / "import-drive.png", r"Copies \.md",
+                    "the Import screen did not show the plugged-in USB drive",
+                    retries=20)
+        qemu.key("ret")
+        _ocr_expect(qemu, shots / "import-done.png", r"Imported \d+ files? from",
+                    "the import from the USB drive did not finish", retries=30)
         qemu.key("esc")
         time.sleep(0.6)
 
@@ -2587,12 +2640,26 @@ def scenario_actions(image: Path, out: Path, timeout: float,
             expect("@" not in body,
                    f"Esc from Ctrl+' Quotes palette left stray '@': {body!r}",
                    failures)
+        imported = [path for path in (writing / "Imported").rglob("*.md")
+                    if path.is_file()]
+        expect(any("Body text." in path.read_text(errors="replace")
+                   for path in imported),
+               f"the import did not copy the note into Imported/: {imported}",
+               failures)
         first_doc = writing / "First draft.md"
         expect(first_doc.is_file(),
                "First document was not auto-named 'First draft.md'", failures)
         if first_doc.is_file():
             expect("Alpha line." in first_doc.read_text(errors="replace"),
                    "First draft.md missing typed text", failures)
+
+    # The export wrote the current file (Renamed Note) to the stick as Markdown.
+    with mounted(stick, stick_part, "vfat", root=out / "test",
+                 extra_options=USB_FILESYSTEMS["vfat"][2]) as root:
+        exported = [path for path in root.rglob("*.md") if path.is_file()]
+        expect(any("Body text." in path.read_text(errors="replace")
+                   for path in exported),
+               f"the exported note is not on the USB stick: {exported}", failures)
 
     if failures:
         raise BootError("actions disk checks failed: " + "; ".join(failures))

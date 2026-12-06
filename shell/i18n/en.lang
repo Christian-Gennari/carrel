@@ -361,7 +361,7 @@ export.imported.other = Imported {count} files from {drive}
 export.import_usb = Import from a USB drive
 export.instead = Export instead
 export.untouched = Nothing was removed from your writing.
-export.free = {drive} · {size} free
+export.drive = {drive} · {size}
 export.what = What
 export.current = Current file · {name}
 export.current_none = Current file · no file open
@@ -370,6 +370,7 @@ export.everything = Everything
 export.folder = Folder
 export.format = Format
 export.to = To
+export.from = From
 export.insert_drive = Insert a USB drive
 
 # Sync and pairing
@@ -454,7 +455,6 @@ wifi.open = open
 
 # Sentences from the daemon that the screens show
 daemon.not_running = carreld is not running. {message}
-daemon.no_drives = USB drives arrive with the export service (WP6).
 daemon.not_synced = Not synced yet.
 daemon.up_to_date = Already up to date.
 daemon.paired_with = Paired with {name}.
