@@ -26,8 +26,9 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=strict
-# /data holds writing, history and sync state; /run is used by logind.
-ReadWritePaths=/data /run
+# /data holds writing, history and sync state; /run is used by logind;
+# /media holds the USB drive udisks2 mounts for an export or import.
+ReadWritePaths=/data /run -/media
 # rfkill writes /sys/class/rfkill/*/soft, which needs CAP_NET_ADMIN.
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_CHOWN CAP_FOWNER
 TimeoutStopSec=20

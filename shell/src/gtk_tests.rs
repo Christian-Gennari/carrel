@@ -598,7 +598,7 @@ fn a_drive_arriving_enables_export() {
     shell.daemon.set_drives(vec![Drive {
         id: "usb-1".into(),
         label: "CARREL USB".into(),
-        free_bytes: 12_400_000_000,
+        size_bytes: 12_400_000_000,
     }]);
     pump(|| shell.export.can_export());
 }

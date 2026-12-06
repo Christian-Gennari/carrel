@@ -348,7 +348,7 @@ export.imported.other = {drive} aygıtından {count} dosya alındı
 export.import_usb = USB bellekten içe aktar
 export.instead = Bunun yerine dışa aktar
 export.untouched = Yazılarınızdan hiçbir şey silinmedi.
-export.free = {drive} · {size} boş
+export.drive = {drive} · {size}
 export.what = Ne
 export.current = Geçerli dosya · {name}
 export.current_none = Geçerli dosya · açık dosya yok
@@ -357,6 +357,7 @@ export.everything = Her şey
 export.folder = Klasör
 export.format = Biçim
 export.to = Nereye
+export.from = Nereden
 export.insert_drive = USB bellek takın
 
 sync.title = Eşitleme
@@ -438,7 +439,6 @@ wifi.locked = kilitli
 wifi.open = açık
 
 daemon.not_running = carreld çalışmıyor. {message}
-daemon.no_drives = USB bellekler dışa aktarma hizmetiyle gelecek (WP6).
 daemon.not_synced = Henüz eşitlenmedi.
 daemon.up_to_date = Zaten güncel.
 daemon.paired_with = {name} ile eşleştirildi.

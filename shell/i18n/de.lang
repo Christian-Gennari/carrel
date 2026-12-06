@@ -348,7 +348,7 @@ export.imported.other = {count} Dateien von {drive} importiert
 export.import_usb = Von USB-Stick importieren
 export.instead = Stattdessen exportieren
 export.untouched = Von deinen Texten wurde nichts entfernt.
-export.free = {drive} · {size} frei
+export.drive = {drive} · {size}
 export.what = Was
 export.current = Aktuelle Datei · {name}
 export.current_none = Aktuelle Datei · keine offen
@@ -357,6 +357,7 @@ export.everything = Alles
 export.folder = Ordner
 export.format = Format
 export.to = Nach
+export.from = Von
 export.insert_drive = USB-Stick einstecken
 
 sync.title = Synchronisieren
@@ -438,7 +439,6 @@ wifi.locked = gesichert
 wifi.open = offen
 
 daemon.not_running = carreld läuft nicht. {message}
-daemon.no_drives = USB-Sticks kommen mit dem Exportdienst (WP6).
 daemon.not_synced = Noch nicht synchronisiert.
 daemon.up_to_date = Schon aktuell.
 daemon.paired_with = Mit {name} gekoppelt.

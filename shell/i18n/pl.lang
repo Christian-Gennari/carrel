@@ -354,7 +354,7 @@ export.imported.other = Zaimportowano {count} plików z {drive}
 export.import_usb = Importuj z pendrive’a
 export.instead = Jednak eksportuj
 export.untouched = Niczego nie usunięto z twoich tekstów.
-export.free = {drive} · wolne {size}
+export.drive = {drive} · {size}
 export.what = Co
 export.current = Bieżący plik · {name}
 export.current_none = Bieżący plik · żaden nie jest otwarty
@@ -363,6 +363,7 @@ export.everything = Wszystko
 export.folder = Folder
 export.format = Format
 export.to = Dokąd
+export.from = Skąd
 export.insert_drive = Włóż pendrive
 
 sync.title = Synchronizacja
@@ -444,7 +445,6 @@ wifi.locked = zabezpieczona
 wifi.open = otwarta
 
 daemon.not_running = carreld nie działa. {message}
-daemon.no_drives = Pendrive’y pojawią się z usługą eksportu (WP6).
 daemon.not_synced = Jeszcze bez synchronizacji.
 daemon.up_to_date = Już aktualne.
 daemon.paired_with = Sparowano: {name}.
