@@ -4,7 +4,8 @@
 //! (`source-suggestion.extension.ts`), so both products open it the same way:
 //!
 //! * `@` opens the palette at the start of a word: after the start of a line,
-//!   a space or no-break space, or one of `( [ " “ ‘ ' — –`. In the middle of
+//!   a space or no-break space, or one of `( [ " “ ‘ ' — –`, or an opening
+//!   quote of another language (`” ’ „ ‚ «`, see `smart_quotes`). In the middle of
 //!   a word (an email address) it does nothing.
 //! * The text typed after `@` is the query. Spaces are allowed. Once it is
 //!   longer than 80 characters, has more than 8 words, starts with a space or
@@ -12,7 +13,9 @@
 //! * Never inside a code span or a fenced code block.
 
 /// What may stand directly before a trigger `@`, besides the start of a line.
-pub const PREFIXES: [char; 10] = [' ', '\u{00A0}', '(', '[', '"', '“', '‘', '\'', '—', '–'];
+pub const PREFIXES: [char; 15] = [
+    ' ', '\u{00A0}', '(', '[', '"', '“', '‘', '\'', '—', '–', '”', '’', '„', '‚', '«',
+];
 
 /// The longest query the palette follows before it is plainly just prose.
 pub const MAX_QUERY_LENGTH: usize = 80;

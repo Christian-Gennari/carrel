@@ -34,6 +34,7 @@ pub enum SettingRow {
     FocusMode,
     Typewriter,
     Spellcheck,
+    Quotes,
     Clock,
     Wifi,
     SyncBackends,
@@ -89,6 +90,7 @@ pub fn items(settings: &Settings, update_ready: bool) -> Vec<SettingsItem> {
             FocusMode,
             Typewriter,
             Spellcheck,
+            Quotes,
             Clock,
         ]
         .map(SettingsItem::Row),
@@ -314,6 +316,12 @@ impl SettingsState {
                 settings.spellcheck = !settings.spellcheck;
                 true
             }
+            SettingRow::Quotes => {
+                let next = settings.quotes.cycled(if delta < 0 { -1 } else { 1 });
+                let changed = next != settings.quotes;
+                settings.quotes = next;
+                changed
+            }
             SettingRow::Clock => {
                 settings.clock = !settings.clock;
                 true
@@ -384,6 +392,7 @@ impl SettingsState {
             SettingRow::FocusMode => on_off(settings.focus_mode),
             SettingRow::Typewriter => on_off(settings.typewriter_mode),
             SettingRow::Spellcheck => on_off(settings.spellcheck),
+            SettingRow::Quotes => settings.quotes.label(&settings.keyboard),
             SettingRow::Clock => on_off(settings.clock),
             SettingRow::Wifi => tr("value.open").to_owned(),
             SettingRow::SyncBackends => tr("value.open").to_owned(),
@@ -416,6 +425,7 @@ impl SettingsState {
             SettingRow::FocusMode => tr("note.focus_mode").to_owned(),
             SettingRow::Typewriter => tr("note.typewriter").to_owned(),
             SettingRow::Spellcheck => tr("note.spellcheck").to_owned(),
+            SettingRow::Quotes => tr("note.quotes").to_owned(),
             SettingRow::Clock => tr("note.clock").to_owned(),
             SettingRow::Wifi => tr("note.wifi").to_owned(),
             SettingRow::SyncBackends => tr("note.sync").to_owned(),
@@ -933,6 +943,7 @@ fn setting_name(row: SettingRow) -> &'static str {
         SettingRow::FocusMode => tr("setting.focus_mode"),
         SettingRow::Typewriter => tr("setting.typewriter"),
         SettingRow::Spellcheck => tr("setting.spellcheck"),
+        SettingRow::Quotes => tr("setting.quotes"),
         SettingRow::Clock => tr("setting.clock"),
         SettingRow::Wifi => tr("setting.wifi"),
         SettingRow::SyncBackends => tr("setting.sync"),
@@ -978,6 +989,7 @@ mod tests {
                 "Focus mode",
                 "Typewriter mode",
                 "Spellcheck",
+                "Smart quotes",
                 "Clock",
                 "Wi-Fi networks",
                 "Sync",
@@ -999,7 +1011,7 @@ mod tests {
             .iter()
             .map(|row| setting_name(*row))
             .collect();
-        assert_eq!(names.len(), 17);
+        assert_eq!(names.len(), 18);
         assert!(!names.contains(&"Day theme"));
         assert!(!names.contains(&"Night theme"));
     }
@@ -1111,10 +1123,37 @@ mod tests {
     }
 
     #[test]
+    fn the_quotes_row_walks_every_choice_and_names_the_quotes() {
+        use crate::smart_quotes::QuoteChoice;
+        let mut settings = Settings {
+            keyboard: "se".to_owned(),
+            ..Settings::default()
+        };
+        let mut state = SettingsState::default();
+        select(&mut state, &settings, SettingRow::Quotes);
+        assert_eq!(state.value(SettingRow::Quotes, &settings), "Automatic, ”…”");
+        settings.keyboard = "de".to_owned();
+        assert_eq!(state.value(SettingRow::Quotes, &settings), "Automatic, „…“");
+        let mut seen = vec![state.value(SettingRow::Quotes, &settings)];
+        for _ in 1..QuoteChoice::ALL.len() {
+            assert!(state.change(&mut settings, 1));
+            seen.push(state.value(SettingRow::Quotes, &settings));
+        }
+        assert_eq!(
+            seen,
+            ["Automatic, „…“", "“…”", "”…”", "„…“", "«…»", "„…”", "Off"]
+        );
+        assert_eq!(settings.quotes, QuoteChoice::Off);
+        assert!(state.change(&mut settings, -1));
+        assert_eq!(settings.quotes, QuoteChoice::Polish);
+        assert!(!state.hint_for(&settings).is_empty());
+    }
+
+    #[test]
     fn the_day_and_night_rows_appear_only_while_automatic_is_chosen() {
         let mut settings = Settings::default();
         let mut state = SettingsState::default();
-        assert_eq!(rows(&settings, false).len(), 19);
+        assert_eq!(rows(&settings, false).len(), 20);
         state.move_by(&settings, 1);
         assert_eq!(state.row(&settings), SettingRow::DayTheme);
         state.move_by(&settings, 1);
@@ -1125,7 +1164,7 @@ mod tests {
         select(&mut state, &settings, SettingRow::Theme);
         state.change(&mut settings, 1);
         assert_eq!(settings.theme, ThemeChoice::Light);
-        assert_eq!(rows(&settings, false).len(), 17);
+        assert_eq!(rows(&settings, false).len(), 18);
         state.move_by(&settings, 1);
         assert_eq!(state.row(&settings), SettingRow::Font);
     }

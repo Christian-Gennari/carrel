@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::tr;
+use crate::smart_quotes::QuoteChoice;
 use crate::store::{read_latest, write_later, write_now};
 
 /// One of the six colours a person can wear (issue #21): the five Nostos
@@ -254,6 +255,8 @@ pub struct Settings {
     pub show_bottom_line: bool,
     pub typewriter_mode: bool,
     pub spellcheck: bool,
+    /// Typed straight quotes become the quotes of the writer's language.
+    pub quotes: QuoteChoice,
     pub clock: bool,
     /// Display language (see `locale::LANGUAGES`).
     pub language: String,
@@ -281,6 +284,7 @@ impl Default for Settings {
             show_bottom_line: true,
             typewriter_mode: false,
             spellcheck: false,
+            quotes: QuoteChoice::Automatic,
             clock: false,
             language: "English".to_owned(),
             keyboard: "us".to_owned(),
