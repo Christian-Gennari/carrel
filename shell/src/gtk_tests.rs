@@ -669,7 +669,7 @@ fn export_remembers_after_leaving_the_screen() {
     );
     assert_eq!(
         exported[1].0,
-        vec!["current:The quiet morning.md".to_owned()]
+        vec!["The quiet morning.md".to_owned()]
     );
 
     // E on the finished result is "Export something else".
@@ -2458,7 +2458,7 @@ fn keystroke_baseline() {
         assert_eq!(exported[0].1, "docx");
         assert_eq!(
             exported[0].0,
-            vec!["current:The quiet morning.md".to_owned()]
+            vec!["The quiet morning.md".to_owned()]
         );
         measured.push((
             "Export the current file to USB as .docx",
@@ -2474,7 +2474,7 @@ fn keystroke_baseline() {
         assert_eq!(exported[1].1, "docx", "the last format was remembered");
         assert_eq!(
             exported[1].0,
-            vec!["current:The quiet morning.md".to_owned()]
+            vec!["The quiet morning.md".to_owned()]
         );
         measured.push(("Export again in the last format", shell.take_sequence()));
     }
