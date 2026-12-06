@@ -2735,14 +2735,14 @@ def scenario_actions(image: Path, out: Path, timeout: float,
         # Focus mode, and Clock, then jump directly to Files via Ctrl+O.
         # Under Theme=Sepia (non-Automatic, no update ready), row order is:
         # 0 Theme, 1 Font, 2 Size, 3 Daily goal, 4 Goal progress, 5 Focus mode,
-        # 6 Typewriter mode, 7 Spellcheck, 8 Clock.
+        # 6 Typewriter mode, 7 Spellcheck, 8 Smart quotes, 9 Clock.
         qemu.key("ctrl-comma")
         time.sleep(1.0)
         _ocr_expect(qemu, shots / "settings.png", r"Settings",
                     "Ctrl+, did not open Settings")
         qemu.key("home")
         time.sleep(0.3)
-        for steps in (2, 1, 1, 1, 3):
+        for steps in (2, 1, 1, 1, 4):
             for _ in range(steps):
                 qemu.key("down")
                 time.sleep(0.25)
