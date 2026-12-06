@@ -15,7 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       erofs-utils squashfs-tools e2fsprogs exfatprogs cpio zstd xz-utils file gdisk \
       debian-archive-keyring \
       qemu-system-x86 qemu-utils ovmf \
-      cage weston xvfb imagemagick tesseract-ocr \
+      cage weston xvfb imagemagick tesseract-ocr libxkbcommon-tools \
       fonts-dejavu-extra \
       pandoc poppler-utils cmake \
     && rm -rf /var/lib/apt/lists/*

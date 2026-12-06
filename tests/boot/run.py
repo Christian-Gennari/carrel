@@ -9,6 +9,9 @@ Scenarios (all run by `make test-boot`):
              boot the installed disk and screenshot the editor
   recovery   boot the recovery entry, copy the writing to ext4, FAT and exFAT
              USB drives, check the copies, then reset settings and power off
+  smart-quotes  switch through every keyboard layout in Settings, type a
+             sentence with " and ' using the keys xkbcommon names for that
+             layout, and check the saved file has that language's quotes
   powercut   type with QMP sendkey, system_reset, boot again and check that
              the text reached /data/writing
   shutdown-sync  turn "Sync at shutdown" on, pair a server that never answers,
@@ -117,6 +120,8 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;?!]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[()][A-Za-
 AUDIT_RE = re.compile(
     r"\[\s*\d+\.\d+\][^\r\n]*(?:audit:|kauditd_printk_skb)[^\r\n]*(?:\r?\n)?"
 )
+
+REPO = Path(__file__).resolve().parents[2]
 
 KEY = {
     " ": "spc",
@@ -1589,6 +1594,173 @@ def seed_shutdown_sync(disk: Path, url: str, out: Path) -> None:
         wired.chmod(0o600)
 
 
+# --------------------------------------------------------------------------
+# Smart quotes on every keyboard layout (issue #106)
+
+# Linux evdev key codes of the main key block and their QMP qcodes.  xkbcommon
+# key codes are these plus 8.
+EVDEV_QCODE = {
+    2: "1", 3: "2", 4: "3", 5: "4", 6: "5", 7: "6", 8: "7", 9: "8", 10: "9",
+    11: "0", 12: "minus", 13: "equal",
+    16: "q", 17: "w", 18: "e", 19: "r", 20: "t", 21: "y", 22: "u", 23: "i",
+    24: "o", 25: "p", 26: "bracket_left", 27: "bracket_right",
+    30: "a", 31: "s", 32: "d", 33: "f", 34: "g", 35: "h", 36: "j", 37: "k",
+    38: "l", 39: "semicolon", 40: "apostrophe", 41: "grave_accent",
+    43: "backslash", 44: "z", 45: "x", 46: "c", 47: "v", 48: "b", 49: "n",
+    50: "m", 51: "comma", 52: "dot", 53: "slash", 86: "less",
+}
+# xkbcommon modifier names and the key that holds them.
+MOD_QCODE = {"Shift": "shift", "Mod5": "alt_r", "LevelThree": "alt_r"}
+
+# What each layout's quotes must become (spec/03-ui.md, Smart quotes): the
+# opening and closing double quote and the single quotes typed in the
+# sentence below.  Written out here rather than read from the Rust table, so
+# the test checks the spec, not the code against itself.
+QUOTE_SENTENCE = "\"Hi,\" she said, 'fine.' It's ok."
+QUOTE_EXPECTED = {
+    "english": "“Hi,” she said, ‘fine.’ It’s ok.",
+    "swedish": "”Hi,” she said, ’fine.’ It’s ok.",
+    "german": "„Hi,“ she said, ‚fine.‘ It’s ok.",
+    "guillemets": "«Hi,» she said, ’fine.’ It’s ok.",
+    "polish": "„Hi,” she said, ’fine.’ It’s ok.",
+}
+LAYOUT_QUOTES = {
+    "us": "english", "gb": "english", "br": "english", "dk": "english",
+    "tr": "english", "se": "swedish", "se(mac)": "swedish", "de": "german",
+    "fr": "guillemets", "es": "guillemets", "it": "guillemets",
+    "pt": "guillemets", "no": "guillemets", "pl": "polish",
+}
+
+
+def supported_layouts() -> list[str]:
+    """The layouts Settings cycles through, in order (shell/src/locale.rs)."""
+    source = (REPO / "shell" / "src" / "locale.rs").read_text()
+    block = source.split("pub const KEYBOARDS", 1)[1].split("];", 1)[0]
+    return re.findall(r'\("([a-z()]+)",', block)
+
+
+def how_to_type(layout: str, char: str) -> str:
+    """The QMP chord that types `char` on `layout`, asked of xkbcommon."""
+    name, _, variant = layout.partition("(")
+    command = ["xkbcli", "how-to-type", "--layout", name]
+    if variant:
+        command += ["--variant", variant.rstrip(")")]
+    result = subprocess.run(command + [str(ord(char))], check=True,
+                            capture_output=True, text=True).stdout
+    best: tuple[int, str] | None = None
+    for line in result.splitlines():
+        match = re.match(r"\s*(\d+)\s+\S+\s+\d+\s+.*?\s+\d+\s+\[(.*)\]\s*$", line)
+        if not match:
+            continue
+        evdev = int(match.group(1)) - 8
+        mods = match.group(2).split()
+        if evdev not in EVDEV_QCODE or any(m not in MOD_QCODE for m in mods):
+            continue
+        chord = "-".join([MOD_QCODE[m] for m in mods] + [EVDEV_QCODE[evdev]])
+        if best is None or len(mods) < best[0]:
+            best = (len(mods), chord)
+    if best is None:
+        raise BootError(f"xkbcli knows no plain key for {char!r} on {layout}:\n{result}")
+    return best[1]
+
+
+def type_on_layout(qemu: Qemu, layout: str, text: str) -> None:
+    """Type `text` with the physical keys that produce it on `layout`."""
+    for char in text:
+        if char == " ":
+            chord = "spc"
+        elif char == "\n":
+            chord = "ret"
+        else:
+            chord = how_to_type(layout, char)
+        qemu.key(chord)
+        time.sleep(0.08)
+
+
+def scenario_smart_quotes(image: Path, out: Path, timeout: float) -> None:
+    """Type quotes on every supported layout and check the saved quotes."""
+    layouts = supported_layouts()
+    missing = [layout for layout in layouts if layout not in LAYOUT_QUOTES]
+    if missing or layouts[0] != "us":
+        raise BootError(f"smart-quotes: layouts without an expected style: {missing}")
+    # Work out every chord before booting, so a missing key fails fast.
+    for layout in layouts:
+        for char in set(QUOTE_SENTENCE + "L0123456789") - {" "}:
+            how_to_type(layout, char)
+
+    disk = out / "test" / "smart-quotes" / "disk.img"
+    disk.parent.mkdir(parents=True, exist_ok=True)
+    disk.unlink(missing_ok=True)
+    run("cp", "--sparse=always", "--reflink=auto", image, disk)
+
+    with Qemu("smart-quotes", out, "uefi", [{"path": disk, "format": "raw"}]) as qemu:
+        boot_to_editor(qemu, timeout, first_run=True)
+        runtime_check(qemu)
+        qemu.key("ctrl-n")
+        time.sleep(1.5)
+        for index, layout in enumerate(layouts):
+            if index:
+                # Settings > Keyboard layout one step on (End, then 4x Up),
+                # Esc reloads the session with the new XKB layout.
+                qemu.key("ctrl-comma")
+                time.sleep(1.5)
+                qemu.key("end")
+                time.sleep(0.3)
+                for _ in range(4):
+                    qemu.key("up")
+                    time.sleep(0.2)
+                qemu.key("right")
+                time.sleep(0.5)
+                qemu.key("esc")
+                time.sleep(3)
+                with tempfile.TemporaryDirectory(prefix="quotes-reload-") as scratch:
+                    shot = Path(scratch) / "screen.png"
+                    deadline = time.monotonic() + min(timeout, 90.0)
+                    while True:
+                        qemu.screenshot(shot)
+                        text = ocr(shot)
+                        if "said" in text and "Settings" not in text:
+                            break
+                        if time.monotonic() > deadline:
+                            raise BootError(
+                                f"[smart-quotes] editor did not reopen on {layout}; "
+                                f"OCR:\n{text}")
+                        time.sleep(1.5)
+                time.sleep(1.5)
+                qemu.key("ctrl-end")
+                time.sleep(0.3)
+            type_on_layout(qemu, layout, f"L{index} {QUOTE_SENTENCE}\n")
+            time.sleep(0.5)
+        time.sleep(6)  # autosave flushes after 5 s idle
+        qemu.screenshot(out / "screenshot-smart-quotes.png")
+        qemu.powerdown()
+
+    parts = read_gpt(disk)
+    data = part_named(parts, "carrel-data")
+    texts: list[str] = []
+    saved_keyboard = None
+    with mounted(disk, data, "ext4", root=out / "test") as root:
+        settings_file = root / "writing" / ".carrel" / "settings.json"
+        if settings_file.is_file():
+            saved_keyboard = json.loads(settings_file.read_text()).get("keyboard")
+        for path in (root / "writing").rglob("*.md"):
+            if path.is_file() and ".carrel" not in path.parts:
+                texts.append(path.read_text(errors="replace"))
+    if saved_keyboard != layouts[-1]:
+        raise BootError(f"smart-quotes: expected keyboard {layouts[-1]!r}, "
+                        f"got {saved_keyboard!r}")
+    lines = [line for text in texts for line in text.splitlines()]
+    failures = []
+    for index, layout in enumerate(layouts):
+        want = f"L{index} {QUOTE_EXPECTED[LAYOUT_QUOTES[layout]]}"
+        if want not in lines:
+            got = [line for line in lines if line.startswith(f"L{index} ")]
+            failures.append(f"{layout}: want {want!r}, got {got!r}")
+    if failures:
+        raise BootError("smart-quotes:\n  " + "\n  ".join(failures))
+    print(f"smart-quotes: PASS ({len(layouts)} layouts)", flush=True)
+
+
 def scenario_shutdown_sync(image: Path, out: Path, timeout: float) -> None:
     disk = out / "test" / "shutdown-sync" / "disk.img"
     disk.parent.mkdir(parents=True, exist_ok=True)
@@ -2563,14 +2735,14 @@ def scenario_actions(image: Path, out: Path, timeout: float,
         # Focus mode, and Clock, then jump directly to Files via Ctrl+O.
         # Under Theme=Sepia (non-Automatic, no update ready), row order is:
         # 0 Theme, 1 Font, 2 Size, 3 Daily goal, 4 Goal progress, 5 Focus mode,
-        # 6 Typewriter mode, 7 Spellcheck, 8 Clock.
+        # 6 Typewriter mode, 7 Spellcheck, 8 Smart quotes, 9 Clock.
         qemu.key("ctrl-comma")
         time.sleep(1.0)
         _ocr_expect(qemu, shots / "settings.png", r"Settings",
                     "Ctrl+, did not open Settings")
         qemu.key("home")
         time.sleep(0.3)
-        for steps in (2, 1, 1, 1, 3):
+        for steps in (2, 1, 1, 1, 4):
             for _ in range(steps):
                 qemu.key("down")
                 time.sleep(0.25)
@@ -2699,6 +2871,7 @@ def main() -> int:
                              "'release-mac' scenarios")
     parser.add_argument("--scenario", default="all",
                         choices=("all", "checks", "uefi", "bios", "keyboard",
+                                 "smart-quotes",
                                  "install", "recovery", "powercut", "shutdown-sync",
                                  "palette-power", "typing-slow-disk", "update",
                                  "online", "secureboot",
@@ -2743,6 +2916,8 @@ def main() -> int:
             scenario_boot("bios", args.image, args.out, args.timeout)
         if args.scenario in ("all", "keyboard"):
             scenario_keyboard(args.image, args.out, args.timeout)
+        if args.scenario in ("all", "smart-quotes"):
+            scenario_smart_quotes(args.image, args.out, args.timeout)
         if args.scenario in ("all", "actions"):
             scenario_actions(args.image, args.out, args.timeout,
                              swedish=args.swedish)

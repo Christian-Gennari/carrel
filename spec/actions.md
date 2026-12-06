@@ -42,7 +42,8 @@ Active on every screen except First run (`shell/src/keys.rs:112`). Blocked while
 | `Backspace` / `Delete` (Typewriter mode) | `shell/src/editor.rs:491` | Blocked when `settings.typewriter_mode` is `true`; normal deletion otherwise. | `na` | `ok` |
 | `Ctrl+'` | `shell/src/quotes.rs:622` | Insert `@` at caret and open the Quotes palette (`Esc` removes the inserted `@` if nothing was typed). | `na` | `issue #68` (keyval-only, no keycode fallback on non-US layouts) |
 | `@` at word start | `shell/src/quote_trigger.rs:60`, `shell/src/quotes.rs:629` | Open the Quotes palette live at the caret (ignored mid-word such as `me@example.com` and inside code spans/fences). | `na` | `ok` |
-| `Ctrl+Z` / `Ctrl+Shift+Z` | GTK `sourceview::View` | Standard buffer undo / redo (quote insertion is one atomic undoable step). | `y` (autosaved) | `ok` |
+| `"` / `'` (Smart quotes) | `shell/src/editor.rs` (`convert_quote`), `shell/src/smart_quotes.rs` | Replace the typed straight quote with the opening or closing quote of the Smart quotes style (Automatic follows the keyboard layout); `'` after a letter is ’. Straight in code, link destinations, pastes and when Off. | `y` (autosaved) | `ok` (`issue #106`; QEMU `smart-quotes` types on all 14 layouts) |
+| `Ctrl+Z` / `Ctrl+Shift+Z` | GTK `sourceview::View` | Standard buffer undo / redo (quote insertion is one atomic undoable step; a smart quote is its own step, so the first undo gives back the straight quote). | `y` (autosaved) | `ok` |
 
 ---
 
@@ -223,6 +224,7 @@ Entries displayed on the Key Sheet (`palette.rs:807-832`):
 | Writing | `Focus mode` | `settings_page.rs:286,881` | Toggle `Off` / `On`; dims non-active paragraphs in editor. | `y` | `ok` |
 | Writing | `Typewriter mode` | `settings_page.rs:290,882` | Toggle `Off` / `On`; blocks `Backspace` and `Delete` in editor. | `y` | `ok` |
 | Writing | `Spellcheck` | `settings_page.rs:294,883` | Toggle `Off` / `On`; underlines words the `Language` dictionary does not know (`shell/src/speller.rs`), at once. | `y` | `ok` |
+| Writing | `Smart quotes` | `settings_page.rs` (`SettingRow::Quotes`) | Cycle `Automatic, <quotes>` / `“…”` / `”…”` / `„…“` / `«…»` / `„…”` / `Off`; the editor uses the new style for the next quote typed. | `y` | `ok` |
 | Writing | `Clock` | `settings_page.rs:298,884` | Toggle `Off` / `On`; shows/hides time on the editor bottom line. | `y` | `ok` (`issue #66` for non-UTC timezone) |
 | Connections | `Wi-Fi networks` | `settings_page.rs:341,885` | `Enter` opens the Wi-Fi screen. | `na` | `ok` |
 | Connections | `Sync` | `settings_page.rs:342,886` | `Enter` opens the Sync screen. | `na` | `ok` |

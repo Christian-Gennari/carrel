@@ -116,6 +116,27 @@ pub struct EditorPage {
     spell_pass: Cell<bool>,
     /// For the idle pass, which restyles start from `&self`.
     weak: OnceCell<Weak<EditorPage>>,
+    /// Smart quotes: the typed straight quote waiting for its user action to
+    /// end (see [`EditorPage::convert_quote`]).
+    quote_typing: QuoteTyping,
+}
+
+/// What the editor knows while a straight quote is typed. The quote is
+/// replaced in its own user action once the typing action has ended, so the
+/// first Ctrl+Z brings the straight quote back and the second removes it.
+#[derive(Default)]
+struct QuoteTyping {
+    /// A user action (typing, an input method commit, a paste) is open.
+    in_user_action: Cell<bool>,
+    /// Undo or redo is replaying history: nothing it inserts was typed.
+    replaying: Cell<bool>,
+    /// The editor is replacing a quote itself.
+    converting: Cell<bool>,
+    /// The offset and character of a straight quote typed in this action.
+    pending: Cell<Option<(i32, char)>>,
+    /// The quote whose action has ended, waiting for the idle that replaces
+    /// it. A paste ends its action before `paste-done`, which takes it back.
+    scheduled: Cell<Option<(i32, char)>>,
 }
 
 impl EditorPage {
@@ -343,6 +364,7 @@ impl EditorPage {
             spell_next,
             spell_pass: Cell::new(false),
             weak: OnceCell::new(),
+            quote_typing: QuoteTyping::default(),
         });
         let _ = page.weak.set(Rc::downgrade(&page));
         page.install();
@@ -366,6 +388,7 @@ impl EditorPage {
             if page.loading.get() {
                 return;
             }
+            page.note_typed_quote(location, text);
             page.mark_dirty_range(location, location);
             // Multi-character inserts (such as pastes or IME commits) may
             // carry or introduce tags, so never skip strip_range for them.
@@ -394,7 +417,54 @@ impl EditorPage {
             if !page.loading.get() {
                 page.dirty_needs_strip.set(true);
             }
+            // A pasted quote stays as it was written.
+            page.quote_typing.pending.set(None);
+            page.quote_typing.scheduled.set(None);
         });
+
+        // Smart quotes: a typed straight quote is replaced once the action
+        // that typed it has ended. GTK emits these signals for the outermost
+        // user action only, and closes the undo step only after the
+        // end-user-action handlers, so the replacement waits for a
+        // high-priority idle: it runs before the next key is dispatched and
+        // becomes an undo step of its own.
+        let weak = Rc::downgrade(self);
+        self.buffer.connect_begin_user_action(move |_| {
+            if let Some(page) = weak.upgrade() {
+                page.quote_typing.in_user_action.set(true);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.buffer.connect_end_user_action(move |_| {
+            let Some(page) = weak.upgrade() else {
+                return;
+            };
+            page.quote_typing.in_user_action.set(false);
+            if let Some(quote) = page.quote_typing.pending.take() {
+                page.quote_typing.scheduled.set(Some(quote));
+                let weak = Rc::downgrade(&page);
+                glib::idle_add_local_full(glib::Priority::HIGH, move || {
+                    if let Some(page) = weak.upgrade() {
+                        if let Some((offset, typed)) = page.quote_typing.scheduled.take() {
+                            page.convert_quote(offset, typed);
+                        }
+                    }
+                    glib::ControlFlow::Break
+                });
+            }
+        });
+        for signal in ["undo", "redo"] {
+            for after in [false, true] {
+                let weak = Rc::downgrade(self);
+                self.buffer.connect_local(signal, after, move |_| {
+                    if let Some(page) = weak.upgrade() {
+                        page.quote_typing.replaying.set(!after);
+                        page.quote_typing.pending.set(None);
+                    }
+                    None
+                });
+            }
+        }
 
         let weak = Rc::downgrade(self);
         self.buffer.connect_delete_range(move |_, start, end| {
@@ -403,6 +473,9 @@ impl EditorPage {
             };
             if page.loading.get() {
                 return;
+            }
+            if !page.quote_typing.converting.get() {
+                page.quote_typing.pending.set(None);
             }
             page.mark_dirty_range(start, end);
             let offset = start.offset().max(0) as usize;
@@ -480,6 +553,70 @@ impl EditorPage {
                 glib::ControlFlow::Break
             }
         });
+    }
+
+    /// Remember a straight quote the writer typed, so it can become a smart
+    /// quote when its user action ends. Anything else inserted in the same
+    /// action (a paste, a block the shell inserts) leaves the text alone.
+    fn note_typed_quote(&self, location: &gtk::TextIter, text: &str) {
+        let typing = &self.quote_typing;
+        if typing.converting.get() {
+            return;
+        }
+        let mut chars = text.chars();
+        let typed = match (chars.next(), chars.next()) {
+            (Some(character), None) if crate::smart_quotes::is_straight(character) => character,
+            _ => {
+                typing.pending.set(None);
+                return;
+            }
+        };
+        if typing.in_user_action.get() && !typing.replaying.get() {
+            typing.pending.set(Some((location.offset(), typed)));
+        } else {
+            typing.pending.set(None);
+        }
+    }
+
+    /// Replace the straight quote at `offset` with the smart quote of
+    /// Settings > Smart quotes, as one user action of its own.
+    fn convert_quote(&self, offset: i32, typed: char) {
+        let style = {
+            let settings = self.settings.borrow();
+            settings.quotes.style(&settings.keyboard)
+        };
+        let Some(style) = style else {
+            return;
+        };
+        let buffer = &self.buffer;
+        let start = buffer.iter_at_offset(offset);
+        // `forward_char` reports false at the end of the buffer, which is
+        // where a quote is usually typed, so ask for the offset instead.
+        let end = buffer.iter_at_offset(offset + 1);
+        if end.offset() != offset + 1 || buffer.text(&start, &end, true) != typed.to_string() {
+            return;
+        }
+        let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+        if crate::smart_quotes::keep_straight(&text, offset.max(0) as usize) {
+            return;
+        }
+        let mut line_start = start;
+        line_start.set_line_offset(0);
+        let before = buffer.text(&line_start, &start, true);
+        let Some(smart) = crate::smart_quotes::convert(style, typed, &before) else {
+            return;
+        };
+        if smart == typed {
+            return;
+        }
+        self.quote_typing.converting.set(true);
+        buffer.begin_user_action();
+        let mut start = buffer.iter_at_offset(offset);
+        let mut end = buffer.iter_at_offset(offset + 1);
+        buffer.delete(&mut start, &mut end);
+        buffer.insert(&mut start, &smart.to_string());
+        buffer.end_user_action();
+        self.quote_typing.converting.set(false);
     }
 
     pub(crate) fn handle_key(

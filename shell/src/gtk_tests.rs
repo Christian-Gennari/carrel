@@ -93,6 +93,210 @@ fn gtk_scenarios() {
     the_power_actions_follow_the_language();
     typing_does_not_wait_for_a_slow_stick();
     a_pulled_open_file_is_shown_and_never_overwritten();
+    smart_quotes_follow_the_setting_and_undo_keeps_a_straight_one();
+}
+
+/// What GtkTextView does with each key its input method commits
+/// (`gtk_text_view_commit_text`): one user action that replaces the
+/// selection and inserts at the caret. Typing, dead keys and Compose all
+/// arrive this way, whatever the keyboard layout.
+fn commit(buffer: &sourceview::Buffer, text: &str) {
+    buffer.begin_user_action();
+    buffer.delete_selection(true, true);
+    buffer.insert_interactive_at_cursor(text, true);
+    buffer.end_user_action();
+    // The replacement runs from a high-priority idle, before the next key.
+    let context = glib::MainContext::default();
+    while context.pending() {
+        context.iteration(false);
+    }
+}
+
+fn commit_text(buffer: &sourceview::Buffer, text: &str) {
+    for character in text.chars() {
+        commit(buffer, &character.to_string());
+    }
+}
+
+/// Smart quotes (issue #106): typed quotes become the quotes of the
+/// writer's language; undo, paste, code and Off keep them straight.
+fn smart_quotes_follow_the_setting_and_undo_keeps_a_straight_one() {
+    use crate::smart_quotes::QuoteChoice;
+    let shell = TestShell::new(&[("Quotes.md", "")], "Quotes.md");
+    let buffer = shell.editor.buffer();
+    let set = |keyboard: &str, quotes: QuoteChoice| {
+        let mut settings = shell.settings.borrow_mut();
+        settings.keyboard = keyboard.to_owned();
+        settings.quotes = quotes;
+    };
+    let fresh = || {
+        buffer.set_text("");
+        buffer.place_cursor(&buffer.end_iter());
+    };
+
+    // Automatic is the default and follows every supported layout.
+    assert_eq!(Settings::default().quotes, QuoteChoice::Automatic);
+    let sentence = r#""Hi," she said, 'fine.' It's ok."#;
+    let expected = [
+        ("us", "“Hi,” she said, ‘fine.’ It’s ok."),
+        ("gb", "“Hi,” she said, ‘fine.’ It’s ok."),
+        ("de", "„Hi,“ she said, ‚fine.‘ It’s ok."),
+        ("fr", "«Hi,» she said, ’fine.’ It’s ok."),
+        ("es", "«Hi,» she said, ’fine.’ It’s ok."),
+        ("it", "«Hi,» she said, ’fine.’ It’s ok."),
+        ("pt", "«Hi,» she said, ’fine.’ It’s ok."),
+        ("br", "“Hi,” she said, ‘fine.’ It’s ok."),
+        ("se", "”Hi,” she said, ’fine.’ It’s ok."),
+        ("se(mac)", "”Hi,” she said, ’fine.’ It’s ok."),
+        ("no", "«Hi,» she said, ’fine.’ It’s ok."),
+        ("dk", "“Hi,” she said, ‘fine.’ It’s ok."),
+        ("pl", "„Hi,” she said, ’fine.’ It’s ok."),
+        ("tr", "“Hi,” she said, ‘fine.’ It’s ok."),
+    ];
+    for (code, _) in locale::KEYBOARDS {
+        assert!(
+            expected.iter().any(|(layout, _)| layout == code),
+            "no case for layout {code}"
+        );
+    }
+    for (layout, text) in expected {
+        set(layout, QuoteChoice::Automatic);
+        fresh();
+        commit_text(&buffer, sentence);
+        assert_eq!(contents(&buffer), text, "layout {layout}");
+    }
+
+    // A fixed style wins over the layout; Off types straight quotes.
+    set("se", QuoteChoice::English);
+    fresh();
+    commit_text(&buffer, r#""a""#);
+    assert_eq!(contents(&buffer), "“a”");
+    set("se", QuoteChoice::Off);
+    fresh();
+    commit_text(&buffer, r#""a" 'b'"#);
+    assert_eq!(contents(&buffer), r#""a" 'b'"#);
+
+    // Ctrl+Z right after a conversion brings the straight quote back, the
+    // next one removes it; redo converts again. The caret stays after it.
+    set("us", QuoteChoice::Automatic);
+    fresh();
+    commit_text(&buffer, "say ");
+    commit(&buffer, "\"");
+    assert_eq!(contents(&buffer), "say “");
+    let caret = || buffer.iter_at_mark(&buffer.get_insert()).offset();
+    assert_eq!(caret(), 5);
+    buffer.undo();
+    assert_eq!(contents(&buffer), "say \"", "undo keeps the straight quote");
+    assert_eq!(caret(), 5);
+    buffer.redo();
+    assert_eq!(contents(&buffer), "say “", "redo converts again");
+    buffer.undo();
+    buffer.undo();
+    assert!(
+        !contents(&buffer).contains(['"', '“']),
+        "a second undo removes the quote: {:?}",
+        contents(&buffer)
+    );
+    // Typing over a selection converts too.
+    fresh();
+    commit_text(&buffer, "pick word");
+    let start = buffer.iter_at_offset(5);
+    let end = buffer.end_iter();
+    buffer.select_range(&start, &end);
+    commit(&buffer, "\"");
+    assert_eq!(contents(&buffer), "pick “");
+
+    // A paste stays as written, also a lone quote.
+    let clipboard = shell.editor.view().clipboard();
+    for pasted in ["\"", r#"He said "no"."#] {
+        fresh();
+        commit_text(&buffer, "a ");
+        clipboard.set_text(pasted);
+        buffer.paste_clipboard(&clipboard, None, true);
+        let want = format!("a {pasted}");
+        pump(|| contents(&buffer) == want);
+        settle();
+        assert_eq!(contents(&buffer), want);
+    }
+
+    // Code spans, fenced code and link destinations keep straight quotes.
+    fresh();
+    commit_text(
+        &buffer,
+        "`say \"hi\"` \"ok\"\n```\nlet a = \"b\";\n```\n[a](x?\"q\") \"z\"",
+    );
+    assert_eq!(
+        contents(&buffer),
+        "`say \"hi\"` “ok”\n```\nlet a = \"b\";\n```\n[a](x?\"q\") “z”"
+    );
+
+    // The shell's own inserts (the `@` of Ctrl+', a quote block) and a file
+    // opened from disk are never changed.
+    fresh();
+    buffer.insert_at_cursor("\"");
+    assert_eq!(contents(&buffer), "\"");
+    buffer.begin_user_action();
+    buffer.insert_at_cursor("> \"x\"");
+    buffer.end_user_action();
+    assert_eq!(contents(&buffer), "\"> \"x\"");
+
+    // A Swedish opening quote still opens the Quotes palette after it.
+    set("se", QuoteChoice::Automatic);
+    fresh();
+    for character in "\"@".chars() {
+        shell
+            .quotes
+            .handle_key(gdk::Key::a, 0, gdk::ModifierType::empty());
+        commit(&buffer, &character.to_string());
+    }
+    settle();
+    assert_eq!(contents(&buffer), "”@");
+    assert!(shell.quotes.is_open(), "the palette opens after ”");
+    shell
+        .quotes
+        .handle_key(gdk::Key::Escape, 0, gdk::ModifierType::empty());
+    settle();
+
+    // What reaches the disk is the smart quote.
+    fresh();
+    commit_text(&buffer, r#"Hon sa "hej"."#);
+    shell.editor.flush();
+    assert_eq!(
+        std::fs::read_to_string(shell.root.join("Quotes.md")).expect("saved"),
+        "Hon sa ”hej”."
+    );
+
+    // Spellcheck reads ’ as part of the word in the languages that use it.
+    for (language, words) in [
+        ("English", "don't won't it's"),
+        ("Italiano", "l'amico dell'anno"),
+        ("Français", "l'école aujourd'hui"),
+        ("Deutsch", "geht's"),
+    ] {
+        {
+            let mut settings = shell.settings.borrow_mut();
+            settings.spellcheck = true;
+            settings.language = language.to_owned();
+            settings.quotes = QuoteChoice::English;
+        }
+        shell.editor.reapply_style();
+        let code = crate::spell::dictionary_code(language);
+        pump(|| shell.editor.spelling_language() == code);
+        fresh();
+        commit_text(&buffer, words);
+        commit(&buffer, " ");
+        assert!(contents(&buffer).contains('’'), "{language}");
+        buffer.place_cursor(&buffer.start_iter());
+        wait_for(Duration::from_millis(400));
+        assert!(
+            shell.editor.misspelled_words().is_empty(),
+            "{language}: {:?} in {:?}",
+            shell.editor.misspelled_words(),
+            contents(&buffer)
+        );
+    }
+    shell.settings.borrow_mut().spellcheck = false;
+    shell.editor.reapply_style();
 }
 
 /// carreld writes pulled text into the file that is open (issue #96).
@@ -667,10 +871,7 @@ fn export_remembers_after_leaving_the_screen() {
         exported[1].1, "docx",
         "the format survived leaving the screen"
     );
-    assert_eq!(
-        exported[1].0,
-        vec!["current:The quiet morning.md".to_owned()]
-    );
+    assert_eq!(exported[1].0, vec!["The quiet morning.md".to_owned()]);
 
     // E on the finished result is "Export something else".
     settle();
@@ -2456,10 +2657,7 @@ fn keystroke_baseline() {
         settle();
         let exported = shell.daemon.exported();
         assert_eq!(exported[0].1, "docx");
-        assert_eq!(
-            exported[0].0,
-            vec!["current:The quiet morning.md".to_owned()]
-        );
+        assert_eq!(exported[0].0, vec!["The quiet morning.md".to_owned()]);
         measured.push((
             "Export the current file to USB as .docx",
             shell.take_sequence(),
@@ -2472,10 +2670,7 @@ fn keystroke_baseline() {
         settle();
         let exported = shell.daemon.exported();
         assert_eq!(exported[1].1, "docx", "the last format was remembered");
-        assert_eq!(
-            exported[1].0,
-            vec!["current:The quiet morning.md".to_owned()]
-        );
+        assert_eq!(exported[1].0, vec!["The quiet morning.md".to_owned()]);
         measured.push(("Export again in the last format", shell.take_sequence()));
     }
 
