@@ -260,6 +260,16 @@ async fn restored_file_is_uploaded_again_and_not_deleted() {
     assert_eq!(report.uploaded, 0, "{report:?}");
     assert_eq!(report.unchanged, 1, "{report:?}");
     assert_eq!(env.mock.content("notes/a.md").as_deref(), Some("kept"));
+
+    // A successful mirror consumes the restore markers it saw at start, while
+    // hidden temp files and later markers stay for the next sync.
+    let markers = env.writing.join(".carrel/restored");
+    fs::create_dir_all(&markers).unwrap();
+    fs::write(markers.join("100-0.json"), r#"{"paths":["notes/a.md"]}"#).unwrap();
+    fs::write(markers.join(".100-1.json.tmp"), "partial").unwrap();
+    env.sync(&default_options(), None).await.unwrap();
+    assert!(!markers.join("100-0.json").exists());
+    assert!(markers.join(".100-1.json.tmp").exists());
 }
 
 #[tokio::test]

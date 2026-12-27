@@ -76,6 +76,7 @@ pub async fn mirror_once(
     options: &MirrorOptions,
     converter: Option<&dyn DocxConverter>,
 ) -> Result<GdriveReport> {
+    let restored_markers = restored_marker_names(writing_dir);
     let tree = scan_local(writing_dir)?;
     let root = ensure_folder(api, ROOT_FOLDER_NAME, None, ROOT_PROPERTY).await?;
     let deleted = ensure_folder(api, DELETED_FOLDER_NAME, Some(&root.id), DELETED_PROPERTY).await?;
@@ -157,7 +158,48 @@ pub async fn mirror_once(
         state.remove(&entry.path, entry.kind)?;
     }
 
+    clear_restored_markers(writing_dir, &restored_markers)?;
     Ok(report)
+}
+
+fn restored_marker_names(writing_dir: &Path) -> Vec<String> {
+    let dir = writing_dir.join(".carrel").join("restored");
+    let Ok(read_dir) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for item in read_dir.flatten() {
+        let name = item.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(metadata) = fs::symlink_metadata(item.path()) else {
+            continue;
+        };
+        if metadata.is_file() && !metadata.file_type().is_symlink() {
+            names.push(name);
+        }
+    }
+    names
+}
+
+fn clear_restored_markers(writing_dir: &Path, names: &[String]) -> Result<()> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let dir = writing_dir.join(".carrel").join("restored");
+    for name in names {
+        let path = dir.join(name);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).with_context(|| format!("remove {}", path.display())),
+        }
+    }
+    if let Ok(directory) = fs::File::open(&dir) {
+        let _ = directory.sync_all();
+    }
+    Ok(())
 }
 
 async fn sync_markdown(
