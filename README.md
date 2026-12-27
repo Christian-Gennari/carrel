@@ -32,8 +32,9 @@ and no desktop to arrange.
 
 ## The editor
 
-The editor is Carrel's own app: Rust with GTK4 on GtkSourceView, built for
-this system. It is not a wrapped web editor or a borrowed program.
+The editor is Carrel's own app: Rust with GTK4 on GtkSourceView, with inline
+Markdown styling (no split preview). It is not a wrapped web editor or a
+borrowed program.
 
 - **Nothing is lost.** No keystroke older than one second is lost on a power
   cut or crash.
