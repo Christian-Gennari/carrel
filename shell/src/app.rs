@@ -32,6 +32,7 @@ use crate::settings_page::SettingsPage;
 use crate::store::{self, Store};
 use crate::sync::SyncPage;
 use crate::theme;
+use crate::trash::TrashPage;
 use crate::wifi::WifiPage;
 
 /// Longer than the daemon's shutdown time limit; the machine is off first.
@@ -114,6 +115,7 @@ pub fn run(application: &gtk::Application) {
     nav.attach(&editor);
 
     let files = FilesPage::new(store.clone(), Rc::clone(&editor), stack.clone());
+    let trash = TrashPage::new(store.clone(), Rc::clone(&nav));
     let history = HistoryPage::new(
         client.clone(),
         Rc::clone(&nav),
@@ -246,6 +248,7 @@ pub fn run(application: &gtk::Application) {
 
     stack.add_named(&editor.widget, Some("editor"));
     stack.add_named(&files.widget, Some("files"));
+    stack.add_named(&trash.widget, Some("trash"));
     stack.add_named(&history.widget, Some("history"));
     stack.add_named(&sync.widget, Some("sync"));
     stack.add_named(&settings_page.widget, Some("settings"));
@@ -318,6 +321,7 @@ pub fn run(application: &gtk::Application) {
         Rc::clone(&nav),
         Rc::clone(&editor),
         Rc::clone(&files),
+        Rc::clone(&trash),
         Rc::clone(&history),
         Rc::clone(&quotes),
         Rc::clone(&sync),
@@ -356,6 +360,7 @@ pub fn run(application: &gtk::Application) {
     } else {
         match start.as_str() {
             "files" => nav.show("files"),
+            "trash" => nav.show("trash"),
             "history" => nav.show("history"),
             "sync" => nav.show("sync"),
             "settings" => nav.show("settings"),

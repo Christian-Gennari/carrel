@@ -447,3 +447,20 @@ daemon.up_to_date = Já está atualizado.
 daemon.paired_with = Emparelhado com {name}.
 daemon.offline_pair = Sem ligação Wi-Fi. Ligue-se antes de emparelhar.
 daemon.no_wifi = Sem Wi-Fi. Abra Wi-Fi para escolher uma rede.
+
+# Trash
+hint.trash = Lixo
+hint.empty_trash = Esvaziar lixo
+button.empty_trash = Esvaziar lixo
+palette.trash = Lixo
+sheet.trash = Lixo
+trash.title = Lixo
+trash.empty = O lixo está vazio
+trash.empty_detail = Os ficheiros eliminados ficam aqui até esvaziares o lixo.
+trash.empty_title = Esvaziar o lixo?
+trash.empty_text = Tudo no lixo é apagado e não pode ser anulado.
+trash.restored = Restaurado em {path}
+trash.emptied = Lixo esvaziado
+trash.cannot_list = Não é possível ler o lixo: {error}
+trash.cannot_restore = Não é possível restaurar: {error}
+trash.cannot_empty = Não é possível esvaziar o lixo: {error}

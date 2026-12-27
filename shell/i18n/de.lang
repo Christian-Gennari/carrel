@@ -447,3 +447,20 @@ daemon.up_to_date = Schon aktuell.
 daemon.paired_with = Mit {name} gekoppelt.
 daemon.offline_pair = Keine WLAN-Verbindung. Verbinde dich vor dem Koppeln mit WLAN.
 daemon.no_wifi = Kein WLAN. Öffne WLAN, um ein Netz zu wählen.
+
+# Trash
+hint.trash = Papierkorb
+hint.empty_trash = Papierkorb leeren
+button.empty_trash = Papierkorb leeren
+palette.trash = Papierkorb
+sheet.trash = Papierkorb
+trash.title = Papierkorb
+trash.empty = Der Papierkorb ist leer
+trash.empty_detail = Gelöschte Dateien bleiben hier, bis du den Papierkorb leerst.
+trash.empty_title = Papierkorb leeren?
+trash.empty_text = Alles im Papierkorb wird gelöscht und kann nicht rückgängig gemacht werden.
+trash.restored = Wiederhergestellt unter {path}
+trash.emptied = Papierkorb geleert
+trash.cannot_list = Papierkorb kann nicht gelesen werden: {error}
+trash.cannot_restore = Wiederherstellen nicht möglich: {error}
+trash.cannot_empty = Papierkorb kann nicht geleert werden: {error}

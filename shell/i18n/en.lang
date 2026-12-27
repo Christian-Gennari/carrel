@@ -463,3 +463,20 @@ daemon.up_to_date = Already up to date.
 daemon.paired_with = Paired with {name}.
 daemon.offline_pair = No Wi-Fi connection. Connect to Wi-Fi before pairing.
 daemon.no_wifi = No Wi-Fi. Open Wi-Fi to choose a network.
+
+# Trash
+hint.trash = Trash
+hint.empty_trash = Empty trash
+button.empty_trash = Empty trash
+palette.trash = Trash
+sheet.trash = Trash
+trash.title = Trash
+trash.empty = Trash is empty
+trash.empty_detail = Deleted files stay here until you empty the trash.
+trash.empty_title = Empty the trash?
+trash.empty_text = Everything in the trash is erased and cannot be undone.
+trash.restored = Restored to {path}
+trash.emptied = Trash emptied
+trash.cannot_list = Cannot list the trash: {error}
+trash.cannot_restore = Cannot restore: {error}
+trash.cannot_empty = Cannot empty the trash: {error}

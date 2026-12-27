@@ -453,3 +453,20 @@ daemon.up_to_date = Już aktualne.
 daemon.paired_with = Sparowano: {name}.
 daemon.offline_pair = Brak Wi-Fi. Połącz się przed parowaniem.
 daemon.no_wifi = Brak Wi-Fi. Otwórz Wi-Fi i wybierz sieć.
+
+# Trash
+hint.trash = Kosz
+hint.empty_trash = Opróżnij kosz
+button.empty_trash = Opróżnij kosz
+palette.trash = Kosz
+sheet.trash = Kosz
+trash.title = Kosz
+trash.empty = Kosz jest pusty
+trash.empty_detail = Usunięte pliki zostają tutaj, aż opróżnisz kosz.
+trash.empty_title = Opróżnić kosz?
+trash.empty_text = Wszystko w koszu zostanie skasowane i nie można tego cofnąć.
+trash.restored = Przywrócono do {path}
+trash.emptied = Kosz opróżniony
+trash.cannot_list = Nie można odczytać kosza: {error}
+trash.cannot_restore = Nie można przywrócić: {error}
+trash.cannot_empty = Nie można opróżnić kosza: {error}

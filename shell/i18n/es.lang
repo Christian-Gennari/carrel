@@ -447,3 +447,20 @@ daemon.up_to_date = Ya está al día.
 daemon.paired_with = Vinculado con {name}.
 daemon.offline_pair = Sin conexión Wi-Fi. Conéctate antes de vincular.
 daemon.no_wifi = Sin Wi-Fi. Abre Wi-Fi para elegir una red.
+
+# Trash
+hint.trash = Papelera
+hint.empty_trash = Vaciar papelera
+button.empty_trash = Vaciar papelera
+palette.trash = Papelera
+sheet.trash = Papelera
+trash.title = Papelera
+trash.empty = La papelera está vacía
+trash.empty_detail = Los archivos eliminados se quedan aquí hasta que vacíes la papelera.
+trash.empty_title = ¿Vaciar la papelera?
+trash.empty_text = Todo lo que hay en la papelera se borra y no se puede deshacer.
+trash.restored = Restaurado en {path}
+trash.emptied = Papelera vaciada
+trash.cannot_list = No se puede leer la papelera: {error}
+trash.cannot_restore = No se puede restaurar: {error}
+trash.cannot_empty = No se puede vaciar la papelera: {error}
