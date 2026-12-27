@@ -13,7 +13,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
@@ -86,6 +86,8 @@ pub struct Entry {
 pub struct Store {
     root: Arc<PathBuf>,
     policy: SavePolicy,
+    /// Serializes trash delete/restore with the fast detach used by Empty trash.
+    trash_lock: Arc<Mutex<()>>,
 }
 
 impl Store {
@@ -102,7 +104,14 @@ impl Store {
         Ok(Self {
             root: Arc::new(root),
             policy,
+            trash_lock: Arc::new(Mutex::new(())),
         })
+    }
+
+    pub(super) fn lock_trash(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.trash_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn open_default() -> io::Result<Self> {

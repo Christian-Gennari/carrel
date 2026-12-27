@@ -70,8 +70,9 @@ struct TrashJournal {
     rel: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct RestoredMarker {
+    #[serde(default)]
     paths: Vec<String>,
 }
 
@@ -79,6 +80,7 @@ impl Store {
     /// Delete by moving into `.carrel/trash/`. Nothing is ever destroyed by
     /// the shell, so a mistaken delete can still be recovered.
     pub fn delete(&self, rel: &Path) -> StoreResult<()> {
+        let _guard = self.lock_trash();
         let source = self.resolve(rel)?;
         let source_meta = match fs::symlink_metadata(&source) {
             Ok(metadata) => metadata,
@@ -151,24 +153,28 @@ impl Store {
             if fs::symlink_metadata(&original).is_ok() {
                 let stored = staging.join(&journal.stored);
                 if let Err(error) = fs::rename(&original, &stored) {
-                    for (path, name) in moved.iter().rev() {
-                        let _ = fs::rename(staging.join(name), path);
-                    }
-                    let _ = fs::rename(&target, &source);
-                    cleanup(&staging);
+                    rollback_delete(&source, &target, &staging, &moved, &trash_root);
                     return Err(error.into());
                 }
                 moved.push((original, journal.stored.clone()));
             }
         }
-        fsutil::sync_dir(&journal_dir)?;
-        fsutil::sync_dir(&staging)?;
+        if let Err(error) = fsutil::sync_dir(&journal_dir).and_then(|()| fsutil::sync_dir(&staging))
+        {
+            rollback_delete(&source, &target, &staging, &moved, &trash_root);
+            return Err(error.into());
+        }
 
         let trash_dir = unique_path_no_follow(&trash_root, &stamp, "");
         if let Err(error) = fs::rename(&staging, &trash_dir) {
+            rollback_delete(&source, &target, &staging, &moved, &trash_root);
             return Err(error.into());
         }
-        fsutil::sync_dir(&trash_root)?;
+        if let Err(error) = fsutil::sync_dir(&trash_root) {
+            let _ = fs::rename(&trash_dir, &staging);
+            rollback_delete(&source, &target, &staging, &moved, &trash_root);
+            return Err(error.into());
+        }
         Ok(())
     }
 
@@ -226,6 +232,7 @@ impl Store {
     /// that folder when something already uses the name). Never overwrites.
     /// Returns the restored path relative to the writing root.
     pub fn restore_from_trash(&self, id: &str) -> StoreResult<PathBuf> {
+        let _guard = self.lock_trash();
         let trash_root = self.carrel_dir().join("trash");
         let (dir_name, legacy_name) = match id.split_once('/') {
             Some((dir_name, name)) => (dir_name, Some(name.to_string())),
@@ -248,6 +255,7 @@ impl Store {
                     if let Some(target_rel) = self.reconcile_transient(&entry_dir, meta)? {
                         return Ok(target_rel);
                     }
+                    check_source_parent(&entry_dir, &rel)?;
                     let source = entry_dir.join(&rel);
                     let source_meta =
                         fs::symlink_metadata(&source).map_err(|_| invalid_trash_item())?;
@@ -306,8 +314,12 @@ impl Store {
         existing_meta: Option<TrashMeta>,
         legacy: bool,
     ) -> StoreResult<PathBuf> {
+        check_source_parent(&entry_dir, &entry.stored)?;
         let source = entry_dir.join(&entry.stored);
         let source_meta = fs::symlink_metadata(&source).map_err(|_| invalid_trash_item())?;
+        if source_meta.file_type().is_symlink() {
+            return Err(invalid_trash_item());
+        }
         let source_is_dir = source_meta.is_dir();
 
         let mut meta = existing_meta.unwrap_or_else(|| TrashMeta {
@@ -318,8 +330,19 @@ impl Store {
             journals: Vec::new(),
             restore_target: None,
         });
-        if legacy && !source_is_dir {
-            if let Some(journal) = find_legacy_journal(&entry_dir, &entry.rel) {
+        if legacy {
+            if source_is_dir {
+                let mut files = Vec::new();
+                collect_regular_files(&source, &entry.rel, &mut files)?;
+                for file_rel in files {
+                    if let Some(journal) = find_legacy_journal(&entry_dir, &file_rel) {
+                        meta.journals.push(TrashJournal {
+                            stored: journal,
+                            rel: rel_string(&file_rel),
+                        });
+                    }
+                }
+            } else if let Some(journal) = find_legacy_journal(&entry_dir, &entry.rel) {
                 meta.journals.push(TrashJournal {
                     stored: journal,
                     rel: rel_string(&entry.rel),
@@ -381,7 +404,15 @@ impl Store {
         write_meta(&entry_dir, &meta)?;
 
         let target = self.resolve(&target_rel)?;
-        move_no_replace(&source, &target, source_is_dir)?;
+        let restored_files = restored_paths_for_move(&source, source_is_dir, &target_rel)?;
+        let marker_path = self.write_restored_marker(&restored_files)?;
+        if let Err(error) = move_no_replace(&source, &target, source_is_dir) {
+            let _ = fs::remove_file(&marker_path);
+            if let Some(parent) = marker_path.parent() {
+                let _ = fsutil::sync_dir(parent);
+            }
+            return Err(error.into());
+        }
         if let Some(parent) = target.parent() {
             let _ = fsutil::sync_dir(parent);
         }
@@ -405,11 +436,14 @@ impl Store {
         }
 
         let original = safe_trash_rel(&meta.rel).unwrap_or_else(|| PathBuf::from(&meta.rel));
-        let mut destinations: BTreeMap<PathBuf, Option<PathBuf>> = BTreeMap::new();
+        let mut destinations: BTreeMap<PathBuf, (bool, Option<PathBuf>)> = BTreeMap::new();
         for file in &restored_files {
-            destinations.insert(file.clone(), None);
+            destinations.insert(file.clone(), (false, None));
         }
         for journal in &meta.journals {
+            if !is_safe_component(&journal.stored) {
+                continue;
+            }
             let Some(journal_rel) = safe_trash_rel(&journal.rel) else {
                 continue;
             };
@@ -421,17 +455,23 @@ impl Store {
                 continue;
             };
             let stored = entry_dir.join(&journal.stored);
-            if fs::symlink_metadata(&stored).is_ok() {
-                destinations.insert(destination_rel, Some(stored));
-            } else {
-                destinations.entry(destination_rel).or_insert(None);
-            }
+            let stored_valid = match fs::symlink_metadata(&stored) {
+                Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+                    continue;
+                }
+                Ok(_) => true,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                Err(error) => return Err(error.into()),
+            };
+            let entry = destinations.entry(destination_rel).or_insert((false, None));
+            entry.0 = true;
+            entry.1 = stored_valid.then_some(stored);
         }
-        for (destination_rel, stored) in &destinations {
-            self.restore_file_journal(entry_dir, stored.as_deref(), destination_rel)?;
+        for (destination_rel, (owned, stored)) in &destinations {
+            self.restore_file_journal(entry_dir, stored.as_deref(), *owned, destination_rel)?;
         }
 
-        self.write_restored_marker(&restored_files)?;
+        self.ensure_restored_marker(&restored_files)?;
         let _ = fsutil::sync_dir(entry_dir);
 
         let _ = fs::remove_file(entry_dir.join(META_NAME));
@@ -458,6 +498,7 @@ impl Store {
             return Ok(None);
         };
         self.check_restore_parent(&target_rel)?;
+        check_source_parent(entry_dir, &rel)?;
         let source = entry_dir.join(&rel);
         let target = self.resolve(&target_rel)?;
         let source_meta = fs::symlink_metadata(&source).ok();
@@ -543,11 +584,13 @@ impl Store {
         &self,
         entry_dir: &Path,
         stored: Option<&Path>,
+        owned: bool,
         destination_rel: &Path,
     ) -> StoreResult<()> {
         let destination = self.journal_path(destination_rel);
         let journal_dir = self.carrel_dir().join("journal");
-        if fs::symlink_metadata(&destination).is_ok() {
+        let should_orphan = stored.is_some() || !owned;
+        if should_orphan && fs::symlink_metadata(&destination).is_ok() {
             let orphans = journal_dir.join("orphans");
             fs::create_dir_all(&orphans)?;
             let file_name = destination
@@ -568,7 +611,10 @@ impl Store {
             fsutil::sync_dir(&orphans)?;
         }
         if let Some(stored) = stored {
-            if fs::symlink_metadata(stored).is_ok() {
+            let valid = fs::symlink_metadata(stored)
+                .map(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+                .unwrap_or(false);
+            if valid {
                 if let Some(parent) = destination.parent() {
                     fs::create_dir_all(parent)?;
                 }
@@ -582,7 +628,50 @@ impl Store {
         Ok(())
     }
 
-    fn write_restored_marker(&self, paths: &[PathBuf]) -> StoreResult<()> {
+    fn restored_marker_covers(&self, paths: &[PathBuf]) -> StoreResult<bool> {
+        let wanted: std::collections::BTreeSet<String> =
+            paths.iter().map(|path| rel_string(path)).collect();
+        let dir = self.carrel_dir().join("restored");
+        let read_dir = match fs::read_dir(&dir) {
+            Ok(read_dir) => read_dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        for item in read_dir.flatten() {
+            let name = item.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = item.path();
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !metadata.is_file() || metadata.file_type().is_symlink() {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let Ok(marker) = serde_json::from_slice::<RestoredMarker>(&bytes) else {
+                continue;
+            };
+            let have: std::collections::BTreeSet<String> = marker.paths.into_iter().collect();
+            if wanted.is_subset(&have) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn ensure_restored_marker(&self, paths: &[PathBuf]) -> StoreResult<()> {
+        if paths.is_empty() || self.restored_marker_covers(paths)? {
+            return Ok(());
+        }
+        self.write_restored_marker(paths)?;
+        Ok(())
+    }
+
+    fn write_restored_marker(&self, paths: &[PathBuf]) -> StoreResult<PathBuf> {
         let dir = self.carrel_dir().join("restored");
         fs::create_dir_all(&dir)?;
         if let Some(parent) = dir.parent() {
@@ -618,32 +707,80 @@ impl Store {
         if result.is_err() {
             let _ = fs::remove_file(&tmp);
         }
-        result.map_err(StoreError::Io)
+        result.map(|()| final_path).map_err(StoreError::Io)
+    }
+
+    /// Detach the current trash directory for background emptying. Holds the
+    /// trash lock only for the fast rename; a new delete writes into the fresh
+    /// empty `.carrel/trash/` and is never touched by the purge worker.
+    pub fn detach_trash_for_empty(&self) -> StoreResult<usize> {
+        let _guard = self.lock_trash();
+        let carrel = self.carrel_dir();
+        let trash_root = carrel.join("trash");
+        let read_dir = match fs::read_dir(&trash_root) {
+            Ok(read_dir) => read_dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(&trash_root)?;
+                return Ok(0);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let count = read_dir.flatten().count();
+        if count == 0 {
+            return Ok(0);
+        }
+        let stamp = now_millis().to_string();
+        let detached = unique_path_no_follow(&carrel, &format!(".trash-emptying-{stamp}"), "");
+        fs::rename(&trash_root, &detached)?;
+        if let Err(error) = fs::create_dir_all(&trash_root) {
+            let _ = fs::rename(&detached, &trash_root);
+            return Err(error.into());
+        }
+        fsutil::sync_dir(&carrel)?;
+        Ok(count)
+    }
+
+    /// Remove every detached trash directory left by `detach_trash_for_empty`.
+    /// This never touches `.carrel/trash/`, so it needs no trash lock.
+    pub fn purge_detached_trash(&self) -> StoreResult<()> {
+        let carrel = self.carrel_dir();
+        let read_dir = match fs::read_dir(&carrel) {
+            Ok(read_dir) => read_dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut removed = false;
+        for item in read_dir {
+            let item = item?;
+            let name = item.file_name().to_string_lossy().to_string();
+            if !name.starts_with(".trash-emptying-") {
+                continue;
+            }
+            let path = item.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            let result = if metadata.is_dir() {
+                fs::remove_dir_all(&path)
+            } else {
+                fs::remove_file(&path)
+            };
+            match result {
+                Ok(()) => removed = true,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if removed {
+            fsutil::sync_dir(&carrel)?;
+        }
+        Ok(())
     }
 
     /// Erase everything in the trash. Only the writer's explicit action calls
     /// this; nothing in Carrel deletes trash automatically.
     pub fn empty_trash(&self) -> StoreResult<usize> {
-        let trash_root = self.carrel_dir().join("trash");
-        let read_dir = match fs::read_dir(&trash_root) {
-            Ok(read_dir) => read_dir,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
-            Err(error) => return Err(error.into()),
-        };
-        let mut removed = 0usize;
-        for item in read_dir {
-            let item = item?;
-            let path = item.path();
-            let metadata = fs::symlink_metadata(&path)?;
-            if metadata.is_dir() {
-                fs::remove_dir_all(&path)?;
-            } else {
-                fs::remove_file(&path)?;
-            }
-            removed += 1;
-        }
-        let _ = fsutil::sync_dir(&trash_root);
-        Ok(removed)
+        let count = self.detach_trash_for_empty()?;
+        self.purge_detached_trash()?;
+        Ok(count)
     }
 
     fn read_entry_dir(
@@ -656,6 +793,9 @@ impl Store {
         if let Some(meta) = read_meta(dir) {
             if let Some(rel) = safe_trash_rel(&meta.rel) {
                 if self.reconcile_transient(dir, &meta)?.is_some() {
+                    return Ok(());
+                }
+                if check_source_parent(dir, &rel).is_err() {
                     return Ok(());
                 }
                 let item = dir.join(&rel);
@@ -713,6 +853,71 @@ impl Store {
     }
 }
 
+fn rollback_delete(
+    source: &Path,
+    target: &Path,
+    staging: &Path,
+    moved: &[(PathBuf, String)],
+    trash_root: &Path,
+) {
+    for (path, name) in moved.iter().rev() {
+        let _ = fs::rename(staging.join(name), path);
+    }
+    let _ = fs::rename(target, source);
+    let _ = fs::remove_dir_all(staging);
+    let _ = fsutil::sync_dir(trash_root);
+}
+
+fn restored_paths_for_move(
+    source: &Path,
+    is_dir: bool,
+    target_rel: &Path,
+) -> StoreResult<Vec<PathBuf>> {
+    if !is_dir {
+        return Ok(vec![target_rel.to_path_buf()]);
+    }
+    let mut inside = Vec::new();
+    collect_regular_files(source, Path::new(""), &mut inside)?;
+    Ok(inside
+        .into_iter()
+        .map(|rel| {
+            if rel.as_os_str().is_empty() {
+                target_rel.to_path_buf()
+            } else {
+                target_rel.join(rel)
+            }
+        })
+        .collect())
+}
+
+fn check_source_parent(entry_dir: &Path, stored: &Path) -> StoreResult<()> {
+    let Some(parent) = stored.parent() else {
+        return Ok(());
+    };
+    let mut current = entry_dir.to_path_buf();
+    for component in parent.components() {
+        match component {
+            Component::Normal(name) => {
+                current.push(name);
+                match fs::symlink_metadata(&current) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        return Err(invalid_trash_item());
+                    }
+                    Ok(metadata) if !metadata.is_dir() => {
+                        return Err(invalid_trash_item());
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Component::CurDir => {}
+            _ => return Err(invalid_trash_item()),
+        }
+    }
+    Ok(())
+}
+
 fn invalid_trash_item() -> StoreError {
     StoreError::Io(io::Error::new(
         io::ErrorKind::NotFound,
@@ -722,9 +927,11 @@ fn invalid_trash_item() -> StoreError {
 
 fn read_meta(dir: &Path) -> Option<TrashMeta> {
     let bytes = fs::read(dir.join(META_NAME)).ok()?;
-    serde_json::from_slice::<TrashMeta>(&bytes)
-        .ok()
-        .filter(|meta| safe_trash_rel(&meta.rel).is_some())
+    let mut meta = serde_json::from_slice::<TrashMeta>(&bytes).ok()?;
+    safe_trash_rel(&meta.rel)?;
+    meta.journals
+        .retain(|journal| is_safe_component(&journal.stored));
+    Some(meta)
 }
 
 fn write_meta(trash_dir: &Path, meta: &TrashMeta) -> StoreResult<()> {
@@ -1267,6 +1474,92 @@ mod tests {
             "keep"
         );
         assert!(store.restore_from_trash("missing").is_err());
+    }
+
+    #[test]
+    fn delete_after_detach_survives_background_purge() {
+        let (_dir, store) = store();
+        for index in 0..20 {
+            let name = format!("Old{index}.md");
+            store.create_file(Path::new(&name)).unwrap();
+            store.delete(Path::new(&name)).unwrap();
+        }
+        assert_eq!(store.detach_trash_for_empty().unwrap(), 20);
+        let detached = store.detach_trash_for_empty().unwrap();
+        assert_eq!(detached, 0);
+
+        let purger = store.clone();
+        let purge = std::thread::spawn(move || purger.purge_detached_trash());
+        store.create_file(Path::new("New.md")).unwrap();
+        fs::write(store.root().join("New.md"), "new").unwrap();
+        store.delete(Path::new("New.md")).unwrap();
+        purge.join().unwrap().unwrap();
+
+        let hidden: Vec<_> = fs::read_dir(store.carrel_dir())
+            .unwrap()
+            .flatten()
+            .filter(|item| {
+                item.file_name()
+                    .to_string_lossy()
+                    .starts_with(".trash-emptying-")
+            })
+            .collect();
+        assert!(hidden.is_empty(), "the detached trash was purged");
+        let entries = store.trash_entries().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].rel, PathBuf::from("New.md"));
+        let restored = store.restore_from_trash(&entries[0].id).unwrap();
+        assert_eq!(restored, PathBuf::from("New.md"));
+        assert_eq!(
+            fs::read_to_string(store.root().join("New.md")).unwrap(),
+            "new"
+        );
+    }
+
+    #[test]
+    fn a_crash_after_the_journal_moved_does_not_orphan_it() {
+        let (_dir, store) = store();
+        store.create_file(Path::new("Note.md")).unwrap();
+        fs::write(store.root().join("Note.md"), "text").unwrap();
+        let journal = store.journal_path(Path::new("Note.md"));
+        fs::write(&journal, b"pending").unwrap();
+        store.delete(Path::new("Note.md")).unwrap();
+        let entry = store.trash_entries().unwrap().remove(0);
+        let entry_dir = store.carrel_dir().join("trash").join(&entry.entry_dir);
+        let mut meta = read_meta(&entry_dir).unwrap();
+        meta.restore_target = Some("Note.md".to_owned());
+        write_meta(&entry_dir, &meta).unwrap();
+        // Crash after the file and its journal moved, before META_NAME removal.
+        fs::rename(entry_dir.join("Note.md"), store.root().join("Note.md")).unwrap();
+        let stored = meta.journals[0].stored.clone();
+        fs::rename(entry_dir.join(&stored), &journal).unwrap();
+
+        assert!(store.trash_entries().unwrap().is_empty());
+        assert_eq!(fs::read(&journal).unwrap(), b"pending");
+        let orphans = store.carrel_dir().join("journal/orphans");
+        assert!(
+            !orphans.exists() || fs::read_dir(&orphans).unwrap().next().is_none(),
+            "the restored journal must not be moved to orphans"
+        );
+    }
+
+    #[test]
+    fn restoring_a_legacy_folder_moves_its_matching_journals() {
+        let (_dir, store) = store();
+        let trash = store.carrel_dir().join("trash/1700000000999");
+        fs::create_dir_all(trash.join("Novel/Part")).unwrap();
+        fs::write(trash.join("Novel/Part/one.md"), "one").unwrap();
+        let journal_id = document::journal_id(Path::new("Novel/Part/one.md"));
+        fs::write(trash.join(format!("00-{journal_id}")), b"folder-journal").unwrap();
+
+        let entries = store.trash_entries().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].is_dir);
+        store.restore_from_trash(&entries[0].id).unwrap();
+        assert_eq!(
+            fs::read(store.journal_path(Path::new("Novel/Part/one.md"))).unwrap(),
+            b"folder-journal"
+        );
     }
 
     #[test]
