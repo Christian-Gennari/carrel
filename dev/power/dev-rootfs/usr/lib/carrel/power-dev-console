@@ -1,0 +1,25 @@
+#!/bin/sh
+# Development image only: the root console on tty2 used to run power-measure.
+# The release image does not contain this file or the service that starts it.
+set -eu
+
+clear 2>/dev/null || true
+cat <<'EOF'
+CARREL POWER MEASUREMENT CONSOLE (development image only, never release)
+
+This console is on tty2. Ctrl+Alt+F1 returns to the editor; Ctrl+Alt+F2
+comes back here. Results are saved under /data/power-logs.
+
+Typical sequence (see docs/power.md for the full procedure):
+  rm -f /data/writing/.carrel/stall-log
+  rfkill block wifi
+  power-measure snapshot --label carrel-dev
+  power-measure run idle --minutes 15 --label carrel-dev
+  power-measure run typing --minutes 15 --label carrel-dev
+  power-measure run suspend --minutes 15 --label carrel-dev
+
+Copy /data/power-logs/index.tsv or the per-run summary.txt back to the
+maintainer.  Never publish or flash this development image for users.
+
+EOF
+exec /bin/bash --norc -i

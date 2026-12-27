@@ -1,0 +1,318 @@
+# Power baseline (issue #116)
+
+This document defines a repeatable way to measure battery drain of Carrel on
+real tier 1 hardware, compare it with a stock Debian 13 desktop on the same
+laptop, and record the CPU, C-state, storage and PCIe power settings and the
+top wakeup sources. QEMU cannot measure laptop power use, so only real laptop
+numbers count as a baseline.
+
+The measurement tooling is in `dev/power/` and the release-cleanliness proof
+is `dev/power/check-image`. The baseline tables below are empty and ready for
+the maintainer to fill in on a real laptop.
+
+## Conditions for every run
+
+Each measured run must satisfy all of these. `power-measure` checks them and
+marks a run invalid (`valid: no`) if any condition fails:
+
+- **Fixed brightness.** Set the display brightness to the same value (for
+  example 50 % of the backlight maximum) on both systems and do not touch it
+  during a run. `power-measure` records the raw brightness and backlight
+  value at the start and end, fails the run if they changed, and refuses to
+  start when no backlight is found. Disable automatic brightness/ambient light
+  control if the desktop offers it.
+- **On battery.** Unplug the charger. The battery status must be
+  `Discharging` and AC must be offline at the start and end of the run.
+- **Wi-Fi blocked.** Run `rfkill block wifi` (or `sudo rfkill block wifi`).
+  The script fails if any wlan radio is not blocked by rfkill.
+- **At least 15 minutes per run.** The script enforces 15 minutes (900 s) for
+  `idle` and `typing`, and at least 15 minutes of actual suspend time for
+  `suspend`. Longer runs (for example overnight suspend) are fine.
+- **No stall-log timer.** Remove `/data/writing/.carrel/stall-log` before
+  measuring on Carrel. If it exists, `carrel-shell` runs a 5 ms timer and the
+  measurement is not an idle baseline.
+- **Same conditions on both systems.** Use the same laptop, same brightness
+  value, same Wi-Fi-blocked state, same screen timeout disabled, same
+  keyboard/USB peripherals unplugged (apart from the boot device), and wait
+  at least 2 minutes after boot/login before starting. Prefer measuring both
+  systems from the internal disk; if Carrel runs from a USB stick, record that
+  in the notes because the stick itself changes the comparison. Keep the same
+  document size/type and the same theme or desktop appearance where possible.
+  On stock Debian, disable **Screen Blank**, **Automatic Suspend** and
+  **Automatic Brightness** in Settings during idle/typing runs.
+
+The three cases are:
+
+1. **Idle in the editor** — the editor shows an open document and the writer
+   does not touch keyboard, mouse or touchpad.
+2. **Steady typing** — the writer types continuously in the editor at a
+   steady pace (about 2–3 characters per second, same pace on both systems)
+   for the whole run. Open a named document first so file naming is not part
+   of the run.
+3. **Suspended** — the laptop suspends and stays suspended for at least 15
+   minutes (an overnight suspend is useful), then resumes.
+
+## Development measurement image (never shipped)
+
+The measurement image is built by a separate Makefile target and written to a
+separate directory:
+
+```sh
+dev/run.sh --root make image-power-dev
+# output: out/power-dev/image/carrel.img.raw
+```
+
+It requires the same existing development keys as `make image`. Do not run
+`make keys` or `make release` here. The development image is **not** a release
+image and must never be published, signed or flashed for users. It is built
+only by `_image-power-dev`, which passes a private extra tree
+(`dev/power/dev-rootfs`) and extra packages to mkosi:
+
+- packages `powertop`, `pciutils`, `usbutils`, `nvme-cli`, `hdparm`,
+  `linux-cpupower` and `python3`;
+- `/usr/lib/carrel/power-measure` (the same script as `dev/power/power-measure`);
+- `/usr/lib/carrel/power-dev-console` and `carrel-power-dev.service`: a root
+  console on tty2 for running measurements;
+- a drop-in on `carrel-session.service` that passes `cage -s` so Ctrl+Alt+F2
+  reaches that console (Ctrl+Alt+F1 returns to the editor);
+- `/usr/lib/carrel/power-dev`, a marker file.
+
+`make image` and `make release` do not read `out/power-dev/` and do not use the
+extra tree or the extra packages. The extra tree is staged under
+`out/power-dev/rootfs` only for the duration of that build and removed again.
+
+Prove that the default output is clean and that the development output has
+the intended pieces:
+
+```sh
+dev/run.sh --root make image
+dev/run.sh --root python3 dev/power/check-image out/image/carrel.img.raw
+dev/run.sh --root python3 dev/power/check-image \
+    out/power-dev/image/carrel.img.raw --expect-dev
+```
+
+`check-image` extracts both root slots and fails if a release/default image
+contains `powertop`, `power-measure`, the tty2 development console, the
+VT-switch drop-in, dev packages or any dev file, or if the release session
+enables `cage -s` or leaves `getty@.service` unmasked. The `--expect-dev`
+check confirms the development image contains them.
+
+Flash the raw development image to a USB stick (check the device name first):
+
+```sh
+lsblk
+sudo dd if=out/power-dev/image/carrel.img.raw of=/dev/sdX bs=4M \
+    status=progress conv=fsync
+```
+
+## Running the measurements on Carrel (development image)
+
+1. Boot the development image on the tier 1 laptop. Complete first run if
+   needed and open a named document in the editor. Wait 2 minutes.
+2. Fix the brightness (for example 50 % of the backlight maximum), unplug the
+   charger, and check the conditions above.
+3. Press **Ctrl+Alt+F2** to open the development console on tty2. The console
+   prints the commands. Run:
+
+   ```sh
+   rm -f /data/writing/.carrel/stall-log
+   rfkill block wifi
+   power-measure snapshot --label carrel-dev
+   ```
+
+   The snapshot records the active CPU scaling driver and governor, available
+   governors, C-states, SATA ALPM policy, NVMe APST parameters, PCIe ASPM
+   policy, battery/AC state, brightness, rfkill state, power supplies and
+   wakeup devices. Inspect `/data/power-logs/snapshot-*/snapshot.txt`.
+   If preflight reports that `/sys/kernel/debug/wakeup_sources` is unreadable,
+   mount debugfs first: `mount -t debugfs debugfs /sys/kernel/debug`.
+4. **Idle:** run
+
+   ```sh
+   power-measure run idle --minutes 15 --label carrel-dev
+   ```
+
+   Switch back to the editor with **Ctrl+Alt+F1** immediately (the measured
+   interval starts after a short start snapshot, a few seconds) and do not
+   touch keyboard, mouse or touchpad until it finishes. Switch to tty2 with
+   Ctrl+Alt+F2 at the end and read the summary.
+5. **Steady typing:** with the same document open, run
+
+   ```sh
+   power-measure run typing --minutes 15 --label carrel-dev
+   ```
+
+   Switch to tty1 and type steadily in the editor for the run (a phone timer
+   for 15 minutes is useful). Do not pause until the run is over.
+6. **Suspended:** run
+
+   ```sh
+   power-measure run suspend --minutes 15 --label carrel-dev
+   ```
+
+   The script calls `systemctl suspend`. Close the lid or wait for sleep; wake
+   the laptop after at least 15 minutes (or the next morning). After resume
+   the script waits 2 seconds and finishes the summary by itself.
+7. Results are written to `/data/power-logs/<timestamp>-<scenario>-<label>/`
+   with `summary.txt`, `run.json`, `powertop.csv` (idle/typing), wakeup and
+   interrupt start/end captures, and `lspci-vv.txt` / `nvme-apst.txt` where
+   the tools are available. `/data/power-logs/index.tsv` has one row per run
+   (including `valid` and the `notes` that explain any invalid run).
+
+### Reading the logs back
+
+From the development console (tty2), use `cat /data/power-logs/index.tsv` or
+`less /data/power-logs/.../summary.txt`. To retrieve the files from outside,
+shut the laptop down, remove the disk/USB stick, start any Linux PC, and mount
+the data partition read-only by label:
+
+```sh
+lsblk -o NAME,LABEL,FSTYPE,SIZE
+sudo mkdir -p /mnt/carrel-data
+sudo mount -o ro LABEL=carrel-data /mnt/carrel-data
+cp -r /mnt/carrel-data/power-logs ~/carrel-power-logs
+sudo umount /mnt/carrel-data
+```
+
+`/data/power-logs` is on ext4, so read it from Linux (not Windows/macOS
+without an ext4 driver). The directory and files are created 0755/0644 and
+can be read as root on the Linux PC.
+
+## Running the measurements on stock Debian 13 desktop
+
+Use the same laptop, the same conditions, and the same script. On stock
+Debian 13, install the optional tools first (Python 3 is already present):
+
+```sh
+sudo apt install powertop pciutils usbutils nvme-cli hdparm linux-cpupower
+```
+
+Copy `dev/power/power-measure` from the repository to the Debian laptop (for
+example to `/usr/local/bin/power-measure` and `chmod 0755`). Boot Debian 13,
+log in, open a text editor (GNOME Text Editor or gedit) with a named document,
+disable Screen Blank / Automatic Suspend / Automatic Brightness, set the same
+fixed brightness, wait 2 minutes, then in a terminal run as root:
+
+```sh
+sudo rfkill block wifi
+OUT="$HOME/power-logs"
+sudo power-measure snapshot --out "$OUT" --label debian-stock
+sudo power-measure run idle --minutes 15 --out "$OUT" --label debian-stock
+sudo power-measure run typing --minutes 15 --out "$OUT" --label debian-stock
+sudo power-measure run suspend --minutes 15 --out "$OUT" --label debian-stock
+```
+
+The same preflight checks apply. On stock Debian, `power-measure` calls
+`systemctl suspend` for the suspended case, just like on Carrel. Keep the
+same editor window open and in focus for idle and typing as on Carrel. The
+script's default output without `--out` is `/data/power-logs` if it exists,
+otherwise `$HOME/power-logs`. After running, copy the output folder to the
+maintainer or read the `index.tsv` rows.
+
+## Baseline results (real hardware)
+
+Status: **not measured yet** — QEMU numbers do not count. Fill these tables
+from `index.tsv` / `run.json` after running the steps above on at least one
+tier 1 laptop (for example ThinkPad X230, T430, X250, T450, T480, T14 Gen 1 or
+Dell Latitude E7450) with Carrel's development image and a stock Debian 13
+desktop on the same machine.
+
+### Power drain
+
+| Machine / OS | Scenario | Run min | Battery drain (mWh) | Avg power (mW) | Deepest C-state residency | Top wakeup / interrupt | Notes |
+|---|---|---:|---:|---:|---|---|---|
+| `<tier 1 model>` — Carrel dev image | idle in editor | | | | | | |
+| `<tier 1 model>` — Carrel dev image | steady typing | | | | | | |
+| `<tier 1 model>` — Carrel dev image | suspended | | | | | | |
+| `<tier 1 model>` — Debian 13 desktop | idle in editor | | | | | | |
+| `<tier 1 model>` — Debian 13 desktop | steady typing | | | | | | |
+| `<tier 1 model>` — Debian 13 desktop | suspended | | | | | | |
+
+### System power state recorded at the time
+
+| Machine / OS | Kernel | CPU scaling driver / governor | C-states available | SATA ALPM | NVMe APST | PCIe ASPM policy | Brightness (raw/max) | Wi-Fi blocked |
+|---|---|---|---|---|---|---|---|---|
+| `<tier 1 model>` — Carrel dev image | | | | | | | | |
+| `<tier 1 model>` — Debian 13 desktop | | | | | | | | |
+
+The raw per-run records (`snapshot-*/snapshot.txt`, `run.json`,
+`wakeup-sources.*.txt`, `interrupts.*.txt`, `powertop.csv`, `lspci-vv.txt`,
+`nvme-apst.txt`) are the source for every cell. Keep them with the results.
+
+## Wakeup and timer audit (code survey, issue #116)
+
+This is the audit of `carrel-shell`, `carreld` and the related image settings
+for avoidable wakeups. Fixing them is issue #117; no shell or daemon code was
+changed here. Line numbers are from this commit. The baseline should confirm
+which of these actually appear as wakeup sources on hardware.
+
+### `carrel-shell`
+
+| Source (file:line) | Interval / trigger | State when idle | Assessment / initial rank |
+|---|---|---|---|
+| `shell/src/editor.rs:546` | Repeating 1 s GLib timer (`timeout_add_seconds_local(1)`) calling `check_disk()`, `show_external()`, `maybe_name_untitled(false)` | Always installed, every screen (callbacks return early) | **P1 high** — about 60 wakeups/min idle. The work is event-driven: look at disk after a sync event (`app.rs:285`), schedule naming with a one-shot timer after the last edit, and report disk/rename errors from the document callbacks or only while dirty. |
+| `shell/src/export.rs:723` | Repeating 2 s GLib timer calling `load_drives()` while Export step is Configure | Always installed and firing even when the Export screen is hidden (`app.rs:201` constructs it at startup) | **P1 high** — about 30 wakeups/min forever, including from the editor. Start it only when Export is mapped/Configure and stop it when hidden; or react to drive changes from the daemon. |
+| `shell/src/editor.rs:535` | Repeating 20 s timer refreshing bottom line (clock and battery label) | Always active | **P2 medium** — 3 wakeups/min and a GTK label update even when the clock is disabled and on battery/no battery. Refresh on battery signal from the daemon and on minute boundaries only when the clock is visible, or slow it while idle. |
+| `shell/src/app.rs:160` | Repeating 60 s timer checking `theme::active_theme` for Automatic day/night switching | Always active | **P3 low/medium** — 1 wakeup/min; the theme changes at most twice a day. A single-shot timer scheduled for the next hour boundary (or next day/night transition) is enough. |
+| `shell/src/editor.rs:694` (`TYPING_DIM` at `:42`) | One-shot 1.4 s timer per edit to un-dim chrome | Only while typing; overlapping timers during steady typing | **P4 low** — not an idle wakeup; steady typing creates one timer per key (about 3–5/s) plus the timers below. Worth coalescing when #117 touches typing power. |
+| `shell/src/editor.rs:708`, `:721`, `:997` | One-shot 30 ms restyle, 140 ms status, 250 ms spacing-dictionary load per edit/settings | Only during typing or settings changes | **P4 low** — bounded by user input; not idle, but per-key timer churn is part of the typing-case overhead. |
+| `shell/src/editor.rs:522`, `:1443`, `:2156`, `:2182`; `shell/src/app.rs:388`, `:400` | One-shot timers: 40/450 ms at map, 2–30 s note flash, 50 ms after bottom-line toggle, idle one-shot on style reapply; the app.rs ones exist only for `CARREL_SHOT_QUOTE_TEXT`/`CARREL_SHOT_KEYS` screenshots | Startup or user action only | **P4 low** — no idle periodicity; the 30 s shutdown-sync note only while shutting down (`app.rs:282`). |
+| `shell/src/files.rs:1406`, `shell/src/quotes.rs:715`, `shell/src/sync.rs:1024`, `shell/src/settings_page.rs:773` | One-shot 4 s flash, 120 ms search debounce, 2 s pairing beat, 5 s status clear | Only on the screen/action that schedules them | **P4 low** — transient user-facing timers, not idle wakeups. |
+| `shell/src/stall.rs:56` (`TICK` at `:17`) | Repeating 5 ms timer when `<writing>/.carrel/stall-log` exists or `CARREL_STALL_LOG=1` | Off by default; opt-in test/real-hardware hook | **Conditional, highest if enabled** — 200 wakeups/s. Not active on a clean Carrel device, but the power baseline must remove the marker; consider gating it more tightly in #117. |
+| `shell/src/store/document.rs:33-34`, `:425-465`, `:660-760`; `shell/src/store/stats.rs:110-119`; `shell/src/store/fsutil.rs:23-44` | Condvar waits; 500 ms journal `fdatasync` deadline only while dirty; 5 s idle-save deadline only after the last edit | Blocked on condition variables when there is nothing to save | **Good** — no periodic disk wakeup when idle; the 5 s save is a single deadline, not a repeating timer. |
+| `shell/src/daemon.rs:773`, `:794` | 5 s retry loop when the logind or daemon zbus signal loop ends | Blocks on signals normally; only retries when daemon/logind is absent or restarted | **Low/abnormal** — not an idle wakeup on a healthy Carrel boot, but worth moving to signal-driven reconnect when #117 touches it. |
+
+### `carreld`
+
+| Source (file:line) | Interval / trigger | State when idle | Assessment / initial rank |
+|---|---|---|---|
+| `carreld/src/daemon.rs:1281-1292` (`TICK` at `:44`) and `carreld/src/power.rs:69-105` | Repeating 30 s timer calling `check_battery()`; each call opens a new system-bus connection (`power.rs:70-73`), creates UPower proxies and reads properties/calls `EnumerateDevices` when needed | Always active | **P1 high** — 2 wakeups/min plus D-Bus traffic and a fresh bus connection every time. UPower itself also polls the battery (about every 30 s by default; `/etc/UPower/UPower.conf`). Prefer UPower change signals (`Device.Changed`/`DeviceChanged`) or a direct `/sys/class/power_supply` read with a persistent connection and no periodic poll, keeping the 3 % low-battery policy. |
+| `carreld/src/daemon.rs:1264-1277` (`TICK` at `:44`, `IDLE_COMMIT` at `:41`) | Repeating 30 s timer calling `radio().expire_window()` and `commit_if_idle_async(..., 5 min)`; `history.rs:147` runs `inspect_tree()` over `/data/writing` each tick | Always active | **P2 medium** — 2 wakeups/min and a filesystem metadata walk every 30 s while idle. Arm a single deadline only after an edit (for the 5 min idle commit), and only while a radio window is open for `expire_window()`. |
+| `carreld/src/power.rs:287` | `tokio::time::timeout(3600 s)` around `wait_resume` | Only after a suspend, cancelled on resume | **Low** — one safety timeout per suspend; not idle. |
+| `carreld/src/daemon.rs:1302-1325`, `:1327-1361` | `sleep_watcher`/`shutdown_watcher` wait on logind inhibitor fds and signal streams; 60 s retry only if logind is unavailable or a wait fails (`:1309`, `:1315`, `:1322`, `:1358`) | Blocked on logind signals normally | **Low/abnormal** — no periodic wakeup on healthy logind. |
+| `carreld/src/daemon.rs:64`, `:68`, `:614`, `:656`, `:884`, `:1047`; `carreld/src/network.rs:213`, `:345`; `carreld/src/gdrive/oauth.rs:244`; `carreld/src/update.rs:317` | Pairing poll 2 s / timeout 600 s, connectivity poll 250 ms, Wi-Fi scan poll 200 ms, Google OAuth poll, update download poll 500 ms, shutdown-sync wait loops | Only during an explicit pairing, Wi-Fi screen, sync, shutdown sync or update operation | **Low** — user-requested active work; radio is blocked outside these windows (rule 2). Keep them as they are for #117. |
+
+### Outside these two programs
+
+- UPower (`upowerd`) polls the battery and emits change signals; its polling
+  is visible in `powertop`/wakeup captures. Replacing carreld's own 30 s poll
+  with UPower signals avoids the duplicate poll but not UPower's baseline.
+- NetworkManager, systemd-logind, journald and the graphics driver (for
+  example `i915`) are standard Debian services/drivers. `powertop.csv` and the
+  wakeup/interrupt captures will show their real share on the laptop; they
+  are not Carrel-specific wakeups, so changes there are not assumed in #117.
+- The image's `carrel-rfkill.service` is a oneshot at boot; `carrel-session`
+  has no periodic timer. `carrel-clock-test.service` and
+  `carrel-online-update-test.service` are dormant QEMU test hooks that only
+  run when their `/data/.carrel/*` marker exists.
+
+## Initial ranked list of what is worth fixing
+
+This ranking is from the code audit above and must be confirmed or reordered
+with the real hardware baseline. Priorities are for idle battery life; the
+`typing` and `suspend` baselines show whether they matter in those cases.
+
+1. **`carrel-shell` 1 s editor timer** (`shell/src/editor.rs:546`, P1) —
+   highest idle wakeup count; make disk checks/naming event-driven.
+2. **`carrel-shell` always-on 2 s Export timer** (`shell/src/export.rs:723`,
+   P1) — runs even in the editor; run only while the Export screen is visible.
+3. **`carreld` 30 s battery poll and new D-Bus connection** (`carreld/src/daemon.rs:1281`,
+   `carreld/src/power.rs:70`, P1/P2) — replace with UPower signals or an
+   event-driven sysfs read.
+4. **`carreld` 30 s idle-commit/radio sweep and directory walk**
+   (`carreld/src/daemon.rs:1264`, `carreld/src/history.rs:147`, P2) — use
+   single deadlines after edits/while the radio window is open.
+5. **`carrel-shell` 20 s bottom-line refresh** (`shell/src/editor.rs:535`, P2/P3)
+   — update on battery events and minute boundaries, not every 20 s.
+6. **`carrel-shell` 60 s automatic theme check** (`shell/src/app.rs:160`, P3)
+   — schedule the next actual transition instead of polling every minute.
+7. **Per-keystroke timer churn during steady typing**
+   (`shell/src/editor.rs:694`, `:708`, `:721`; P4) — only matters for the
+   typing case; coalesce if measurements show a typing gap.
+8. **Optional stall timer** (`shell/src/stall.rs:56`, conditional) — keep it
+   off in normal use and remove the marker before any baseline; do not ship a
+   release that enables it.
+
+After filling the baseline tables, update this list with the measured wakeup
+sources and the resulting priority (and record the actual W/mW and mWh per
+scenario for the fixes in #117).

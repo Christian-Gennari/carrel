@@ -1,0 +1,3 @@
+Carrel power measurement development image.
+Contains powertop, a measurement script and a root console on tty2.
+Never publish, sign or ship this image. Build with make image-power-dev.
