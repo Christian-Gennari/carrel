@@ -47,6 +47,10 @@ and no desktop to arrange.
 
 ## Get Carrel OS
 
+New to flash drives and boot menus? Follow the step-by-step
+[install guide](docs/install.md) with boot-menu keys by laptop brand and help
+if it does not boot.
+
 Download the image from [carrel.nostos.page](https://carrel.nostos.page) or from
 [GitHub Releases](https://github.com/Christian-Gennari/carrel/releases).
 
