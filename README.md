@@ -15,6 +15,21 @@
 </p>
 
 <p align="center">
+  <a href="https://carrel.nostos.page">Website</a> ·
+  <a href="https://www.youtube.com/watch?v=-vKAnVZPSN4">Watch the film (0:29)</a> ·
+  <a href="#get-carrel-os">Download</a> ·
+  <a href="https://github.com/Christian-Gennari/carrel/releases">Releases</a>
+</p>
+
+<p align="center">
+  <a href="https://www.youtube.com/watch?v=-vKAnVZPSN4">
+    <img src="https://img.youtube.com/vi/-vKAnVZPSN4/maxresdefault.jpg" alt="Watch the Carrel OS film: an old laptop, made for writing (0:29)" width="860">
+  </a>
+  <br>
+  <em>Watch the film on <a href="https://www.youtube.com/watch?v=-vKAnVZPSN4">YouTube (0:29)</a> or at <a href="https://carrel.nostos.page">carrel.nostos.page</a>.</em>
+</p>
+
+<p align="center">
   <img src="docs/images/editor-paper.png" alt="The Carrel editor on the Light theme: a Markdown draft, one line at the bottom" width="860">
 </p>
 
@@ -104,6 +119,12 @@ send your drafts to Nostos Cloud, to your own server
 ([`carrel-server`](server/README.md)) or to your own Google Drive folder. Then
 the network goes off again. The protocol is documented in
 [spec/02-sync-protocol.md](spec/02-sync-protocol.md).
+
+See how Carrel OS, [Nostos](https://github.com/Christian-Gennari/Nostos) and
+[Ruelle OS](https://github.com/Christian-Gennari/ruelle) work together in the
+[Nostos overview film (0:53)](https://www.youtube.com/watch?v=dfCgDKaawdk), or
+watch the [Ruelle OS film (0:29)](https://www.youtube.com/watch?v=ezVPgTq4E3o)
+and more on [YouTube (@nostosapp)](https://www.youtube.com/@nostosapp).
 
 ## Status
 
