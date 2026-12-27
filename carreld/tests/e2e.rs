@@ -384,6 +384,119 @@ async fn restored_file_is_not_deleted_by_the_next_sync() {
     server.shutdown().await;
 }
 
+fn write_restore_marker(client: &TestClient, name: &str, paths: &[&str]) {
+    let dir = client.writing.join(".carrel/restored");
+    fs::create_dir_all(&dir).unwrap();
+    let marker = serde_json::json!({ "paths": paths }).to_string();
+    fs::write(dir.join(name), marker).unwrap();
+}
+
+/// Device A deletes locally without syncing; device B deletes and syncs, so
+/// the server has a tombstone. A restores from Trash. A's next sync must keep
+/// the restored file and upload it again, not delete it from the pull.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restored_file_survives_a_remote_deletion() {
+    let server = TestServer::start().await;
+    let a = TestClient::pair(&server, "laptop-a").await;
+    let b = TestClient::pair(&server, "laptop-b").await;
+    a.write("Notes.md", "original\n");
+    assert_eq!(a.sync().await.pushed, 1);
+    assert_eq!(b.sync().await.pulled, 1);
+    assert_eq!(b.read("Notes.md").as_deref(), Some("original\n"));
+
+    // A deletes locally without syncing.
+    let a_trash = a.writing.join(".carrel/trash/1700000000100");
+    fs::create_dir_all(&a_trash).unwrap();
+    fs::rename(a.writing.join("Notes.md"), a_trash.join("Notes.md")).unwrap();
+
+    // B deletes and syncs the tombstone to the server.
+    b.remove("Notes.md");
+    let report = b.sync().await;
+    assert_eq!(report.deleted_remote, 1, "{report:?}");
+    assert!(!server.data_dir().join("Notes.md").exists());
+
+    // A restores from the trash and leaves a sync marker.
+    fs::rename(a_trash.join("Notes.md"), a.writing.join("Notes.md")).unwrap();
+    write_restore_marker(&a, "1700000000101-0.json", &["Notes.md"]);
+
+    let report = a.sync().await;
+    assert_eq!(report.deleted_local, 0, "{report:?}");
+    assert_eq!(report.deleted_remote, 0, "{report:?}");
+    assert_eq!(report.pushed, 1, "{report:?}");
+    assert_eq!(a.read("Notes.md").as_deref(), Some("original\n"));
+    assert_eq!(
+        fs::read_to_string(server.data_dir().join("Notes.md")).unwrap(),
+        "original\n"
+    );
+    assert!(
+        !a.writing
+            .join(".carrel/restored/1700000000101-0.json")
+            .exists(),
+        "the consumed marker is removed after a successful sync"
+    );
+    assert!(a.sync().await.is_noop(), "a second sync keeps the file");
+    assert_eq!(a.read("Notes.md").as_deref(), Some("original\n"));
+
+    // B pulls the restored document back.
+    let report = b.sync().await;
+    assert_eq!(
+        b.read("Notes.md").as_deref(),
+        Some("original\n"),
+        "{report:?}"
+    );
+    assert!(b.sync().await.is_noop());
+
+    server.shutdown().await;
+}
+
+/// A deleted folder restored from Trash brings every file back through sync.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restored_folder_survives_sync() {
+    let server = TestServer::start().await;
+    let a = TestClient::pair(&server, "laptop-a").await;
+    let b = TestClient::pair(&server, "laptop-b").await;
+    a.write("Folder/one.md", "one\n");
+    a.write("Folder/two.md", "two\n");
+    assert_eq!(a.sync().await.pushed, 2);
+    assert_eq!(b.sync().await.pulled, 2);
+
+    let trash = a.writing.join(".carrel/trash/1700000000200");
+    fs::create_dir_all(&trash).unwrap();
+    fs::rename(a.writing.join("Folder"), trash.join("Folder")).unwrap();
+    let report = a.sync().await;
+    assert_eq!(report.deleted_remote, 2, "{report:?}");
+    assert!(!server.data_dir().join("Folder/one.md").exists());
+    assert!(!server.data_dir().join("Folder/two.md").exists());
+
+    fs::rename(trash.join("Folder"), a.writing.join("Folder")).unwrap();
+    write_restore_marker(
+        &a,
+        "1700000000201-0.json",
+        &["Folder/one.md", "Folder/two.md"],
+    );
+    let report = a.sync().await;
+    assert_eq!(report.deleted_local, 0, "{report:?}");
+    assert_eq!(report.pushed, 2, "{report:?}");
+    assert_eq!(a.read("Folder/one.md").as_deref(), Some("one\n"));
+    assert_eq!(a.read("Folder/two.md").as_deref(), Some("two\n"));
+    assert_eq!(
+        fs::read_to_string(server.data_dir().join("Folder/one.md")).unwrap(),
+        "one\n"
+    );
+    assert_eq!(
+        fs::read_to_string(server.data_dir().join("Folder/two.md")).unwrap(),
+        "two\n"
+    );
+    assert!(a.sync().await.is_noop());
+
+    b.sync().await;
+    assert_eq!(b.read("Folder/one.md").as_deref(), Some("one\n"));
+    assert_eq!(b.read("Folder/two.md").as_deref(), Some("two\n"));
+    assert!(b.sync().await.is_noop());
+
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_edits_keep_both_versions() {
     let server = TestServer::start().await;
