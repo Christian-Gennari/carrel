@@ -98,6 +98,7 @@ impl Store {
         fs::create_dir_all(&root)?;
         fs::create_dir_all(root.join(".carrel").join("journal"))?;
         fs::create_dir_all(root.join(".carrel").join("trash"))?;
+        fs::create_dir_all(root.join(".carrel").join("restored"))?;
         Ok(Self {
             root: Arc::new(root),
             policy,
