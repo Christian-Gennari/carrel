@@ -311,6 +311,79 @@ async fn pair_push_pull_delete_and_idempotent_sync() {
     server.shutdown().await;
 }
 
+/// A file deleted by mistake, synced while gone, and then restored from the
+/// device trash is uploaded again as a live file. The next sync must not
+/// delete it again, locally or on the server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restored_file_is_not_deleted_by_the_next_sync() {
+    let server = TestServer::start().await;
+    let a = TestClient::pair(&server, "laptop-a").await;
+    a.write("Novel/note.md", "mistake\n");
+    assert_eq!(a.sync().await.pushed, 1);
+
+    // Delete through the trash layout and sync the deletion.
+    let trash = a.writing.join(".carrel/trash/1700000000000/Novel");
+    fs::create_dir_all(&trash).unwrap();
+    fs::rename(a.writing.join("Novel/note.md"), trash.join("note.md")).unwrap();
+    let report = a.sync().await;
+    assert_eq!(report.deleted_remote, 1, "{report:?}");
+    assert!(!server.data_dir().join("Novel/note.md").exists());
+
+    // Restore from the trash, recreating the missing folder.
+    fs::remove_dir(a.writing.join("Novel")).unwrap();
+    fs::create_dir_all(a.writing.join("Novel")).unwrap();
+    fs::rename(trash.join("note.md"), a.writing.join("Novel/note.md")).unwrap();
+
+    let report = a.sync().await;
+    assert_eq!(report.pushed, 1, "restored file uploaded again: {report:?}");
+    assert_eq!(report.deleted_remote, 0, "{report:?}");
+    assert_eq!(
+        a.read("Novel/note.md").as_deref(),
+        Some("mistake\n"),
+        "restored file still on the device"
+    );
+    assert_eq!(
+        fs::read_to_string(server.data_dir().join("Novel/note.md")).unwrap(),
+        "mistake\n"
+    );
+
+    let report = a.sync().await;
+    assert!(
+        report.is_noop(),
+        "the next sync must not delete or reupload it: {report:?}"
+    );
+    assert_eq!(a.read("Novel/note.md").as_deref(), Some("mistake\n"));
+    assert_eq!(
+        fs::read_to_string(server.data_dir().join("Novel/note.md")).unwrap(),
+        "mistake\n"
+    );
+
+    // Another device pulls the restored document.
+    let b = TestClient::pair(&server, "laptop-b").await;
+    let report = b.sync().await;
+    assert_eq!(report.pulled, 1, "{report:?}");
+    assert_eq!(b.read("Novel/note.md").as_deref(), Some("mistake\n"));
+    assert!(b.sync().await.is_noop());
+
+    // A delete that never reached the server is also safe after restore.
+    let c = TestClient::pair(&server, "laptop-c").await;
+    c.sync().await;
+    c.write("again.md", "kept\n");
+    c.sync().await;
+    let trash = c.writing.join(".carrel/trash/1700000000001");
+    fs::create_dir_all(&trash).unwrap();
+    fs::rename(c.writing.join("again.md"), trash.join("again.md")).unwrap();
+    fs::rename(trash.join("again.md"), c.writing.join("again.md")).unwrap();
+    let report = c.sync().await;
+    assert!(
+        report.is_noop(),
+        "deletion never left the device: {report:?}"
+    );
+    assert_eq!(c.read("again.md").as_deref(), Some("kept\n"));
+
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_edits_keep_both_versions() {
     let server = TestServer::start().await;
