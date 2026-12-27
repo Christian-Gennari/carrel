@@ -67,6 +67,7 @@ Note: new documents can appear duplicated between Recent and the folder tree (`i
 | `Ctrl+N` | `shell/src/files.rs:191-196` | Create a new `.md` file inside the selected/current folder and open it in the editor. | `y` | `ok` |
 | `Ctrl+Shift+N` | `shell/src/files.rs:191-193` | Open inline entry to create a new folder in the current directory. | `na` | `ok` |
 | `Ctrl+O` | `shell/src/files.rs:199` | Close Files and return to the editor. | `na` | `ok` |
+| `Ctrl+T` | `shell/src/files.rs` | Open the Trash screen. | `na` | `ok` |
 
 ### 3.2 Inline Rename & New Folder Modes
 
@@ -114,6 +115,7 @@ Note: new documents can appear duplicated between Recent and the folder tree (`i
 |---|---|---|---|---|---|
 | `New file` | `Ctrl+N` | `palette.rs:94,557` | Switch to editor and create a new document. | `y` | `ok` |
 | `Open file…` | `Ctrl+O` | `palette.rs:95,563` | Switch to Files screen. | `na` | `ok` |
+| `Trash` | — | `palette.rs` | Switch to the Trash screen. | `na` | `ok` |
 | `Insert quote` | `Ctrl+'` | `palette.rs:96,565` | Switch to editor and open Quotes palette at caret. | `na` | `ok` |
 | `Sync now` | `Ctrl+Shift+S` | `palette.rs:97,570` | Open Sync screen and start a sync. | `y` | `ok` |
 | `Export…` | `Ctrl+E` | `palette.rs:98,571` | Switch to Export screen. | `na` | `ok` |
@@ -159,7 +161,7 @@ Note: new documents can appear duplicated between Recent and the folder tree (`i
 
 Entries displayed on the Key Sheet (`palette.rs:807-832`):
 - **Writing**: `Ctrl+K` Everything, `Ctrl+'` Quote, `F1` Bottom line, `F2` Focus mode, `Ctrl+=` Larger text (`issue #50`), `Ctrl+-` Smaller text (`issue #50`), `Ctrl+/` This card (`issue #68`).
-- **Files**: `Ctrl+O` Files, `Ctrl+N` New file, `Ctrl+Shift+R` Rename current file, `Enter` Open, `F2` Rename, `Del` Delete.
+- **Files**: `Ctrl+O` Files, `Ctrl+N` New file, `Ctrl+Shift+R` Rename current file, `Enter` Open, `F2` Rename, `Del` Delete, `Ctrl+T` Trash.
 - **Sync and export**: `Ctrl+Shift+S` Sync now, `Ctrl+E` Export.
 - **Screens**: `Ctrl+H` History, `Ctrl+,` Settings, `Esc` Back to the editor.
 
@@ -280,6 +282,18 @@ Entries displayed on the Key Sheet (`palette.rs:807-832`):
 
 ---
 
+## 11b. Trash Screen (`shell/src/trash.rs`)
+
+| Action / Key | Defined at | Expected effect | Persists | Status |
+|---|---|---|---|---|
+| `Enter` / `KP_Enter` | `shell/src/trash.rs` | Restore selected item to its original folder (recreating folders; unique name on a clash). | `y` | `ok` |
+| `E` | `shell/src/trash.rs` | Open the shared confirmation card to empty the trash. | `na` | `ok` |
+| `↑` / `↓` / `Home` / `End` | `shell/src/trash.rs` | Move selection through trash entries. | `na` | `ok` |
+| `Esc` | `shell/src/trash.rs` | Return to the editor. | `na` | `ok` |
+| `Empty trash` (confirm) | `shell/src/ui.rs`, `shell/src/trash.rs` | Erase everything in `.carrel/trash/`; cannot be undone. Cancel is focused first. | `y` | `ok` |
+
+---
+
 ## 12. First Run Screen (`shell/src/first_run.rs`)
 
 | Step | Action / Key | Defined at | Expected effect | Persists | Status |
@@ -295,7 +309,7 @@ Entries displayed on the Key Sheet (`palette.rs:807-832`):
 
 ## 13. Shared Confirmation & Choice Dialogs (`shell/src/ui.rs`)
 
-Used by Files delete, Files conflict copy, History restore, Sync unpair, and Wi-Fi forget.
+Used by Files delete, Files conflict copy, Trash empty, History restore, Sync unpair, and Wi-Fi forget.
 
 | Action / Key | Defined at | Expected effect | Persists | Status |
 |---|---|---|---|---|
@@ -344,7 +358,9 @@ Every hint bar rendered across screens and floating cards (`ui::hint_bar` caps d
 | Key sheet | `[Esc] Close` | `shell/src/palette.rs:1070` | Yes | `ok` |
 | Quotes palette (with hits) | `[Enter] Quote` · `[Shift+Enter] Link` · `[Esc] Close` | `shell/src/quotes.rs:39` | Yes | `ok` |
 | Quotes palette (message/empty) | `[Esc] Close` | `shell/src/quotes.rs:328` | Yes | `ok` |
-| Files (normal) | `[Enter] Open` · `[Type] Search` · `[F2] Rename` · `[M] Move` · `[Del] Delete` | `shell/src/files.rs:40` | `[M]` requires `Shift+M` | `issue #69` |
+| Files (normal) | `[Enter] Open` · `[F2] Rename` · `[Shift+M] Move` · `[Del] Delete` · `[Ctrl+T] Trash` | `shell/src/files.rs:40` | Yes (`Type` searches are not hinted) | `ok` |
+| Trash (entries) | `[Enter] Restore` · `[E] Empty trash` · `[↑ ↓] Move` · `[Esc] Back` | `shell/src/trash.rs` | Yes | `ok` |
+| Trash (empty) | `[Esc] Back` | `shell/src/trash.rs` | Yes | `ok` |
 | Files (Move mode) | `[Enter] Move here` · `[↑ ↓] Choose` · `[Esc] Cancel` | `shell/src/files.rs:47` | Yes | `ok` |
 | Files (Rename inline) | `[Enter] Save` · `[Esc] Cancel` | `shell/src/files.rs:49` | Yes | `ok` |
 | Files (New folder inline) | `[Enter] Create` · `[Esc] Cancel` | `shell/src/files.rs:50` | Yes | `ok` |

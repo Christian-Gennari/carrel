@@ -269,6 +269,39 @@ PY
     rm -f "$root/$conflict"
     # --- end UI round 6 (Files) --------------------------------------------
 
+    # Trash (issue #119): a list with the original folder and deletion date,
+    # the empty confirmation, and the empty state.
+    seed_trash() {
+        rm -rf "$root/.carrel/trash"
+        mkdir -p "$root/.carrel/trash/1763200800123/Novel" \
+            "$root/.carrel/trash/1763100000456" \
+            "$root/.carrel/trash/1763000000789/Letters"
+        printf '# Chapter one\n\nThe train left before the light did.\n' \
+            > "$root/.carrel/trash/1763200800123/Novel/Chapter one.md"
+        cat > "$root/.carrel/trash/1763200800123/.carrel-trash.json" <<'EOF'
+{"version": 1, "rel": "Novel/Chapter one.md", "is_dir": false, "deleted_at": 1763200800123, "journals": []}
+EOF
+        printf '# Old draft\n\nNot for this book.\n' \
+            > "$root/.carrel/trash/1763100000456/Old draft.md"
+        cat > "$root/.carrel/trash/1763100000456/.carrel-trash.json" <<'EOF'
+{"version": 1, "rel": "Old draft.md", "is_dir": false, "deleted_at": 1763100000456, "journals": []}
+EOF
+        printf '# Letter\n' > "$root/.carrel/trash/1763000000789/Letters/Letter.md"
+        cat > "$root/.carrel/trash/1763000000789/.carrel-trash.json" <<'EOF'
+{"version": 1, "rel": "Letters", "is_dir": true, "deleted_at": 1763000000789, "journals": []}
+EOF
+    }
+    seed_trash
+    shoot trash-list-$theme_a "$theme_a" true true trash ""
+    shoot trash-list-$theme_b "$theme_b" true true trash ""
+    seed_trash
+    CARREL_SHOT_KEYS="e" shoot trash-empty-confirm-$theme_a "$theme_a" true true trash ""
+    CARREL_SHOT_KEYS="e" shoot trash-empty-confirm-$theme_b "$theme_b" true true trash ""
+    seed_trash
+    CARREL_SHOT_KEYS="e,Right,Return" shoot trash-empty-$theme_a "$theme_a" true true trash ""
+    CARREL_SHOT_KEYS="e,Right,Return" shoot trash-empty-$theme_b "$theme_b" true true trash ""
+    rm -rf "$root/.carrel/trash"
+
     # --- History and Export/Import (issue #30) ---
     # History: the diff preview against the current text in every theme, a
     # second version, and the restore confirmation in light and dark.
@@ -561,8 +594,9 @@ import html, pathlib, sys
 
 shots = pathlib.Path(sys.argv[1])
 screens = [
-    "editor", "files", "history", "quotes", "palette", "keysheet", "sync",
-    "wifi", "export", "import", "settings", "first-run", "battery", "update",
+    "editor", "files", "trash", "history", "quotes", "palette", "keysheet",
+    "sync", "wifi", "export", "import", "settings", "first-run", "battery",
+    "update",
 ]
 preferred = ["1366x768", "1920x1080"]
 sizes = [name for name in preferred if (shots / name).is_dir()]
