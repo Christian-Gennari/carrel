@@ -4,12 +4,16 @@
 //! shared confirmation card.
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::collections::BTreeMap;
+use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gtk::prelude::*;
 use gtk::{gdk, glib, pango};
 
+use crate::editor::EditorPage;
 use crate::i18n::{tr, trf};
 use crate::nav::Navigator;
 use crate::store::trash::TrashEntry;
@@ -22,7 +26,19 @@ const LIST_HINTS: [(&str, &str); 4] = [
     ("↑ ↓", "hint.move"),
     ("Esc", "hint.back"),
 ];
+const LEFTOVER_HINTS: [(&str, &str); 2] = [("E", "hint.empty_trash"), ("Esc", "hint.back")];
 const EMPTY_HINTS: [(&str, &str); 1] = [("Esc", "hint.back")];
+
+static NEXT_EMPTY_ID: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// Main-thread pages waiting for a background empty-trash job. The worker
+    /// sends the result through `glib::idle_add_once`, which must be `Send` and
+    /// therefore cannot hold the `Rc<TrashPage>` directly.
+    static EMPTY_PAGES: RefCell<BTreeMap<u64, Weak<TrashPage>>> = const {
+        RefCell::new(BTreeMap::new())
+    };
+}
 
 pub struct TrashPage {
     pub widget: gtk::Overlay,
@@ -31,13 +47,17 @@ pub struct TrashPage {
     list_scroller: gtk::ScrolledWindow,
     entries: RefCell<Vec<TrashEntry>>,
     rows: RefCell<Vec<Option<String>>>,
+    list_error: RefCell<Option<String>>,
+    leftovers: Cell<bool>,
+    busy: Cell<bool>,
     store: Store,
+    editor: Rc<EditorPage>,
     nav: Rc<Navigator>,
     status_generation: Cell<u64>,
 }
 
 impl TrashPage {
-    pub fn new(store: Store, nav: Rc<Navigator>) -> Rc<Self> {
+    pub fn new(store: Store, editor: Rc<EditorPage>, nav: Rc<Navigator>) -> Rc<Self> {
         let screen = ui::Screen::new(tr("trash.title"));
         let list = ui::list();
         let list_scroller = ui::scroller(&list);
@@ -50,12 +70,15 @@ impl TrashPage {
             list_scroller,
             entries: RefCell::new(Vec::new()),
             rows: RefCell::new(Vec::new()),
+            list_error: RefCell::new(None),
+            leftovers: Cell::new(false),
+            busy: Cell::new(false),
             store,
+            editor,
             nav,
             status_generation: Cell::new(0),
         });
         page.install();
-        page.refresh();
         page
     }
 
@@ -86,6 +109,11 @@ impl TrashPage {
         self.entries.borrow().len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_busy(&self) -> bool {
+        self.busy.get()
+    }
+
     pub(crate) fn handle_key(
         self: &Rc<Self>,
         keyval: gdk::Key,
@@ -93,6 +121,12 @@ impl TrashPage {
     ) -> glib::Propagation {
         if self.screen.is_dialog_open() {
             return self.screen.dialog_key(keyval, state);
+        }
+        if self.busy.get() {
+            if keyval == gdk::Key::Escape {
+                self.nav.show_editor();
+            }
+            return glib::Propagation::Stop;
         }
         let control = state.contains(gdk::ModifierType::CONTROL_MASK);
         let alt = state.contains(gdk::ModifierType::ALT_MASK);
@@ -135,22 +169,40 @@ impl TrashPage {
         self.screen.set_title(tr("trash.title"));
         match self.store.trash_entries() {
             Ok(entries) => {
+                *self.list_error.borrow_mut() = None;
+                let leftovers = self.store.trash_has_leftovers().unwrap_or(false);
+                self.leftovers.set(leftovers);
                 self.entries.replace(entries);
-                self.sync_hints();
-                self.rebuild();
             }
             Err(error) => {
+                *self.list_error.borrow_mut() =
+                    Some(trf("trash.cannot_list", &[("error", &error.to_string())]));
+                self.leftovers.set(false);
                 self.entries.replace(Vec::new());
-                self.sync_hints();
-                self.rebuild();
-                self.flash_error(trf("trash.cannot_list", &[("error", &error.to_string())]));
             }
         }
+        self.sync_hints();
+        self.rebuild();
+    }
+
+    fn can_empty(&self) -> bool {
+        !self.entries.borrow().is_empty() || self.leftovers.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn can_empty_for_test(&self) -> bool {
+        self.can_empty()
     }
 
     fn sync_hints(&self) {
-        let hints: &[(&str, &str)] = if self.entries.borrow().is_empty() {
+        let hints: &[(&str, &str)] = if self.list_error.borrow().is_some() {
             &EMPTY_HINTS
+        } else if self.entries.borrow().is_empty() {
+            if self.leftovers.get() {
+                &LEFTOVER_HINTS
+            } else {
+                &EMPTY_HINTS
+            }
         } else {
             &LIST_HINTS
         };
@@ -163,9 +215,17 @@ impl TrashPage {
             self.list.remove(&child);
         }
         self.rows.borrow_mut().clear();
+        if let Some(error) = self.list_error.borrow().clone() {
+            self.push_state(&error, "", true);
+            return;
+        }
         let entries = self.entries.borrow().clone();
         if entries.is_empty() {
-            self.push_state(tr("trash.empty"), tr("trash.empty_detail"));
+            if self.leftovers.get() {
+                self.push_state(tr("trash.leftovers"), tr("trash.leftovers_detail"), false);
+            } else {
+                self.push_state(tr("trash.empty"), tr("trash.empty_detail"), false);
+            }
             return;
         }
         for entry in &entries {
@@ -233,9 +293,9 @@ impl TrashPage {
         self.list.append(&row);
     }
 
-    fn push_state(self: &Rc<Self>, headline: &str, detail: &str) {
+    fn push_state(self: &Rc<Self>, headline: &str, detail: &str, error: bool) {
         let state = ui::State::new();
-        state.set(headline, &[detail], false);
+        state.set(headline, &[detail], error);
         let row = gtk::ListBoxRow::new();
         row.set_selectable(false);
         row.set_activatable(false);
@@ -303,6 +363,9 @@ impl TrashPage {
     }
 
     fn restore_index(self: &Rc<Self>, index: i32) {
+        if self.busy.get() {
+            return;
+        }
         let Some(id) = self
             .rows
             .borrow()
@@ -312,6 +375,7 @@ impl TrashPage {
         else {
             return;
         };
+        self.editor.finish_rename();
         match self.store.restore_from_trash(&id) {
             Ok(restored) => {
                 self.refresh();
@@ -319,6 +383,7 @@ impl TrashPage {
                 self.flash_status(&trf("trash.restored", &[("path", &path)]), false);
             }
             Err(error) => {
+                self.refresh();
                 self.flash_error(trf(
                     "trash.cannot_restore",
                     &[("error", &error.to_string())],
@@ -328,7 +393,7 @@ impl TrashPage {
     }
 
     fn confirm_empty(self: &Rc<Self>) {
-        if self.entries.borrow().is_empty() {
+        if self.busy.get() || !self.can_empty() {
             return;
         }
         let weak = Rc::downgrade(self);
@@ -345,15 +410,43 @@ impl TrashPage {
     }
 
     fn empty(self: &Rc<Self>) {
-        match self.store.empty_trash() {
-            Ok(_) => {
-                self.refresh();
-                self.flash_status(tr("trash.emptied"), false);
-            }
-            Err(error) => {
-                self.flash_error(trf("trash.cannot_empty", &[("error", &error.to_string())]));
-            }
+        if self.busy.replace(true) {
+            return;
         }
+        let id = NEXT_EMPTY_ID.fetch_add(1, Ordering::Relaxed);
+        EMPTY_PAGES.with(|pages| {
+            pages.borrow_mut().insert(id, Rc::downgrade(self));
+        });
+        let store = self.store.clone();
+        let result_slot = Arc::new(Mutex::new(None));
+        let worker_slot = Arc::clone(&result_slot);
+        std::thread::spawn(move || {
+            let result = store.empty_trash();
+            if let Ok(mut slot) = worker_slot.lock() {
+                *slot = Some(result);
+            }
+            glib::idle_add_once(move || {
+                let result = result_slot.lock().ok().and_then(|mut slot| slot.take());
+                let page = EMPTY_PAGES
+                    .with(|pages| pages.borrow_mut().remove(&id))
+                    .and_then(|weak| weak.upgrade());
+                let Some(page) = page else {
+                    return;
+                };
+                page.busy.set(false);
+                page.refresh();
+                match result {
+                    Some(Ok(_)) => page.flash_status(tr("trash.emptied"), false),
+                    Some(Err(error)) => {
+                        page.flash_error(trf(
+                            "trash.cannot_empty",
+                            &[("error", &error.to_string())],
+                        ));
+                    }
+                    None => {}
+                }
+            });
+        });
     }
 
     fn flash_error(self: &Rc<Self>, message: impl Into<String>) {

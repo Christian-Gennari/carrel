@@ -68,6 +68,7 @@ fn gtk_scenarios() {
     new_file_from_files_lands_in_the_selected_folder();
     a_conflict_copy_offers_three_ways();
     trash_restores_and_empties_from_files_and_palette();
+    trash_restore_finishes_a_pending_editor_rename();
     // --- UI round 5 (Editor, issue #32) ---
     the_document_is_named_quietly_on_the_page();
     the_bottom_line_dims_while_typing_and_comes_back();
@@ -1750,6 +1751,7 @@ fn trash_restores_and_empties_from_files_and_palette() {
     wait_for_dialog_button("Empty trash");
     shell.press("Right", gdk::Key::Right, none);
     shell.press("Enter", gdk::Key::Return, none);
+    pump(|| !shell.trash.is_busy());
     settle();
     assert!(shell.has_label("Trash is empty"));
     let left: Vec<_> = std::fs::read_dir(shell.root.join(".carrel/trash"))
@@ -1759,8 +1761,75 @@ fn trash_restores_and_empties_from_files_and_palette() {
     assert!(left.is_empty(), "empty trash erased the entries");
     assert!(shell.root.join("Alpha.md").is_file(), "writing stays");
 
+    // A stray leftover under the trash root is not listed, but E can clear it.
+    std::fs::write(shell.root.join(".carrel/trash/leftover.tmp"), "x").unwrap();
+    shell.press("Esc", gdk::Key::Escape, none);
+    shell.press("Ctrl+K", gdk::Key::k, ctrl);
+    shell.type_text("trash");
+    shell.press("Enter", gdk::Key::Return, none);
+    settle();
+    assert!(shell.has_label("Trash contains unlisted items"));
+    assert!(shell.trash.can_empty_for_test());
+    shell.press("E", gdk::Key::e, none);
+    wait_for_dialog_button("Empty trash");
+    shell.press("Right", gdk::Key::Right, none);
+    shell.press("Enter", gdk::Key::Return, none);
+    pump(|| !shell.trash.is_busy());
+    settle();
+    assert!(shell.has_label("Trash is empty"));
+    assert!(!shell.root.join(".carrel/trash/leftover.tmp").exists());
+
     shell.press("Esc", gdk::Key::Escape, none);
     assert_eq!(shell.visible(), "editor");
+}
+
+/// Restoring waits for a pending auto-rename of the open document, so the
+/// rename cannot overwrite the restored file.
+fn trash_restore_finishes_a_pending_editor_rename() {
+    let shell = TestShell::new(
+        &[
+            ("Alpha.md", "# Alpha\n"),
+            ("Restored.md", "old restored text\n"),
+        ],
+        "Alpha.md",
+    );
+    let none = gdk::ModifierType::empty();
+    let ctrl = gdk::ModifierType::CONTROL_MASK;
+    let store = Store::open(&shell.root).expect("store");
+    store.delete(Path::new("Restored.md")).expect("delete");
+
+    // A new untitled document whose first line would name it Restored.md.
+    shell.press("Ctrl+N", gdk::Key::n, ctrl);
+    settle();
+    shell.type_text("Restored");
+    std::thread::sleep(Duration::from_millis(1600));
+    shell.editor.maybe_name_untitled(false);
+
+    // Open Trash straight away and restore the deleted document.
+    shell.press("Ctrl+K", gdk::Key::k, ctrl);
+    shell.type_text("trash");
+    shell.press("Enter", gdk::Key::Return, none);
+    settle();
+    assert!(shell.has_label("Restored"));
+    shell.press("Enter", gdk::Key::Return, none);
+    settle();
+
+    let current = shell
+        .editor
+        .current_rel()
+        .expect("the new document still has a name");
+    let current_text = std::fs::read_to_string(shell.root.join(&current)).unwrap();
+    assert!(
+        current_text.contains("Restored"),
+        "the open document survived: {current:?} {current_text:?}"
+    );
+    let restored_text = std::fs::read_to_string(shell.root.join("Restored 2.md"))
+        .expect("the restored copy is under a unique name");
+    assert_eq!(restored_text, "old restored text\n");
+    assert_eq!(
+        std::fs::read_to_string(shell.root.join("Restored.md")).unwrap(),
+        current_text
+    );
 }
 
 fn has_dialog_label(text: &str) -> bool {
@@ -2438,7 +2507,7 @@ impl TestShell {
         let nav = Navigator::new(stack.clone());
         nav.attach(&editor);
         let files = FilesPage::new(store.clone(), Rc::clone(&editor), stack.clone());
-        let trash = TrashPage::new(store.clone(), Rc::clone(&nav));
+        let trash = TrashPage::new(store.clone(), Rc::clone(&editor), Rc::clone(&nav));
         let history = HistoryPage::new(
             client.clone(),
             Rc::clone(&nav),

@@ -115,7 +115,7 @@ pub fn run(application: &gtk::Application) {
     nav.attach(&editor);
 
     let files = FilesPage::new(store.clone(), Rc::clone(&editor), stack.clone());
-    let trash = TrashPage::new(store.clone(), Rc::clone(&nav));
+    let trash = TrashPage::new(store.clone(), Rc::clone(&editor), Rc::clone(&nav));
     let history = HistoryPage::new(
         client.clone(),
         Rc::clone(&nav),
