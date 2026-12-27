@@ -460,6 +460,8 @@ def capture_nvme(paths: Paths) -> dict:
     base = paths.sysfs / "class/nvme"
     if base.is_dir():
         for controller in sorted(base.glob("nvme*"), key=lambda p: _natural_key(p.name)):
+            if not re.fullmatch(r"nvme\d+", controller.name):
+                continue
             controllers[controller.name] = {
                 "model": read_text(controller / "model"),
                 "serial": read_text(controller / "serial"),
@@ -766,7 +768,14 @@ def capture_commands(paths: Paths) -> dict:
     if nvme:
         dev_dir = paths.root / "dev"
         devices = (
-            sorted(dev_dir.glob("nvme[0-9]*"), key=lambda p: _natural_key(p.name))
+            sorted(
+                (
+                    path
+                    for path in dev_dir.glob("nvme*")
+                    if re.fullmatch(r"nvme\d+", path.name)
+                ),
+                key=lambda p: _natural_key(p.name),
+            )
             if dev_dir.is_dir()
             else []
         )

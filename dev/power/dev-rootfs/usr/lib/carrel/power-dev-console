@@ -14,8 +14,8 @@ Typical sequence (see docs/power.md for the full procedure):
   rm -f /data/writing/.carrel/stall-log
   rfkill block wifi
   power-measure snapshot --label carrel-dev
-  power-measure run idle --minutes 15 --label carrel-dev
-  power-measure run typing --minutes 15 --label carrel-dev
+  power-measure run idle --minutes 15 --settle-seconds 10 --label carrel-dev
+  power-measure run typing --minutes 15 --settle-seconds 10 --label carrel-dev
   power-measure run suspend --minutes 15 --label carrel-dev
 
 Copy /data/power-logs/index.tsv or the per-run summary.txt back to the

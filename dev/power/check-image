@@ -114,7 +114,7 @@ def check_root_slot(
             or (root / "usr/bin/powertop").exists()
         ):
             failures.append(f"[{slot}] dev image missing powertop")
-        for package in ("powertop", "python3", "pciutils", "nvme-cli", "hdparm"):
+        for package in DEV_PACKAGES:
             if package not in installed:
                 failures.append(f"[{slot}] dev image missing package {package}")
         dropin = root / "etc/systemd/system/carrel-session.service.d/10-power-dev.conf"

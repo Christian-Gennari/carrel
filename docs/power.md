@@ -129,21 +129,22 @@ sudo dd if=out/power-dev/image/carrel.img.raw of=/dev/sdX bs=4M \
 4. **Idle:** run
 
    ```sh
-   power-measure run idle --minutes 15 --label carrel-dev
+   power-measure run idle --minutes 15 --settle-seconds 10 --label carrel-dev
    ```
 
-   Switch back to the editor with **Ctrl+Alt+F1** immediately (the measured
-   interval starts after a short start snapshot, a few seconds) and do not
-   touch keyboard, mouse or touchpad until it finishes. Switch to tty2 with
+   Switch back to the editor with **Ctrl+Alt+F1** during the 10 s settle
+   period (the measured interval starts after that settle) and do not touch
+   keyboard, mouse or touchpad until it finishes. Switch to tty2 with
    Ctrl+Alt+F2 at the end and read the summary.
 5. **Steady typing:** with the same document open, run
 
    ```sh
-   power-measure run typing --minutes 15 --label carrel-dev
+   power-measure run typing --minutes 15 --settle-seconds 10 --label carrel-dev
    ```
 
-   Switch to tty1 and type steadily in the editor for the run (a phone timer
-   for 15 minutes is useful). Do not pause until the run is over.
+   Switch to tty1 during the 10 s settle period and type steadily in the
+   editor for the run (a phone timer for 15 minutes is useful). Do not pause
+   until the run is over.
 6. **Suspended:** run
 
    ```sh
@@ -197,8 +198,8 @@ fixed brightness, wait 2 minutes, then in a terminal run as root:
 sudo rfkill block wifi
 OUT="$HOME/power-logs"
 sudo power-measure snapshot --out "$OUT" --label debian-stock
-sudo power-measure run idle --minutes 15 --out "$OUT" --label debian-stock
-sudo power-measure run typing --minutes 15 --out "$OUT" --label debian-stock
+sudo power-measure run idle --minutes 15 --settle-seconds 10 --out "$OUT" --label debian-stock
+sudo power-measure run typing --minutes 15 --settle-seconds 10 --out "$OUT" --label debian-stock
 sudo power-measure run suspend --minutes 15 --out "$OUT" --label debian-stock
 ```
 
