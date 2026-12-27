@@ -413,15 +413,24 @@ impl TrashPage {
         if self.busy.replace(true) {
             return;
         }
+        let store = self.store.clone();
+        if let Err(error) = store.detach_trash_for_empty() {
+            self.busy.set(false);
+            self.refresh();
+            self.flash_error(trf("trash.cannot_empty", &[("error", &error.to_string())]));
+            return;
+        }
+        // `.carrel/trash/` is now a fresh empty directory. Refresh at once so
+        // new deletes can never be seen by the background purge worker.
+        self.refresh();
         let id = NEXT_EMPTY_ID.fetch_add(1, Ordering::Relaxed);
         EMPTY_PAGES.with(|pages| {
             pages.borrow_mut().insert(id, Rc::downgrade(self));
         });
-        let store = self.store.clone();
         let result_slot = Arc::new(Mutex::new(None));
         let worker_slot = Arc::clone(&result_slot);
         std::thread::spawn(move || {
-            let result = store.empty_trash();
+            let result = store.purge_detached_trash();
             if let Ok(mut slot) = worker_slot.lock() {
                 *slot = Some(result);
             }
@@ -436,7 +445,7 @@ impl TrashPage {
                 page.busy.set(false);
                 page.refresh();
                 match result {
-                    Some(Ok(_)) => page.flash_status(tr("trash.emptied"), false),
+                    Some(Ok(())) => page.flash_status(tr("trash.emptied"), false),
                     Some(Err(error)) => {
                         page.flash_error(trf(
                             "trash.cannot_empty",
