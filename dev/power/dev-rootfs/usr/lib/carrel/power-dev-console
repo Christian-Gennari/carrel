@@ -12,6 +12,8 @@ comes back here. Results are saved under /data/power-logs.
 
 Typical sequence (see docs/power.md for the full procedure):
   rm -f /data/writing/.carrel/stall-log
+  # If the stall-log marker existed at boot, also run:
+  #   systemctl restart carrel-session.service
   rfkill block wifi
   power-measure snapshot --label carrel-dev
   power-measure run idle --minutes 15 --settle-seconds 10 --label carrel-dev
