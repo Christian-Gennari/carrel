@@ -15,8 +15,11 @@ Columns:
 
 Active on every screen except First run (`shell/src/keys.rs:112`). Blocked while the Key sheet (`shell/src/keys.rs:109`), Rename sheet (`shell/src/keys.rs:119`), Command palette (`shell/src/keys.rs:125`), or a modal confirmation dialog (`shell/src/keys.rs:131`) is open.
 
+The hardware brightness keys (`MonBrightnessUp` / `MonBrightnessDown`) are handled before that list, on every screen and over the Key sheet, Rename sheet, Command palette, First run and modal confirmation dialogs (issue #115, D7).
+
 | Action / Key | Defined at | Expected effect | Persists | Status |
 |---|---|---|---|---|
+| `MonBrightnessUp` / `MonBrightnessDown` | `shell/src/keys.rs` (`Keys::handle_keycode`), `shell/src/backlight.rs` | Step the backlight by 5 % between 5 % and 100 % (clamped, never fully dark), save `brightness` in `settings.json`, refresh the open Settings Brightness row live; no-op when no backlight exists. Never leaks into editors, entries or palette queries. | `y` | `ok` |
 | `Ctrl+K` | `shell/src/keys.rs:133` | Open the Command palette over the current screen. | `na` | `ok` |
 | `Ctrl+/` | `shell/src/keys.rs:139` | Open the Keyboard shortcuts card over the current screen (keypad `/` too; `Ctrl+Shift+7` on Swedish/German; `?` stays a normal character in the editor). | `na` | `ok` |
 | `Ctrl+O` | `shell/src/keys.rs:144`, `shell/src/files.rs:199` | Open the Files screen from any non-first-run screen; on Files, return to the editor. | `na` | `ok` |
@@ -232,6 +235,7 @@ Entries displayed on the Key Sheet (`palette.rs:807-832`):
 | Connections | `Wi-Fi networks` | `settings_page.rs:341,885` | `Enter` opens the Wi-Fi screen. | `na` | `ok` |
 | Connections | `Sync` | `settings_page.rs:342,886` | `Enter` opens the Sync screen. | `na` | `ok` |
 | Connections | `Sync at shutdown` | `settings_page.rs:302,887` | Toggle `Off` / `On` and save JSON; intended to run a final sync before shutting down. | `y` (JSON only) | `issue #67` (never read at shutdown; no effect) |
+| Device | `Brightness` *(only when a backlight exists)* | `settings_page.rs` (`SettingRow::Brightness`) | Step the backlight 5 %–100 % in 5 % steps (clamped, never fully dark) through logind `SetBrightness`; display `{percent}%`; Enter does nothing; hint "Screen light. Your brightness keys change this from any screen." | `y` (`settings.json` `brightness`) | `ok` |
 | Device | `Keyboard layout` | `settings_page.rs:306,888` | Cycle XKB layout (`us`, `gb`, `de`, `fr`, `es`, `it`, `pt`, `br`, `pl`, `tr`, `se`, `no`, `dk`) and save JSON. | `y` (JSON only) | `issue #49` (never applied to compositor/session) |
 | Device | `Language` | `settings_page.rs:312,889` | Cycle UI language (`English`, `Deutsch`, `Français`, …), save JSON and switch the Spellcheck dictionary. | `y` (JSON only) | `issue #65` (UI text is hardcoded English; only Spellcheck follows it) |
 | Device | `Time zone` | `settings_page.rs:321,890` | Cycle IANA time zone (`Local time`, `UTC`, `Europe/Stockholm`, …) and save JSON. | `y` (JSON only) | `issue #66` (clock & Automatic theme ignore it) |
@@ -368,7 +372,7 @@ Every hint bar rendered across screens and floating cards (`ui::hint_bar` caps d
 | Files (New folder inline) | `[Enter] Create` · `[Esc] Cancel` | `shell/src/files.rs:50` | Yes | `ok` |
 | History (with versions) | `[Enter] Restore` · `[↑ ↓] Versions` · `[PgUp PgDn] Scroll` · `[Esc] Back` | `shell/src/history.rs:26` | Yes | `ok` |
 | History (empty / loading / error) | `[Esc] Back` | `shell/src/history.rs:33` | Yes (fixed in this PR) | `ok` |
-| Settings (editable value row) | `[← →] Change` · `[↑ ↓] Move` · `[Esc] Back` | `shell/src/settings_page.rs:458` | Yes | `ok` |
+| Settings (editable value row, including Brightness) | `[← →] Change` · `[↑ ↓] Move` · `[Esc] Back` | `shell/src/settings_page.rs:458` | Yes | `ok` |
 | Settings (`Wi-Fi networks` / `Sync` / `Storage`) | `[Enter] Open` · `[↑ ↓] Move` · `[Esc] Back` | `shell/src/settings_page.rs:450` | Yes | `ok` |
 | Settings (`Update` when ready) | `[Enter] Update` · `[↑ ↓] Move` · `[Esc] Back` | `shell/src/settings_page.rs:453` | Yes | `ok` |
 | Settings (`About` / non-ready `Update`) | `[↑ ↓] Move` · `[Esc] Back` | `shell/src/settings_page.rs:456` | Yes (fixed in this PR) | `ok` |
