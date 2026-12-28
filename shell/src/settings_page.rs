@@ -385,9 +385,8 @@ impl SettingsState {
                 if delta == 0 {
                     return false;
                 }
-                let current = settings
-                    .brightness
-                    .unwrap_or_else(|| clamp_percent(self.hardware_brightness));
+                let current =
+                    clamp_percent(settings.brightness.unwrap_or(self.hardware_brightness));
                 let next = step_percent(current, delta);
                 if next == current {
                     return false;
@@ -465,9 +464,8 @@ impl SettingsState {
             SettingRow::SyncBackends => tr("value.open").to_owned(),
             SettingRow::SyncAtShutdown => on_off(settings.sync_at_shutdown),
             SettingRow::Brightness => {
-                let current = settings
-                    .brightness
-                    .unwrap_or_else(|| clamp_percent(self.hardware_brightness));
+                let current =
+                    clamp_percent(settings.brightness.unwrap_or(self.hardware_brightness));
                 format!("{current}%")
             }
             SettingRow::Keyboard => locale::keyboard_label(&settings.keyboard).to_owned(),
@@ -911,11 +909,12 @@ impl SettingsPage {
         if !self.backlight.available() {
             return;
         }
-        let current = self
-            .settings
-            .borrow()
-            .brightness
-            .unwrap_or_else(|| clamp_percent(self.backlight.percent()));
+        let current = clamp_percent(
+            self.settings
+                .borrow()
+                .brightness
+                .unwrap_or_else(|| self.backlight.percent()),
+        );
         let next = step_percent(current, delta);
         if next == current {
             return;
@@ -1868,6 +1867,33 @@ mod tests {
         assert_eq!(state.value(SettingRow::Brightness, &settings), "100%");
         assert!(!state.change(&mut settings, 1));
         assert_eq!(settings.brightness, None);
+    }
+
+    #[test]
+    fn brightness_clamps_out_of_range_in_memory_values() {
+        let mut low = Settings {
+            brightness: Some(0),
+            ..Settings::default()
+        };
+        let mut state = SettingsState {
+            has_backlight: true,
+            ..SettingsState::default()
+        };
+        select(&mut state, &low, SettingRow::Brightness);
+        assert_eq!(state.value(SettingRow::Brightness, &low), "5%");
+        assert!(!state.change(&mut low, -1));
+        assert!(state.change(&mut low, 1));
+        assert_eq!(low.brightness, Some(10));
+
+        let mut high = Settings {
+            brightness: Some(105),
+            ..Settings::default()
+        };
+        select(&mut state, &high, SettingRow::Brightness);
+        assert_eq!(state.value(SettingRow::Brightness, &high), "100%");
+        assert!(!state.change(&mut high, 1));
+        assert!(state.change(&mut high, -1));
+        assert_eq!(high.brightness, Some(95));
     }
 
     #[test]

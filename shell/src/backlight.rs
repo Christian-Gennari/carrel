@@ -226,15 +226,18 @@ pub fn apply_startup_brightness(settings: &mut Settings, backlight: &dyn Backlig
 struct PendingWrite {
     device: String,
     raw: u64,
+    generation: u64,
 }
 
 struct WorkerState {
     pending: Option<PendingWrite>,
+    generation: u64,
     closed: bool,
 }
 
 struct BrightnessWorker {
     shared: Arc<(Mutex<WorkerState>, Condvar)>,
+    percent: Arc<AtomicU8>,
 }
 
 impl fmt::Debug for BrightnessWorker {
@@ -252,18 +255,25 @@ impl BrightnessWorker {
         let shared = Arc::new((
             Mutex::new(WorkerState {
                 pending: None,
+                generation: 0,
                 closed: false,
             }),
             Condvar::new(),
         ));
         let worker_shared = Arc::clone(&shared);
+        let worker_percent = Arc::clone(&percent);
         let spawned = thread::Builder::new()
             .name("carrel-backlight".to_owned())
             .spawn(move || {
-                run_brightness_worker(worker_shared, brightness_path, max_brightness, percent)
+                run_brightness_worker(
+                    worker_shared,
+                    brightness_path,
+                    max_brightness,
+                    worker_percent,
+                )
             });
         match spawned {
-            Ok(_handle) => Some(Self { shared }),
+            Ok(_handle) => Some(Self { shared, percent }),
             Err(error) => {
                 eprintln!("carrel: could not start the brightness worker: {error}");
                 None
@@ -271,10 +281,16 @@ impl BrightnessWorker {
         }
     }
 
-    fn send(&self, device: String, raw: u64) {
+    fn send(&self, device: String, raw: u64, percent: u8) {
         let (lock, ready) = &*self.shared;
         let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.pending = Some(PendingWrite { device, raw });
+        state.generation = state.generation.wrapping_add(1);
+        state.pending = Some(PendingWrite {
+            device,
+            raw,
+            generation: state.generation,
+        });
+        self.percent.store(percent, Ordering::Relaxed);
         ready.notify_one();
     }
 }
@@ -291,8 +307,22 @@ impl Drop for BrightnessWorker {
     }
 }
 
-fn resync_percent_from_sysfs(path: &Path, max_brightness: u64, percent: &AtomicU8) {
-    if let Some(actual) = read_number(path) {
+/// Re-read sysfs after a failed write, but only if no newer write has been
+/// queued since `generation`. Reading happens outside the lock; the generation
+/// check and atomic store happen under it, serialized with `send()`.
+fn resync_percent_if_latest(
+    shared: &(Mutex<WorkerState>, Condvar),
+    generation: u64,
+    path: &Path,
+    max_brightness: u64,
+    percent: &AtomicU8,
+) {
+    let Some(actual) = read_number(path) else {
+        return;
+    };
+    let (lock, _) = shared;
+    let state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if state.generation == generation && state.pending.is_none() {
         percent.store(raw_to_percent(actual, max_brightness), Ordering::Relaxed);
     }
 }
@@ -328,7 +358,13 @@ fn run_brightness_worker(
                 Ok(connected) => connection = Some(connected),
                 Err(error) => {
                     eprintln!("carrel: brightness: {error}");
-                    resync_percent_from_sysfs(&brightness_path, max_brightness, &percent);
+                    resync_percent_if_latest(
+                        &shared,
+                        pending.generation,
+                        &brightness_path,
+                        max_brightness,
+                        &percent,
+                    );
                     continue;
                 }
             }
@@ -339,7 +375,13 @@ fn run_brightness_worker(
         if let Err(error) = set_logind_brightness(connected, &pending.device, pending.raw) {
             eprintln!("carrel: brightness: {error}");
             connection = None;
-            resync_percent_from_sysfs(&brightness_path, max_brightness, &percent);
+            resync_percent_if_latest(
+                &shared,
+                pending.generation,
+                &brightness_path,
+                max_brightness,
+                &percent,
+            );
         }
     }
 }
@@ -430,10 +472,11 @@ impl Backlight for SysBacklight {
 
     fn set_percent(&self, percent: u8) -> u8 {
         let percent = clamp_percent(percent);
-        self.percent.store(percent, Ordering::Relaxed);
         if let (Some(device), Some(worker)) = (self.device.as_ref(), self.worker.as_ref()) {
             let raw = percent_to_raw(percent, self.max_brightness);
-            worker.send(device.clone(), raw);
+            worker.send(device.clone(), raw, percent);
+        } else {
+            self.percent.store(percent, Ordering::Relaxed);
         }
         percent
     }
@@ -893,5 +936,42 @@ mod tests {
         let none = SysBacklight::open(&dir.path().join("missing"));
         assert!(!none.available());
         assert_eq!(none.percent(), 100);
+    }
+
+    #[test]
+    fn resync_skips_stale_generation_when_newer_write_is_queued() {
+        let dir = tempdir().unwrap();
+        let brightness_path = dir.path().join("brightness");
+        fs::write(&brightness_path, "400\n").unwrap();
+
+        let shared = (
+            Mutex::new(WorkerState {
+                pending: None,
+                generation: 1,
+                closed: false,
+            }),
+            Condvar::new(),
+        );
+        let percent = AtomicU8::new(45);
+
+        // When generation 1 is still the latest and nothing newer is pending,
+        // a failed write resyncs cached percent back to the sysfs reading (40%).
+        resync_percent_if_latest(&shared, 1, &brightness_path, 1000, &percent);
+        assert_eq!(percent.load(Ordering::Relaxed), 40);
+
+        // If a newer write (generation 2, 50%) is queued before generation 1's
+        // failure finishes resyncing, the stale resync must NOT overwrite 50%.
+        {
+            let mut state = shared.0.lock().unwrap();
+            state.generation = 2;
+            state.pending = Some(PendingWrite {
+                device: "panel".to_owned(),
+                raw: 500,
+                generation: 2,
+            });
+            percent.store(50, Ordering::Relaxed);
+        }
+        resync_percent_if_latest(&shared, 1, &brightness_path, 1000, &percent);
+        assert_eq!(percent.load(Ordering::Relaxed), 50);
     }
 }

@@ -19,7 +19,7 @@ The hardware brightness keys (`MonBrightnessUp` / `MonBrightnessDown`) are handl
 
 | Action / Key | Defined at | Expected effect | Persists | Status |
 |---|---|---|---|---|
-| `MonBrightnessUp` / `MonBrightnessDown` | `shell/src/keys.rs:117-135`, `shell/src/backlight.rs` | Step the backlight by 5 % between 5 % and 100 % (clamped, never fully dark), save `brightness` in `settings.json`, refresh the open Settings Brightness row live; no-op when no backlight exists. Never leaks into editors, entries or palette queries. | `y` | `ok` |
+| `MonBrightnessUp` / `MonBrightnessDown` | `shell/src/keys.rs:117-135`, `shell/src/backlight.rs` | Step the backlight by 5 % between 5 % and 100 % (clamped, never fully dark), save `brightness` in `settings.json`, refresh the open Settings Brightness row live, and swallow the key so it never leaks into editors, entries or palette queries; when no backlight exists, pass through as a quiet no-op. | `y` | `ok` |
 | `Ctrl+K` | `shell/src/keys.rs:170` | Open the Command palette over the current screen. | `na` | `ok` |
 | `Ctrl+/` | `shell/src/keys.rs:176` | Open the Keyboard shortcuts card over the current screen (keypad `/` too; `Ctrl+Shift+7` on Swedish/German; `?` stays a normal character in the editor). | `na` | `ok` |
 | `Ctrl+O` | `shell/src/keys.rs:181`, `shell/src/files.rs:199` | Open the Files screen from any non-first-run screen; on Files, return to the editor. | `na` | `ok` |
@@ -219,7 +219,7 @@ Entries displayed on the Key Sheet (`palette.rs:807-832`):
 
 | Group | Row Label | Defined at | Expected effect | Persists | Status |
 |---|---|---|---|---|---|
-| *(top, when ready)* | `Update ready (<ver>)` | `settings_page.rs:78-79` (`items`, `UpdateState::top_label`) | `Enter` applies staged A/B update and reboots into the new slot. | `y` | `ok` |
+| *(top, when ready)* | `Update ready (<ver>)` | `settings_page.rs:78-79, 172-183` (`items`, `UpdateState::top_label`) | `Enter` applies staged A/B update and reboots into the new slot. | `y` | `ok` |
 | Look | `Theme` | `settings_page.rs:298` (`SettingRow::Theme`) | Cycle `Automatic` / `Light` / `Sepia` / `Mist` / `Writer's Study` / `Dark` / `High contrast`; live restyle. | `y` | `ok` (`issue #66` for Automatic timezone) |
 | Look | `Day theme` *(only under Automatic)* | `settings_page.rs:304` (`SettingRow::DayTheme`) | Cycle `Light` / `Sepia` / `High contrast` used 07:00–19:00; live restyle. | `y` | `ok` |
 | Look | `Night theme` *(only under Automatic)* | `settings_page.rs:310` (`SettingRow::NightTheme`) | Cycle `Mist` / `Writer's Study` / `Dark` used 19:00–07:00; live restyle. | `y` | `ok` |
@@ -232,14 +232,14 @@ Entries displayed on the Key Sheet (`palette.rs:807-832`):
 | Writing | `Spellcheck` | `settings_page.rs:366` (`SettingRow::Spellcheck`) | Toggle `Off` / `On`; underlines words the `Language` dictionary does not know (`shell/src/speller.rs`), at once. | `y` | `ok` |
 | Writing | `Smart quotes` | `settings_page.rs` (`SettingRow::Quotes`) | Cycle `Automatic, <quotes>` / `“…”` / `”…”` / `„…“` / `«…»` / `„…”` / `Off`; the editor uses the new style for the next quote typed. | `y` | `ok` |
 | Writing | `Clock` | `settings_page.rs:376` (`SettingRow::Clock`) | Toggle `Off` / `On`; shows/hides time on the editor bottom line. | `y` | `ok` (`issue #66` for non-UTC timezone) |
-| Connections | `Wi-Fi networks` | `settings_page.rs:434` (`SettingRow::Wifi`) | `Enter` opens the Wi-Fi screen. | `na` | `ok` |
-| Connections | `Sync` | `settings_page.rs:435` (`SettingRow::SyncBackends`) | `Enter` opens the Sync screen. | `na` | `ok` |
+| Connections | `Wi-Fi networks` | `settings_page.rs:433` (`SettingRow::Wifi`) | `Enter` opens the Wi-Fi screen. | `na` | `ok` |
+| Connections | `Sync` | `settings_page.rs:434` (`SettingRow::SyncBackends`) | `Enter` opens the Sync screen. | `na` | `ok` |
 | Connections | `Sync at shutdown` | `settings_page.rs:380` (`SettingRow::SyncAtShutdown`) | Toggle `Off` / `On` and save JSON; intended to run a final sync before shutting down. | `y` (JSON only) | `issue #67` (never read at shutdown; no effect) |
 | Device | `Brightness` *(only when a backlight exists)* | `settings_page.rs:384` (`SettingRow::Brightness`) | Step the backlight 5 %–100 % in 5 % steps (clamped, never fully dark) through logind `SetBrightness`; display `{percent}%`; Enter does nothing; hint "Screen light. Your brightness keys change this from any screen." | `y` (`settings.json` `brightness`) | `ok` |
-| Device | `Keyboard layout` | `settings_page.rs:398` (`SettingRow::Keyboard`) | Cycle XKB layout (`us`, `gb`, `de`, `fr`, `es`, `it`, `pt`, `br`, `pl`, `tr`, `se`, `no`, `dk`) and save JSON. | `y` (JSON only) | `issue #49` (never applied to compositor/session) |
-| Device | `Language` | `settings_page.rs:404` (`SettingRow::Language`) | Cycle UI language (`English`, `Deutsch`, `Français`, …), save JSON and switch the Spellcheck dictionary. | `y` (JSON only) | `issue #65` (UI text is hardcoded English; only Spellcheck follows it) |
-| Device | `Time zone` | `settings_page.rs:413` (`SettingRow::TimeZone`) | Cycle IANA time zone (`Local time`, `UTC`, `Europe/Stockholm`, …) and save JSON. | `y` (JSON only) | `issue #66` (clock & Automatic theme ignore it) |
-| Device | `Storage` | `settings_page.rs:424-428` (`SettingRow::Storage`) | Read-only free/total space of the data partition in plain words (`12.4 GB free of 64 GB`); `Enter` opens Trash; low space shows one quiet line under the title when under 500 MB free. | `na` | `ok` |
+| Device | `Keyboard layout` | `settings_page.rs:397` (`SettingRow::Keyboard`) | Cycle XKB layout (`us`, `gb`, `de`, `fr`, `es`, `it`, `pt`, `br`, `pl`, `tr`, `se`, `no`, `dk`) and save JSON. | `y` (JSON only) | `issue #49` (never applied to compositor/session) |
+| Device | `Language` | `settings_page.rs:403` (`SettingRow::Language`) | Cycle UI language (`English`, `Deutsch`, `Français`, …), save JSON and switch the Spellcheck dictionary. | `y` (JSON only) | `issue #65` (UI text is hardcoded English; only Spellcheck follows it) |
+| Device | `Time zone` | `settings_page.rs:412` (`SettingRow::TimeZone`) | Cycle IANA time zone (`Local time`, `UTC`, `Europe/Stockholm`, …) and save JSON. | `y` (JSON only) | `issue #66` (clock & Automatic theme ignore it) |
+| Device | `Storage` | `settings_page.rs:435, 474-477` (`SettingRow::Storage`) | Read-only free/total space of the data partition in plain words (`12.4 GB free of 64 GB`); `Enter` opens Trash; low space shows one quiet line under the title when under 500 MB free. | `na` | `ok` |
 | Device | `Update` *(when not ready)* | `settings_page.rs:114` (`SettingRow::Update`) | Read-only status (`Up to date`, `Downloading…`, or error). An update that does not fit on `/data` is refused and the selected row's hint shows the reason with needed and available space. | `na` | `ok` |
 | Device | `About` | `settings_page.rs:116` (`SettingRow::About`) | Read-only version row (`Carrel OS <version>`). | `na` | `ok` |
 
