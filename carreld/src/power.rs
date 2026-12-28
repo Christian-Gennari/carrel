@@ -12,7 +12,7 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex};
 use zbus::proxy::SignalStream;
 use zbus::Connection;
 
@@ -53,10 +53,13 @@ impl BatteryStatus {
 pub trait Power: Send + Sync {
     async fn battery(&self) -> Result<BatteryStatus>;
 
-    /// Wait for one indication that the battery may have changed. Returns
-    /// `Ok(())` on an event, or `Err` when the battery service is unavailable
-    /// or its signal stream ended (the daemon then falls back to a slow poll).
-    async fn watch_changes(&self) -> Result<()> {
+    /// Keep watching the battery. Once the subscription is active, send `()`
+    /// on `events` (the caller then reads the battery immediately, closing
+    /// any gap between a read and the subscription), and send `()` again
+    /// after every change. Returns `Err` when the service is unavailable or
+    /// its signal stream ended (the daemon then falls back to a slow poll).
+    async fn watch_changes(&self, events: mpsc::Sender<()>) -> Result<()> {
+        let _ = events;
         bail!("battery change notifications are unavailable")
     }
 }
@@ -170,7 +173,7 @@ async fn battery_with(connection: &Connection) -> Result<BatteryStatus> {
     Ok(best.unwrap_or(BatteryStatus::UNKNOWN))
 }
 
-async fn watch_upower_changes(connection: &Connection) -> Result<()> {
+async fn watch_upower_changes(connection: &Connection, events: &mpsc::Sender<()>) -> Result<()> {
     let upower = zbus::Proxy::new(connection, UPOWER, UPOWER_PATH, UPOWER).await?;
     // Reading the display device path also proves UPower is actually on the
     // bus; an absent service returns an error and the daemon falls back to a
@@ -189,11 +192,19 @@ async fn watch_upower_changes(connection: &Connection) -> Result<()> {
     let changed = properties.receive_signal("PropertiesChanged").await?;
     let added = upower.receive_signal("DeviceAdded").await?;
     let removed = upower.receive_signal("DeviceRemoved").await?;
-    let mut events =
+    let mut events_stream =
         futures_util::stream::select(changed, futures_util::stream::select(added, removed));
-    match events.next().await {
-        Some(_) => Ok(()),
-        None => bail!("the UPower signal stream ended"),
+    // The match rules are now installed. Tell the watcher to read the
+    // battery once so a change between its previous read and this
+    // subscription cannot be missed.
+    let _ = events.try_send(());
+    loop {
+        match events_stream.next().await {
+            Some(_) => {
+                let _ = events.try_send(());
+            }
+            None => bail!("the UPower signal stream ended"),
+        }
     }
 }
 
@@ -210,9 +221,9 @@ impl Power for UPowerPower {
         }
     }
 
-    async fn watch_changes(&self) -> Result<()> {
+    async fn watch_changes(&self, events: mpsc::Sender<()>) -> Result<()> {
         let connection = self.connection().await?;
-        match watch_upower_changes(&connection).await {
+        match watch_upower_changes(&connection, &events).await {
             Ok(()) => Ok(()),
             Err(error) => {
                 self.forget_connection().await;

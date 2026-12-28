@@ -2085,6 +2085,15 @@ impl EditorPage {
         self.reapply_focus();
         self.refresh_status();
         self.scroll_to_cursor();
+        // A sync can write the first line of an open Untitled.md without a
+        // key press. Name it once that text arrives (issue #117 removed the
+        // one-second timer that used to do this).
+        if self.untitled.get() && !self.renaming.get() && !self.save_error.get() {
+            self.maybe_name_untitled(false);
+            if self.untitled.get() {
+                self.schedule_naming_timer();
+            }
+        }
     }
 
     /// Writes happen on other threads; show here that one of them failed.

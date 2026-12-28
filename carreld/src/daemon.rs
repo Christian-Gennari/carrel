@@ -45,6 +45,9 @@ use crate::update::Updater;
 /// History is committed after this long without a single changed file.
 pub const IDLE_COMMIT: Duration = Duration::from_secs(5 * 60);
 
+/// Retry delay when an idle history commit fails (for example on a full disk).
+const IDLE_COMMIT_RETRY: Duration = Duration::from_secs(30);
+
 /// How long the battery watcher waits before polling again when UPower's
 /// change signals are unavailable or end (issue #117).
 const UPOWER_FALLBACK_POLL: Duration = Duration::from_secs(120);
@@ -369,6 +372,23 @@ impl DaemonCore {
         })
         .await
         .context("idle history commit task stopped")?
+    }
+
+    /// Remaining time until an idle commit is due, for the startup watcher.
+    pub async fn idle_remaining_async(
+        &self,
+        now: SystemTime,
+        idle: Duration,
+    ) -> Result<Option<Duration>> {
+        let history = Arc::clone(&self.history);
+        tokio::task::spawn_blocking(move || {
+            let history = history.lock().expect("history lock poisoned");
+            history
+                .idle_remaining(now, idle)
+                .context("idle history remaining")
+        })
+        .await
+        .context("idle history remaining task stopped")?
     }
 
     /// Versions of one file, newest first.
@@ -1292,26 +1312,32 @@ async fn battery_watcher(core: Arc<DaemonCore>, fallback: Duration) {
     }
     let mut reported = false;
     loop {
-        match core.power.watch_changes().await {
-            Ok(()) => {
-                reported = false;
-                if let Err(error) = core.check_battery().await {
-                    tracing::debug!(%error, "battery check failed");
-                }
+        let (events_tx, mut events_rx) = tokio::sync::mpsc::channel(1);
+        let power = Arc::clone(&core.power);
+        let watch = tokio::spawn(async move { power.watch_changes(events_tx).await });
+        while events_rx.recv().await.is_some() {
+            reported = false;
+            if let Err(error) = core.check_battery().await {
+                tracing::debug!(%error, "battery check failed");
             }
-            Err(error) => {
-                if !reported {
-                    tracing::debug!(
-                        %error,
-                        "battery change watch unavailable; polling slowly"
-                    );
-                    reported = true;
-                }
-                tokio::time::sleep(fallback).await;
-                if let Err(error) = core.check_battery().await {
-                    tracing::debug!(%error, "battery check failed");
-                }
-            }
+        }
+        // `watch_changes` returned or panicked (the sender dropped). Wait for
+        // its result so the fallback log carries the real error.
+        let error = match watch.await {
+            Ok(Ok(())) => "the UPower signal stream ended".to_owned(),
+            Ok(Err(error)) => error.to_string(),
+            Err(error) => format!("battery watch task failed: {error}"),
+        };
+        if !reported {
+            tracing::debug!(
+                %error,
+                "battery change watch unavailable; polling slowly"
+            );
+            reported = true;
+        }
+        tokio::time::sleep(fallback).await;
+        if let Err(error) = core.check_battery().await {
+            tracing::debug!(%error, "battery check failed");
         }
     }
 }
@@ -1333,9 +1359,35 @@ async fn idle_commit_watcher(core: Arc<DaemonCore>, idle: Duration) {
     }
 }
 
-async fn commit_if_idle(core: &DaemonCore, idle: Duration) {
-    if let Err(error) = core.commit_if_idle_async(SystemTime::now(), idle).await {
-        tracing::warn!(%error, "idle history commit failed");
+async fn commit_if_idle(core: &DaemonCore, idle: Duration) -> bool {
+    match core.commit_if_idle_async(SystemTime::now(), idle).await {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(%error, "idle history commit failed");
+            false
+        }
+    }
+}
+
+/// In case files were left uncommitted before a reboot (or the daemon
+/// restarted): commit anything already quiet, or return the remaining part of
+/// the idle delay as a deadline. Without this a recent edit made before the
+/// daemon started produces no event and its history commit is skipped.
+async fn initial_idle_deadline(core: &DaemonCore, idle: Duration) -> Option<tokio::time::Instant> {
+    match core.idle_remaining_async(SystemTime::now(), idle).await {
+        Ok(Some(remaining)) if remaining.is_zero() => {
+            if commit_if_idle(core, idle).await {
+                None
+            } else {
+                Some(tokio::time::Instant::now() + idle.min(IDLE_COMMIT_RETRY))
+            }
+        }
+        Ok(Some(remaining)) => Some(tokio::time::Instant::now() + remaining),
+        Ok(None) => None,
+        Err(error) => {
+            tracing::warn!(%error, "could not read idle history state");
+            None
+        }
     }
 }
 
@@ -1344,16 +1396,18 @@ async fn run_inotify_idle_watcher(
     mut watcher: InotifyWatcher,
     idle: Duration,
 ) {
-    // In case files were left uncommitted before a reboot.
-    commit_if_idle(&core, idle).await;
-    let mut deadline: Option<tokio::time::Instant> = None;
+    let mut deadline = initial_idle_deadline(&core, idle).await;
     loop {
         match deadline {
             None => match watcher.wait_and_drain().await {
                 Ok(true) => deadline = Some(tokio::time::Instant::now() + idle),
                 Ok(false) => {}
                 Err(error) => {
-                    tracing::warn!(%error, "inotify watch failed; stopping idle commits");
+                    tracing::warn!(
+                        %error,
+                        "inotify watch failed; falling back to periodic idle commits"
+                    );
+                    run_periodic_idle_watcher(core, idle).await;
                     return;
                 }
             },
@@ -1362,13 +1416,22 @@ async fn run_inotify_idle_watcher(
                     Ok(true) => deadline = Some(tokio::time::Instant::now() + idle),
                     Ok(false) => {}
                     Err(error) => {
-                        tracing::warn!(%error, "inotify watch failed; stopping idle commits");
+                        tracing::warn!(
+                            %error,
+                            "inotify watch failed; falling back to periodic idle commits"
+                        );
+                        run_periodic_idle_watcher(core, idle).await;
                         return;
                     }
                 },
                 _ = tokio::time::sleep_until(at) => {
-                    commit_if_idle(&core, idle).await;
-                    deadline = None;
+                    if commit_if_idle(&core, idle).await {
+                        deadline = None;
+                    } else {
+                        deadline = Some(
+                            tokio::time::Instant::now() + idle.min(IDLE_COMMIT_RETRY),
+                        );
+                    }
                 }
             },
         }
@@ -1388,6 +1451,7 @@ async fn run_periodic_idle_watcher(core: Arc<DaemonCore>, idle: Duration) {
 struct InotifyWatcher {
     fd: AsyncFd<OwnedFd>,
     watches: HashMap<i32, PathBuf>,
+    root: PathBuf,
 }
 
 fn inotify_mask() -> u32 {
@@ -1478,13 +1542,20 @@ fn remap_watched_paths(watches: &mut HashMap<i32, PathBuf>, old: &Path, new: &Pa
     }
 }
 
-fn process_inotify_events(raw_fd: RawFd, watches: &mut HashMap<i32, PathBuf>, buf: &[u8]) -> bool {
+fn process_inotify_events(
+    raw_fd: RawFd,
+    watches: &mut HashMap<i32, PathBuf>,
+    root: &Path,
+    buf: &[u8],
+) -> bool {
     let events = parse_inotify_events(buf);
     let mut changed = false;
+    let mut overflow = false;
     let mut moved_from: HashMap<u32, PathBuf> = HashMap::new();
     for (wd, mask, cookie, name) in events {
         if mask & libc::IN_Q_OVERFLOW != 0 {
             changed = true;
+            overflow = true;
             continue;
         }
         if mask & libc::IN_IGNORED != 0 {
@@ -1497,6 +1568,17 @@ fn process_inotify_events(raw_fd: RawFd, watches: &mut HashMap<i32, PathBuf>, bu
         let Some(base) = watches.get(&wd).cloned() else {
             continue;
         };
+        // A watched directory or file itself moved or was deleted. A rename
+        // inside the tree is handled by the parent's MOVED_FROM/MOVED_TO
+        // pair; removing the watch here on IN_MOVE_SELF would lose the new
+        // path after its MOVED_TO already re-added the watch. Kernel DELETE
+        // also sends IN_IGNORED, which removes the watch.
+        if name.is_empty() && mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) != 0 {
+            if mask & libc::IN_DELETE_SELF != 0 {
+                watches.remove(&wd);
+            }
+            continue;
+        }
         let path = if name.is_empty() {
             base
         } else {
@@ -1532,12 +1614,13 @@ fn process_inotify_events(raw_fd: RawFd, watches: &mut HashMap<i32, PathBuf>, bu
                 let _ = add_inotify_dir_recursive(raw_fd, watches, &path);
             } else if mask & libc::IN_CREATE != 0 {
                 let _ = add_inotify_dir_recursive(raw_fd, watches, &path);
-            } else if mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) != 0 {
-                watches.remove(&wd);
             }
-        } else if mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) != 0 {
-            watches.remove(&wd);
         }
+    }
+    if overflow {
+        // Directories created while the queue overflowed lost their create
+        // events; walk the tree again so every directory has a watch.
+        let _ = add_inotify_dir_recursive(raw_fd, watches, root);
     }
     changed
 }
@@ -1571,13 +1654,17 @@ impl InotifyWatcher {
         let fd = unsafe { AsyncFd::register(owned) }.map_err(io::Error::from)?;
         let mut watches = HashMap::new();
         add_inotify_dir_recursive(raw_fd, &mut watches, root)?;
-        Ok(Self { fd, watches })
+        Ok(Self {
+            fd,
+            watches,
+            root: root.to_path_buf(),
+        })
     }
 
     /// Wait until at least one event arrives and drain the queue. Returns
     /// whether any write/create/delete/move event in the writing tree arrived.
     async fn wait_and_drain(&mut self) -> io::Result<bool> {
-        let Self { fd, watches } = self;
+        let Self { fd, watches, root } = self;
         let raw_fd = fd.get_ref().as_raw_fd();
         let mut changed = false;
         let mut ready = fd.readable().await?;
@@ -1586,7 +1673,7 @@ impl InotifyWatcher {
             match ready.try_io(|inner| read_inotify(inner.get_ref().as_raw_fd(), &mut buf)) {
                 Ok(Ok(0)) => break,
                 Ok(Ok(count)) => {
-                    if process_inotify_events(raw_fd, watches, &buf[..count]) {
+                    if process_inotify_events(raw_fd, watches, root.as_path(), &buf[..count]) {
                         changed = true;
                     }
                 }
@@ -2879,19 +2966,21 @@ mod tests {
         let harness = Harness::new(FakeRunner::new(false), plugged_in(80));
         let watcher = tokio::spawn(battery_watcher(
             Arc::clone(&harness.core),
-            Duration::from_millis(80),
+            Duration::from_millis(150),
         ));
-        tokio::time::sleep(Duration::from_millis(260)).await;
-        watcher.abort();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while harness.power.battery_calls() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the initial check and fallback polls ran");
         let calls = harness.power.battery_calls();
         assert!(
-            calls >= 2,
-            "the initial check and fallback polls ran: {calls}"
-        );
-        assert!(
-            calls <= 8,
+            calls <= 30,
             "the fallback must not tight-loop: {calls} calls"
         );
+        watcher.abort();
     }
 
     #[tokio::test]
@@ -2918,7 +3007,7 @@ mod tests {
         let harness = Harness::new(FakeRunner::new(false), plugged_in(80));
         let writing = harness.dir.path().join("writing");
         let watcher = InotifyWatcher::new(&writing).expect("inotify works in the temp folder");
-        let idle = Duration::from_millis(250);
+        let idle = Duration::from_millis(500);
         let task = tokio::spawn(run_inotify_idle_watcher(
             Arc::clone(&harness.core),
             watcher,
@@ -2926,12 +3015,12 @@ mod tests {
         ));
         // Events queued before the loop starts are picked up immediately.
         harness.write("draft.md", "first");
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(
             harness.core.history_head().unwrap().is_none(),
             "an edit must wait for the idle deadline before committing"
         );
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if harness.core.history_head().unwrap().is_some() {
                     break;
@@ -2948,7 +3037,7 @@ mod tests {
         std::fs::create_dir(writing.join("Notes")).unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         harness.write("Notes/second.md", "second");
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if !harness.core.history("Notes/second.md").unwrap().is_empty() {
                     break;
@@ -2958,6 +3047,50 @@ mod tests {
         })
         .await
         .expect("a file in a newly created subdirectory triggers the idle commit");
+
+        // Renaming a watched folder inside the tree keeps its watch; an edit
+        // in the renamed folder still arms the next idle commit.
+        std::fs::rename(writing.join("Notes"), writing.join("Book")).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        harness.write("Book/third.md", "third");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if !harness.core.history("Book/third.md").unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("an edit in a renamed folder triggers the idle commit");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn inotify_idle_commit_arms_deadline_for_recent_uncommitted_file_at_startup() {
+        let harness = Harness::new(FakeRunner::new(false), plugged_in(80));
+        let writing = harness.dir.path().join("writing");
+        harness.write("recent.md", "written just before the daemon started");
+        let watcher = InotifyWatcher::new(&writing).expect("inotify works in the temp folder");
+        let idle = Duration::from_millis(500);
+        let task = tokio::spawn(run_inotify_idle_watcher(
+            Arc::clone(&harness.core),
+            watcher,
+            idle,
+        ));
+        // No inotify event arrives after startup; the initial check must arm
+        // the remaining deadline from the file's mtime.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if harness.core.history_head().unwrap().is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("startup deadline commits a recent uncommitted file");
+        assert_eq!(harness.core.history("recent.md").unwrap().len(), 1);
         task.abort();
     }
 

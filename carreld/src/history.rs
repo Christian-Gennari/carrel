@@ -221,6 +221,31 @@ impl History {
     /// Commit only when nothing in the writing directory changed for `idle`.
     ///
     /// `now` is passed in so tests can move the clock without sleeping.
+    /// How long until `commit_if_idle(now, idle, ..)` becomes due, or `None`
+    /// when there is nothing uncommitted. A recent file that was edited
+    /// before the daemon started returns the remaining part of `idle` so the
+    /// startup check can arm a deadline instead of waiting for the next edit.
+    pub fn idle_remaining(&self, now: SystemTime, idle: Duration) -> Result<Option<Duration>> {
+        let (has_files, fingerprint) = inspect_tree(&self.writing_dir)?;
+        if !has_files {
+            return Ok(None);
+        }
+        let Some(newest) = fingerprint.newest_mtime else {
+            return Ok(None);
+        };
+        if self
+            .clean_fingerprint
+            .lock()
+            .expect("history fingerprint mutex")
+            .as_ref()
+            == Some(&fingerprint)
+        {
+            return Ok(None);
+        }
+        let quiet_for = now.duration_since(newest).unwrap_or_default();
+        Ok(Some(idle.saturating_sub(quiet_for)))
+    }
+
     pub fn commit_if_idle(
         &self,
         now: SystemTime,

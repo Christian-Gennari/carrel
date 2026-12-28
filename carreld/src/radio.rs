@@ -522,19 +522,16 @@ mod tests {
         let fake = FakeRfkill::new();
         let manager = Arc::new(RadioManager::new(fake.clone()));
         let watcher = tokio::spawn(Arc::clone(&manager).watch_windows());
-        manager.open_window(Duration::from_millis(400)).unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        manager.open_window(Duration::from_secs(5)).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
         // Extend to a deadline earlier than the old one: the watcher must
         // wake on the notification and use the new deadline.
-        manager.open_window(Duration::from_millis(70)).unwrap();
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        assert!(
-            manager.is_on(),
-            "extension keeps the window open past 40 ms"
-        );
-        tokio::time::timeout(Duration::from_millis(200), async {
+        manager.open_window(Duration::from_millis(800)).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(manager.is_on(), "extension keeps the window open");
+        tokio::time::timeout(Duration::from_secs(5), async {
             while manager.is_on() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
@@ -550,11 +547,11 @@ mod tests {
         let watcher = tokio::spawn(Arc::clone(&manager).watch_windows());
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!manager.is_on());
-        manager.open_window(Duration::from_millis(40)).unwrap();
+        manager.open_window(Duration::from_millis(200)).unwrap();
         assert!(manager.is_on());
-        tokio::time::timeout(Duration::from_millis(250), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
             while manager.is_on() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await

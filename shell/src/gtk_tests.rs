@@ -99,6 +99,7 @@ fn gtk_scenarios() {
     the_power_actions_follow_the_language();
     typing_does_not_wait_for_a_slow_stick();
     a_pulled_open_file_is_shown_and_never_overwritten();
+    a_synced_first_line_names_an_open_untitled_file();
     smart_quotes_follow_the_setting_and_undo_keeps_a_straight_one();
     settings_storage_row_shows_space_and_opens_trash();
     the_low_space_line_is_quiet_and_leaves_when_space_returns();
@@ -116,6 +117,7 @@ fn gtk_scenarios() {
     idle_off_flushes_blanks_veils_and_consumes_the_wake_key();
     idle_never_acts_plugged_in_or_without_a_battery_and_charger_wakes();
     idle_brightness_keys_restore_then_step_or_are_consumed_off();
+    idle_dimmed_settings_brightness_step_starts_from_restored_level();
     idle_suspend_resume_wakes_from_off();
     idle_removed_timers_only_run_when_needed();
 }
@@ -338,6 +340,23 @@ fn a_pulled_open_file_is_shown_and_never_overwritten() {
         std::fs::read_to_string(&path).expect("saved"),
         "the pulled text and mine"
     );
+}
+
+/// Issue #117: the one-second timer that used to retry Untitled naming is
+/// gone. A first line written by a sync into an open Untitled.md still names
+/// the file once the new text is shown.
+fn a_synced_first_line_names_an_open_untitled_file() {
+    let shell = TestShell::new(&[("Notes.md", "")], "Notes.md");
+    shell.daemon.set_update("none");
+    shell.editor.create_new_file().expect("new file");
+    settle();
+    assert_eq!(
+        shell.editor.current_rel().as_deref(),
+        Some(Path::new("Untitled.md"))
+    );
+    std::fs::write(shell.root.join("Untitled.md"), "Early morning notes\n").expect("write");
+    shell.editor.look_at_disk();
+    pump(|| shell.editor.current_rel().as_deref() == Some(Path::new("Early morning notes.md")));
 }
 
 /// A USB stick can take hundreds of milliseconds for one write (issue #94).
@@ -5364,6 +5383,40 @@ fn idle_brightness_keys_restore_then_step_or_are_consumed_off() {
         Some(600),
         "the wake restored 60 %, not 65 % or 5 %"
     );
+}
+
+/// Issue #117 review fix: a Settings refresh while the screen is dimmed used
+/// to cache the dimmed 15 % level, so a later Right/Left saved the wrong
+/// brightness. The step must start from the restored writer level.
+fn idle_dimmed_settings_brightness_step_starts_from_restored_level() {
+    let none = gdk::ModifierType::empty();
+    let shell = TestShell::with_backlight(
+        &[("Alpha.md", "Hello")],
+        "Alpha.md",
+        FakeBacklight::new(60, 1000),
+    );
+    shell.daemon.set_update("none");
+    shell.settings_page.open_row(SettingRow::Brightness);
+    settle();
+    assert_eq!(shell.visible(), "settings");
+    shell.emit_battery(55, false, true);
+    shell.set_idle_config(60, 5_000);
+    pump(|| shell.editor.idle.phase() == IdlePhase::Dimmed);
+    assert_eq!(shell.fake_backlight.percent(), 15);
+    // A storage probe or update refresh can call refresh() while dimmed.
+    shell.settings_page.refresh();
+    settle();
+    assert!(
+        shell.has_label("60%"),
+        "the row still shows the writer level"
+    );
+    // Right wakes from Dim and then steps from the restored 60 % to 65 %.
+    shell.press("Right", gdk::Key::Right, none);
+    settle();
+    assert_eq!(shell.editor.idle.phase(), IdlePhase::Active);
+    assert_eq!(shell.fake_backlight.percent(), 65);
+    assert_eq!(shell.settings.borrow().brightness, Some(65));
+    assert_eq!(Settings::load(&shell.root).brightness, Some(65));
 }
 
 /// Issue #117: resuming from suspend (`DaemonEvent::Wake`) wakes from screen

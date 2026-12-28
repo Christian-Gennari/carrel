@@ -130,6 +130,16 @@ pub fn run(application: &gtk::Application) {
         Rc::clone(&settings),
     );
     let quotes = QuotePalette::new(client.clone(), Rc::clone(&editor));
+    {
+        // The Quotes palette is a separate native popover above the window
+        // overlay; dismiss it before the screen blanks.
+        let weak = Rc::downgrade(&quotes);
+        editor.idle.set_on_blank(move || {
+            if let Some(quotes) = weak.upgrade() {
+                quotes.close_from_outside();
+            }
+        });
+    }
     let handoff = WifiHandoff::new();
     let sync = SyncPage::new(
         client.clone(),
@@ -277,6 +287,7 @@ pub fn run(application: &gtk::Application) {
         let battery = Rc::clone(&battery);
         let editor = Rc::clone(&editor);
         let sync = Rc::clone(&sync);
+        let restyle_event = Rc::clone(&restyle);
         client.subscribe(move |event| match event {
             DaemonEvent::Battery(status) => {
                 battery.set(status);
@@ -291,11 +302,19 @@ pub fn run(application: &gtk::Application) {
                 }
                 if info.state != "syncing" {
                     editor.look_at_disk();
+                    // A sync may have corrected the clock; re-evaluate the
+                    // Automatic theme and re-arm its one-shot boundary timer.
+                    restyle_event();
                 }
                 sync.on_sync(info);
             }
             DaemonEvent::Flush => editor.flush(),
-            DaemonEvent::Wake => editor.idle.on_wake(),
+            DaemonEvent::Wake => {
+                editor.idle.on_wake();
+                // Monotonic GLib timers pause during suspend and wall-clock
+                // steps move the Automatic boundary; re-read and re-arm.
+                restyle_event();
+            }
             DaemonEvent::Pair {
                 state,
                 code,

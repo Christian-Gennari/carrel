@@ -274,6 +274,7 @@ pub struct IdleController {
     timer: Cell<Option<glib::SourceId>>,
     generation: Cell<u64>,
     flush: RefCell<Option<Rc<dyn Fn()>>>,
+    on_blank: RefCell<Option<Rc<dyn Fn()>>>,
 }
 
 impl IdleController {
@@ -311,6 +312,7 @@ impl IdleController {
             timer: Cell::new(None),
             generation: Cell::new(0),
             flush: RefCell::new(None),
+            on_blank: RefCell::new(None),
         });
         controller.rearm();
         controller
@@ -347,6 +349,12 @@ impl IdleController {
     /// turns off (Rule 3: nothing is lost).
     pub fn set_flush(&self, flush: impl Fn() + 'static) {
         *self.flush.borrow_mut() = Some(Rc::new(flush));
+    }
+
+    /// Give the controller a way to dismiss surfaces that live in separate
+    /// native windows (such as the Quotes popover) before the screen blanks.
+    pub fn set_on_blank(&self, on_blank: impl Fn() + 'static) {
+        *self.on_blank.borrow_mut() = Some(Rc::new(on_blank));
     }
 
     fn rearm(self: &Rc<Self>) {
@@ -408,6 +416,13 @@ impl IdleController {
                 self.backlight.set_percent(dim_percent);
             }
             IdleTick::TurnOff => {
+                // Dismiss separate native surfaces first: closing the Quotes
+                // popover can take back a shortcut-typed `@`, and that edit
+                // must be included in the flush below.
+                let on_blank = self.on_blank.borrow().clone();
+                if let Some(on_blank) = on_blank {
+                    on_blank();
+                }
                 let flush = self.flush.borrow().clone();
                 if let Some(flush) = flush {
                     flush();
