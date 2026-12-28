@@ -13,6 +13,7 @@ use std::time::Duration;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 
+use crate::backlight::{clamp_percent, step_percent, Backlight, MAX_BRIGHTNESS_PERCENT};
 use crate::daemon::Client;
 use crate::i18n::{self, tr, trf, trn};
 use crate::locale;
@@ -40,6 +41,7 @@ pub enum SettingRow {
     Wifi,
     SyncBackends,
     SyncAtShutdown,
+    Brightness,
     Keyboard,
     Language,
     TimeZone,
@@ -68,7 +70,9 @@ pub const GROUPS: [&str; 4] = [
 
 /// Every line of the screen, in order. With an update ready the update row
 /// sits at the very top instead of the bottom of Device (issue #28).
-pub fn items(settings: &Settings, update_ready: bool) -> Vec<SettingsItem> {
+/// `has_backlight` adds the Brightness row first in Device; machines without
+/// a backlight keep exactly the same rows as before (issue #115).
+pub fn items(settings: &Settings, update_ready: bool, has_backlight: bool) -> Vec<SettingsItem> {
     use SettingRow::*;
     let mut items = Vec::new();
     if update_ready {
@@ -102,6 +106,9 @@ pub fn items(settings: &Settings, update_ready: bool) -> Vec<SettingsItem> {
     items.extend([Wifi, SyncBackends, SyncAtShutdown].map(SettingsItem::Row));
 
     items.push(SettingsItem::Group(GROUPS[3]));
+    if has_backlight {
+        items.push(SettingsItem::Row(Brightness));
+    }
     items.extend([Keyboard, Language, TimeZone, Storage].map(SettingsItem::Row));
     if !update_ready {
         items.push(SettingsItem::Row(Update));
@@ -111,8 +118,8 @@ pub fn items(settings: &Settings, update_ready: bool) -> Vec<SettingsItem> {
 }
 
 /// The value rows the cursor walks, in screen order.
-pub fn rows(settings: &Settings, update_ready: bool) -> Vec<SettingRow> {
-    items(settings, update_ready)
+pub fn rows(settings: &Settings, update_ready: bool, has_backlight: bool) -> Vec<SettingRow> {
+    items(settings, update_ready, has_backlight)
         .into_iter()
         .filter_map(|item| match item {
             SettingsItem::Row(row) => Some(row),
@@ -200,7 +207,7 @@ impl UpdateState {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SettingsState {
     pub selected: usize,
     pub update: UpdateState,
@@ -212,6 +219,25 @@ pub struct SettingsState {
     pub session_keyboard: Option<String>,
     /// Free and total space of the data partition, for the Storage row.
     pub storage: Option<StorageInfo>,
+    /// True when the device has a usable backlight, so Device shows Brightness.
+    pub has_backlight: bool,
+    /// The current hardware level when no brightness has been saved yet. This
+    /// is display state only: it never writes `settings.brightness`.
+    pub hardware_brightness: u8,
+}
+
+impl Default for SettingsState {
+    fn default() -> Self {
+        Self {
+            selected: 0,
+            update: UpdateState::default(),
+            update_known: false,
+            session_keyboard: None,
+            storage: None,
+            has_backlight: false,
+            hardware_brightness: MAX_BRIGHTNESS_PERCENT,
+        }
+    }
 }
 
 impl SettingsState {
@@ -224,17 +250,17 @@ impl SettingsState {
     }
 
     pub fn row(&self, settings: &Settings) -> SettingRow {
-        let rows = rows(settings, self.update.has_top_row());
+        let rows = rows(settings, self.update.has_top_row(), self.has_backlight);
         rows[self.selected.min(rows.len() - 1)]
     }
 
     pub fn move_by(&mut self, settings: &Settings, delta: i32) {
-        let len = rows(settings, self.update.has_top_row()).len() as i32;
+        let len = rows(settings, self.update.has_top_row(), self.has_backlight).len() as i32;
         self.selected = ((self.selected as i32 + delta).rem_euclid(len)) as usize;
     }
 
     pub fn select(&mut self, settings: &Settings, index: usize) {
-        let len = rows(settings, self.update.has_top_row()).len();
+        let len = rows(settings, self.update.has_top_row(), self.has_backlight).len();
         self.selected = index.min(len.saturating_sub(1));
     }
 
@@ -355,6 +381,19 @@ impl SettingsState {
                 settings.sync_at_shutdown = !settings.sync_at_shutdown;
                 true
             }
+            SettingRow::Brightness => {
+                if delta == 0 {
+                    return false;
+                }
+                let current =
+                    clamp_percent(settings.brightness.unwrap_or(self.hardware_brightness));
+                let next = step_percent(current, delta);
+                if next == current {
+                    return false;
+                }
+                settings.brightness = Some(next);
+                true
+            }
             SettingRow::Keyboard => {
                 let previous = settings.keyboard.clone();
                 settings.keyboard =
@@ -424,6 +463,11 @@ impl SettingsState {
             SettingRow::Wifi => tr("value.open").to_owned(),
             SettingRow::SyncBackends => tr("value.open").to_owned(),
             SettingRow::SyncAtShutdown => on_off(settings.sync_at_shutdown),
+            SettingRow::Brightness => {
+                let current =
+                    clamp_percent(settings.brightness.unwrap_or(self.hardware_brightness));
+                format!("{current}%")
+            }
             SettingRow::Keyboard => locale::keyboard_label(&settings.keyboard).to_owned(),
             SettingRow::Language => settings.language.clone(),
             SettingRow::TimeZone => locale::time_zone_label(&settings.time_zone).to_owned(),
@@ -461,6 +505,7 @@ impl SettingsState {
             SettingRow::Wifi => tr("note.wifi").to_owned(),
             SettingRow::SyncBackends => tr("note.sync").to_owned(),
             SettingRow::SyncAtShutdown => tr("note.sync_shutdown").to_owned(),
+            SettingRow::Brightness => tr("note.brightness").to_owned(),
             SettingRow::Keyboard if self.keyboard_restart_needed(settings) => {
                 tr("note.keyboard_reload").to_owned()
             }
@@ -550,6 +595,7 @@ pub struct SettingsPage {
     initial_select: Cell<Option<usize>>,
     settings: Rc<RefCell<Settings>>,
     root: PathBuf,
+    backlight: Rc<dyn Backlight>,
     storage_probe: StorageProbe,
     storage_in_flight: Cell<bool>,
     storage_again: Cell<bool>,
@@ -566,6 +612,7 @@ pub struct SettingsPage {
 }
 
 impl SettingsPage {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         client: Client,
         nav: Rc<Navigator>,
@@ -574,6 +621,7 @@ impl SettingsPage {
         on_change: Rc<dyn Fn()>,
         session_keyboard: Option<String>,
         on_restart_session: Rc<dyn Fn()>,
+        backlight: Rc<dyn Backlight>,
     ) -> Rc<Self> {
         Self::new_with_storage(
             client,
@@ -584,6 +632,7 @@ impl SettingsPage {
             session_keyboard,
             on_restart_session,
             StorageProbe::real(),
+            backlight,
         )
     }
 
@@ -597,6 +646,7 @@ impl SettingsPage {
         session_keyboard: Option<String>,
         on_restart_session: Rc<dyn Fn()>,
         storage_probe: StorageProbe,
+        backlight: Rc<dyn Backlight>,
     ) -> Rc<Self> {
         let screen = ui::Screen::new(tr("settings.title"));
         screen.set_hints(&[
@@ -617,6 +667,8 @@ impl SettingsPage {
 
         let state = SettingsState {
             session_keyboard,
+            has_backlight: backlight.available(),
+            hardware_brightness: clamp_percent(backlight.percent()),
             ..SettingsState::default()
         };
 
@@ -631,6 +683,7 @@ impl SettingsPage {
             initial_select: Cell::new(initial_select),
             settings,
             root,
+            backlight,
             storage_probe,
             storage_in_flight: Cell::new(false),
             storage_again: Cell::new(false),
@@ -827,32 +880,79 @@ impl SettingsPage {
     /// Show the Settings screen with `row` selected. The command palette uses
     /// it for "Theme…" and "Install update".
     pub fn open_row(self: &Rc<Self>, row: SettingRow) {
-        {
+        let index = {
             let settings = self.settings.borrow();
-            let update_ready = self.state.borrow().update.has_top_row();
-            if let Some(index) = rows(&settings, update_ready)
+            let state = self.state.borrow();
+            let update_ready = state.update.has_top_row();
+            rows(&settings, update_ready, state.has_backlight)
                 .iter()
                 .position(|item| *item == row)
-            {
-                self.state.borrow_mut().select(&settings, index);
-            }
+        };
+        if let Some(index) = index {
+            let settings = self.settings.borrow();
+            self.state.borrow_mut().select(&settings, index);
         }
         self.nav.show("settings");
         self.refresh();
         self.screen.focus_page();
     }
 
+    /// True when the device has a backlight, so the hardware keys act.
+    pub(crate) fn brightness_available(&self) -> bool {
+        self.backlight.available()
+    }
+
+    /// Step brightness from a hardware key (issue #115, D7): works on every
+    /// screen, persists with the coalesced settings writer, and refreshes the
+    /// open Settings screen so its Brightness row follows live.
+    pub(crate) fn step_brightness(self: &Rc<Self>, delta: i32) {
+        if !self.backlight.available() {
+            return;
+        }
+        let current = clamp_percent(
+            self.settings
+                .borrow()
+                .brightness
+                .unwrap_or_else(|| self.backlight.percent()),
+        );
+        let next = step_percent(current, delta);
+        if next == current {
+            return;
+        }
+        {
+            let mut settings = self.settings.borrow_mut();
+            settings.brightness = Some(next);
+            if let Err(error) = settings.save_later(&self.root) {
+                eprintln!("carrel: could not save settings: {error}");
+            }
+        }
+        self.backlight.set_percent(next);
+        if self.widget.is_mapped() {
+            self.refresh();
+        }
+    }
+
     fn change(self: &Rc<Self>, delta: i32) {
+        let row = {
+            let settings = self.settings.borrow();
+            self.state.borrow().row(&settings)
+        };
         let changed = {
             let mut settings = self.settings.borrow_mut();
             self.state.borrow_mut().change(&mut settings, delta)
         };
         if changed {
-            i18n::set_language(&self.settings.borrow().language);
+            if row == SettingRow::Brightness {
+                if let Some(percent) = self.settings.borrow().brightness {
+                    self.backlight.set_percent(percent);
+                }
+            } else {
+                i18n::set_language(&self.settings.borrow().language);
+                (self.on_change)();
+            }
             if let Err(error) = self.settings.borrow().save_later(&self.root) {
                 eprintln!("carrel: could not save settings: {error}");
             }
-            (self.on_change)();
         }
         self.refresh();
     }
@@ -938,6 +1038,10 @@ impl SettingsPage {
         // Render from the cached reading. A real statvfs reads on its worker
         // thread via probe_storage, never on every Up/Down/Left/Right key.
         self.update_status_line();
+        // With no saved value yet, cache the hardware level for display only;
+        // `settings.brightness` stays None so unrelated changes never persist
+        // a brightness the writer did not set.
+        self.state.borrow_mut().hardware_brightness = clamp_percent(self.backlight.percent());
         while let Some(child) = self.list.first_child() {
             self.list.remove(&child);
         }
@@ -948,11 +1052,15 @@ impl SettingsPage {
             let mut state = self.state.borrow_mut();
             // A row that disappeared (the day and night slots after leaving
             // Automatic) must not leave the cursor past the last one.
-            let count = rows(&settings, state.update.has_top_row()).len();
+            let count = rows(&settings, state.update.has_top_row(), state.has_backlight).len();
             state.selected = state.selected.min(count.saturating_sub(1));
             let top_update = state.update.has_top_row();
+            let has_backlight = state.has_backlight;
             let mut row_index = 0;
-            for (list_index, item) in items(&settings, top_update).iter().enumerate() {
+            for (list_index, item) in items(&settings, top_update, has_backlight)
+                .iter()
+                .enumerate()
+            {
                 match item {
                     SettingsItem::Group(name) => {
                         self.list.append(&group_row(tr(name)));
@@ -1109,6 +1217,7 @@ fn setting_name(row: SettingRow) -> &'static str {
         SettingRow::Language => tr("setting.language"),
         SettingRow::TimeZone => tr("setting.time_zone"),
         SettingRow::Storage => tr("setting.storage"),
+        SettingRow::Brightness => tr("setting.brightness"),
         SettingRow::Update => tr("setting.update"),
         SettingRow::About => tr("setting.about"),
     }
@@ -1120,7 +1229,7 @@ mod tests {
     use crate::settings::{GoalDisplay, Theme, ThemeChoice};
 
     fn select(state: &mut SettingsState, settings: &Settings, row: SettingRow) {
-        let index = rows(settings, state.update.has_top_row())
+        let index = rows(settings, state.update.has_top_row(), state.has_backlight)
             .iter()
             .position(|item| *item == row)
             .expect("row is on screen");
@@ -1130,7 +1239,7 @@ mod tests {
     #[test]
     fn every_setting_from_the_spec_has_one_row_in_its_group() {
         let settings = Settings::default();
-        let names: Vec<&str> = rows(&settings, false)
+        let names: Vec<&str> = rows(&settings, false, false)
             .iter()
             .map(|row| setting_name(*row))
             .collect();
@@ -1166,7 +1275,7 @@ mod tests {
             theme: ThemeChoice::Sepia,
             ..Settings::default()
         };
-        let names: Vec<&str> = rows(&fixed, false)
+        let names: Vec<&str> = rows(&fixed, false, false)
             .iter()
             .map(|row| setting_name(*row))
             .collect();
@@ -1178,7 +1287,7 @@ mod tests {
     #[test]
     fn the_groups_come_in_the_order_the_screen_shows_them() {
         let settings = Settings::default();
-        let labels: Vec<&str> = items(&settings, false)
+        let labels: Vec<&str> = items(&settings, false, false)
             .into_iter()
             .filter_map(|item| match item {
                 SettingsItem::Group(name) => Some(name),
@@ -1188,7 +1297,7 @@ mod tests {
         assert_eq!(labels, GROUPS);
 
         // Look ends with the sample, so a font or size change is seen at once.
-        let items = items(&settings, false);
+        let items = items(&settings, false, false);
         let sample = items
             .iter()
             .position(|item| *item == SettingsItem::Sample)
@@ -1201,7 +1310,7 @@ mod tests {
     fn moving_skips_group_labels_and_the_sample() {
         let settings = Settings::default();
         let mut state = SettingsState::default();
-        let count = rows(&settings, false).len();
+        let count = rows(&settings, false, false).len();
         let mut seen = Vec::new();
         for _ in 0..count {
             seen.push(state.row(&settings));
@@ -1215,7 +1324,7 @@ mod tests {
         for index in 0..count {
             state.select(&settings, index);
             let selected = state.row(&settings);
-            assert!(rows(&settings, false).contains(&selected));
+            assert!(rows(&settings, false, false).contains(&selected));
         }
     }
 
@@ -1250,7 +1359,7 @@ mod tests {
     fn every_row_has_one_plain_hint_and_the_typewriter_one_is_the_issues() {
         let settings = Settings::default();
         let mut state = SettingsState::default();
-        for index in 0..rows(&settings, false).len() {
+        for index in 0..rows(&settings, false, false).len() {
             state.select(&settings, index);
             let hint = state.hint_for(&settings);
             assert!(!hint.is_empty(), "{:?} has no hint", state.row(&settings));
@@ -1320,7 +1429,7 @@ mod tests {
     fn the_day_and_night_rows_appear_only_while_automatic_is_chosen() {
         let mut settings = Settings::default();
         let mut state = SettingsState::default();
-        assert_eq!(rows(&settings, false).len(), 21);
+        assert_eq!(rows(&settings, false, false).len(), 21);
         state.move_by(&settings, 1);
         assert_eq!(state.row(&settings), SettingRow::DayTheme);
         state.move_by(&settings, 1);
@@ -1331,7 +1440,7 @@ mod tests {
         select(&mut state, &settings, SettingRow::Theme);
         state.change(&mut settings, 1);
         assert_eq!(settings.theme, ThemeChoice::Light);
-        assert_eq!(rows(&settings, false).len(), 19);
+        assert_eq!(rows(&settings, false, false).len(), 19);
         state.move_by(&settings, 1);
         assert_eq!(state.row(&settings), SettingRow::Font);
     }
@@ -1446,7 +1555,7 @@ mod tests {
 
         // Up to date: the row is the last of Device.
         state.set_update(UpdateState::from_wire("none"));
-        let list = rows(&settings, state.update.has_top_row());
+        let list = rows(&settings, state.update.has_top_row(), false);
         assert_eq!(list.first(), Some(&SettingRow::Theme));
         assert_eq!(list.last(), Some(&SettingRow::About));
         assert_eq!(state.row(&settings), SettingRow::Theme);
@@ -1454,7 +1563,7 @@ mod tests {
 
         // Ready: one clear row at the top, and no second Update at the bottom.
         state.set_update(UpdateState::from_wire("ready:0.2.0"));
-        let list = rows(&settings, state.update.has_top_row());
+        let list = rows(&settings, state.update.has_top_row(), false);
         assert_eq!(list.first(), Some(&SettingRow::Update));
         assert_eq!(
             list.iter()
@@ -1515,7 +1624,7 @@ mod tests {
         let settings = Settings::default();
         let mut state = SettingsState::default();
         state.set_update(UpdateState::from_wire("none"));
-        for index in 0..rows(&settings, false).len() {
+        for index in 0..rows(&settings, false, false).len() {
             state.select(&settings, index);
             let row = state.row(&settings);
             let opens = matches!(
@@ -1542,7 +1651,7 @@ mod tests {
         let settings = Settings::default();
         let mut state = SettingsState::default();
         state.set_update(UpdateState::from_wire("none"));
-        for index in 0..rows(&settings, false).len() {
+        for index in 0..rows(&settings, false, false).len() {
             state.select(&settings, index);
             let row = state.row(&settings);
             let editable = !matches!(
@@ -1624,6 +1733,167 @@ mod tests {
         );
         assert!(state.hint_for(&settings).contains("not enough free space"));
         assert!(!state.hint_for(&settings).contains('!'));
+    }
+
+    #[test]
+    fn brightness_row_appears_only_with_a_backlight_at_the_top_of_device() {
+        let settings = Settings::default();
+        let without = rows(&settings, false, false);
+        assert_eq!(without.len(), 21);
+        assert!(!without.contains(&SettingRow::Brightness));
+        assert_eq!(
+            without
+                .iter()
+                .filter(|row| **row == SettingRow::Keyboard)
+                .count(),
+            1
+        );
+        assert_eq!(without[15], SettingRow::Keyboard);
+
+        let with = rows(&settings, false, true);
+        assert_eq!(with.len(), 22);
+        assert!(with.contains(&SettingRow::Brightness));
+        let screen = items(&settings, false, true);
+        let device = screen
+            .iter()
+            .position(|item| *item == SettingsItem::Group("group.device"))
+            .expect("Device group");
+        assert_eq!(
+            screen[device + 1],
+            SettingsItem::Row(SettingRow::Brightness)
+        );
+        assert_eq!(screen[device + 2], SettingsItem::Row(SettingRow::Keyboard));
+        assert_eq!(
+            &with[with
+                .iter()
+                .position(|row| *row == SettingRow::Brightness)
+                .unwrap()
+                + 1],
+            &SettingRow::Keyboard
+        );
+
+        // A fixed theme has no day or night slot in either case.
+        let fixed = Settings {
+            theme: ThemeChoice::Sepia,
+            ..Settings::default()
+        };
+        assert_eq!(rows(&fixed, false, false).len(), 19);
+        assert_eq!(rows(&fixed, false, true).len(), 20);
+        assert!(!rows(&fixed, false, false).contains(&SettingRow::Brightness));
+
+        // With an update ready the top row is Update, and Device still begins
+        // with Brightness when a backlight exists.
+        let ready = items(&settings, true, true);
+        assert_eq!(ready.first(), Some(&SettingsItem::Row(SettingRow::Update)));
+        assert_eq!(ready[1], SettingsItem::Group("group.look"));
+        assert_eq!(rows(&settings, true, true).len(), 22);
+    }
+
+    #[test]
+    fn brightness_value_steps_in_five_percent_clamps_and_has_its_own_hint() {
+        let mut settings = Settings {
+            brightness: Some(60),
+            ..Settings::default()
+        };
+        let mut state = SettingsState {
+            has_backlight: true,
+            ..SettingsState::default()
+        };
+        select(&mut state, &settings, SettingRow::Brightness);
+        assert_eq!(state.value(SettingRow::Brightness, &settings), "60%");
+        assert_eq!(
+            state.hint_for(&settings),
+            "Screen light. Your brightness keys change this from any screen."
+        );
+        assert_eq!(state.activate(&settings), SettingsEffect::None);
+        assert!(!state.change(&mut settings, 0));
+
+        assert!(state.change(&mut settings, 1));
+        assert_eq!(settings.brightness, Some(65));
+        assert_eq!(state.value(SettingRow::Brightness, &settings), "65%");
+        assert!(state.change(&mut settings, -1));
+        assert_eq!(settings.brightness, Some(60));
+
+        // Down to the 5 % floor and up to 100 %, never 0 and never wrapped.
+        for _ in 0..30 {
+            state.change(&mut settings, -1);
+        }
+        assert_eq!(settings.brightness, Some(5));
+        assert!(!state.change(&mut settings, -1));
+        assert_eq!(settings.brightness, Some(5));
+        for _ in 0..30 {
+            state.change(&mut settings, 1);
+        }
+        assert_eq!(settings.brightness, Some(100));
+        assert!(!state.change(&mut settings, 1));
+        assert_eq!(settings.brightness, Some(100));
+
+        assert_eq!(
+            hints_for(&state, &settings),
+            vec![
+                ("← →", "hint.change"),
+                ("↑ ↓", "hint.move"),
+                ("Esc", "hint.back"),
+            ]
+        );
+        assert!(!hints_for(&state, &settings)
+            .iter()
+            .any(|(key, _)| *key == "Enter"));
+    }
+
+    #[test]
+    fn brightness_none_uses_cached_hardware_level_without_persisting_unchanged() {
+        let mut settings = Settings::default();
+        let mut state = SettingsState {
+            has_backlight: true,
+            hardware_brightness: 40,
+            ..SettingsState::default()
+        };
+        select(&mut state, &settings, SettingRow::Brightness);
+        assert_eq!(state.value(SettingRow::Brightness, &settings), "40%");
+        assert!(state.change(&mut settings, -1));
+        assert_eq!(settings.brightness, Some(35));
+        assert_eq!(state.value(SettingRow::Brightness, &settings), "35%");
+
+        // At the top with nothing saved, Right changes nothing and does not
+        // persist Some(100).
+        let mut settings = Settings::default();
+        let mut state = SettingsState {
+            has_backlight: true,
+            hardware_brightness: 100,
+            ..SettingsState::default()
+        };
+        select(&mut state, &settings, SettingRow::Brightness);
+        assert_eq!(state.value(SettingRow::Brightness, &settings), "100%");
+        assert!(!state.change(&mut settings, 1));
+        assert_eq!(settings.brightness, None);
+    }
+
+    #[test]
+    fn brightness_clamps_out_of_range_in_memory_values() {
+        let mut low = Settings {
+            brightness: Some(0),
+            ..Settings::default()
+        };
+        let mut state = SettingsState {
+            has_backlight: true,
+            ..SettingsState::default()
+        };
+        select(&mut state, &low, SettingRow::Brightness);
+        assert_eq!(state.value(SettingRow::Brightness, &low), "5%");
+        assert!(!state.change(&mut low, -1));
+        assert!(state.change(&mut low, 1));
+        assert_eq!(low.brightness, Some(10));
+
+        let mut high = Settings {
+            brightness: Some(105),
+            ..Settings::default()
+        };
+        select(&mut state, &high, SettingRow::Brightness);
+        assert_eq!(state.value(SettingRow::Brightness, &high), "100%");
+        assert!(!state.change(&mut high, 1));
+        assert!(state.change(&mut high, -1));
+        assert_eq!(high.brightness, Some(95));
     }
 
     #[test]

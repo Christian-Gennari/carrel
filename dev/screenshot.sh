@@ -176,6 +176,7 @@ shoot() {
         CARREL_WINDOW_SIZE="$size" \
         CARREL_SHOT_STORAGE_FREE_BYTES="${CARREL_SHOT_STORAGE_FREE_BYTES:-13314398208}" \
         CARREL_SHOT_STORAGE_TOTAL_BYTES="${CARREL_SHOT_STORAGE_TOTAL_BYTES:-68719476736}" \
+        CARREL_SHOT_BRIGHTNESS_PERCENT="${CARREL_SHOT_BRIGHTNESS_PERCENT:-none}" \
         "$@" ./target/release/carrel-shell \
         >"$shots/logs/app-$size-$name.log" 2>&1 &
     app_pid=$!
@@ -484,6 +485,12 @@ EOF
     CARREL_FAKE_UPDATE=none CARREL_SETTINGS_SELECT=16 CARREL_SHOT_STORAGE_FREE_BYTES=471859200 \
         CARREL_SHOT_STORAGE_TOTAL_BYTES=34359738368 \
         shoot settings-storage-low-$theme_b "$theme_b" true true settings ""
+    # Brightness (issue #115): Device > Brightness with a fake 60 % backlight.
+    # With a fixed theme and no ready-update row, Brightness is row 13.
+    CARREL_SHOT_BRIGHTNESS_PERCENT=60 CARREL_FAKE_UPDATE=none CARREL_SETTINGS_SELECT=13 \
+        shoot settings-brightness-$theme_a "$theme_a" true true settings ""
+    CARREL_SHOT_BRIGHTNESS_PERCENT=60 CARREL_FAKE_UPDATE=none CARREL_SETTINGS_SELECT=13 \
+        shoot settings-brightness-$theme_b "$theme_b" true true settings ""
     # The Look sample follows a font and size change at once: Mono at 24 px.
     CARREL_SHOT_KEYS="Right,Right,Down,Right,Right,Right,Right,Right" \
         CARREL_SETTINGS_SELECT=2 shoot settings-look-mono-large-$theme_a "$theme_a" true true settings ""

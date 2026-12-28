@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 
+use crate::backlight::{apply_startup_brightness, Backlight, FakeBacklight};
 use crate::battery::SharedBattery;
 use crate::daemon::{Client, DaemonEvent, Drive, FakeDaemon};
 use crate::editor::{place_block, EditorPage};
@@ -104,6 +105,12 @@ fn gtk_scenarios() {
     a_full_disk_auto_rename_restores_the_untitled_path();
     renaming_to_a_broken_path_reports_both_errors_and_sets_not_saved();
     keep_theirs_failure_reopens_the_closed_document();
+    brightness_row_is_absent_without_a_backlight();
+    brightness_row_and_hardware_keys_work_with_a_backlight();
+    brightness_keys_work_over_overlays_dialogs_and_first_run();
+    brightness_startup_restores_saved_clamps_zero_and_keeps_hardware_level();
+    brightness_auto_detected_level_is_not_persisted_by_unrelated_changes();
+    brightness_keys_at_limits_are_noops_and_modifiers_still_step();
 }
 
 /// What GtkTextView does with each key its input method commits
@@ -2864,6 +2871,7 @@ struct TestShell {
     storage_probes: Rc<Cell<usize>>,
     daemon: Arc<FakeDaemon>,
     session_restarts: Rc<std::cell::Cell<usize>>,
+    fake_backlight: FakeBacklight,
     sequence: RefCell<Vec<String>>,
     // Dropped last: the writing folder outlives the pages that use it.
     _temp: tempfile::TempDir,
@@ -2871,8 +2879,30 @@ struct TestShell {
 
 impl TestShell {
     /// A window with every screen, wired like `app::run`, on a fresh writing
-    /// folder. `open` is the document the editor starts on.
+    /// folder. `open` is the document the editor starts on. No backlight, as
+    /// on QEMU and desktops.
     fn new(files: &[(&str, &str)], open: &str) -> Self {
+        Self::with_backlight(files, open, FakeBacklight::absent())
+    }
+
+    fn with_backlight(files: &[(&str, &str)], open: &str, backlight: FakeBacklight) -> Self {
+        Self::with_backlight_and_settings(
+            files,
+            open,
+            backlight,
+            Settings {
+                first_run_complete: true,
+                ..Settings::default()
+            },
+        )
+    }
+
+    fn with_backlight_and_settings(
+        files: &[(&str, &str)],
+        open: &str,
+        backlight: FakeBacklight,
+        mut initial_settings: Settings,
+    ) -> Self {
         let temp = tempfile::tempdir().expect("temp dir");
         let root = temp.path().to_path_buf();
         for (relative, text) in files {
@@ -2883,10 +2913,9 @@ impl TestShell {
             std::fs::write(path, text).expect("fixture file");
         }
         let store = Store::open(&root).expect("store");
-        let settings = Rc::new(RefCell::new(Settings {
-            first_run_complete: true,
-            ..Settings::default()
-        }));
+        let backlight_trait: Rc<dyn Backlight> = Rc::new(backlight.clone());
+        apply_startup_brightness(&mut initial_settings, backlight_trait.as_ref());
+        let settings = Rc::new(RefCell::new(initial_settings));
         let provider = gtk::CssProvider::new();
         if let Some(display) = gdk::Display::default() {
             gtk::style_context_add_provider_for_display(
@@ -2987,6 +3016,7 @@ impl TestShell {
             session_keyboard.clone(),
             Rc::clone(&restart_session),
             storage_probe,
+            Rc::clone(&backlight_trait),
         );
         let export = ExportPage::new(
             client.clone(),
@@ -3112,6 +3142,7 @@ impl TestShell {
             storage_probes,
             daemon,
             session_restarts,
+            fake_backlight: backlight,
             sequence: RefCell::new(Vec::new()),
             _temp: temp,
         }
@@ -4591,6 +4622,413 @@ fn modal_dialogs_block_global_shortcuts_and_ctrl_o_works_from_other_screens() {
     shell.press("Esc", gdk::Key::Escape, gdk::ModifierType::empty());
     assert!(!has_dialog_button("Delete"));
     assert_eq!(shell.visible(), "files");
+}
+
+/// Issue #115: on QEMU and desktops without a backlight there is no dead
+/// Brightness row, and the hardware brightness keys are a quiet no-op that
+/// lets the key through.
+fn brightness_row_is_absent_without_a_backlight() {
+    let none = gdk::ModifierType::empty();
+    let shell = TestShell::new(&[("Alpha.md", "# Alpha\n")], "Alpha.md");
+    shell.daemon.set_update("none");
+    assert_eq!(
+        shell.keys.handle(gdk::Key::MonBrightnessUp, none),
+        glib::Propagation::Proceed
+    );
+    assert_eq!(
+        shell.keys.handle(gdk::Key::MonBrightnessDown, none),
+        glib::Propagation::Proceed
+    );
+    assert_eq!(shell.settings.borrow().brightness, None);
+    assert!(shell.fake_backlight.writes().is_empty());
+
+    shell.press("Ctrl+,", gdk::Key::comma, gdk::ModifierType::CONTROL_MASK);
+    settle();
+    assert_eq!(shell.visible(), "settings");
+    assert!(!shell.has_label("Brightness"));
+    assert_eq!(
+        text_on_screen(shell.window.upcast_ref(), "Brightness"),
+        0,
+        "no Brightness row without a backlight"
+    );
+    assert!(
+        shell.has_label("Keyboard layout"),
+        "Device still starts at Keyboard layout"
+    );
+}
+
+/// Issue #115: with a backlight, Settings > Device starts with Brightness,
+/// Left/Right steps and persists it, clamps at 5 % and 100 %, Enter does
+/// nothing, and the hardware keys work from every screen.
+fn brightness_row_and_hardware_keys_work_with_a_backlight() {
+    let none = gdk::ModifierType::empty();
+    let shell = TestShell::with_backlight(
+        &[("Alpha.md", "# Alpha\n")],
+        "Alpha.md",
+        FakeBacklight::new(60, 1000),
+    );
+    shell.daemon.set_update("none");
+    shell.settings_page.open_row(SettingRow::Brightness);
+    settle();
+    assert_eq!(shell.visible(), "settings");
+    assert!(shell.has_label("Brightness"));
+    assert!(shell.has_label("60%"));
+    assert!(shell.has_label("Screen light. Your brightness keys change this from any screen."));
+    assert!(shell.has_label("Change"));
+    assert!(shell.has_label("Move"));
+    assert!(shell.has_label("Back"));
+
+    shell.press("Left", gdk::Key::Left, none);
+    settle();
+    assert_eq!(shell.settings.borrow().brightness, Some(55));
+    assert_eq!(Settings::load(&shell.root).brightness, Some(55));
+    assert_eq!(shell.fake_backlight.percent(), 55);
+    assert_eq!(shell.fake_backlight.set_calls(), 1);
+    assert_eq!(shell.fake_backlight.writes().last().copied(), Some(550));
+    assert!(shell.has_label("55%"));
+
+    shell.press("Right", gdk::Key::Right, none);
+    settle();
+    assert_eq!(shell.settings.borrow().brightness, Some(60));
+    assert_eq!(shell.fake_backlight.percent(), 60);
+    assert_eq!(shell.fake_backlight.writes().last().copied(), Some(600));
+    assert!(shell.has_label("60%"));
+
+    // Enter does nothing on a value row.
+    shell.press("Enter", gdk::Key::Return, none);
+    settle();
+    assert_eq!(shell.visible(), "settings");
+    assert_eq!(shell.settings.borrow().brightness, Some(60));
+
+    // Step all the way down to 5 % and up to 100 %, never 0 and never wrapped.
+    for _ in 0..20 {
+        shell.press("Left", gdk::Key::Left, none);
+    }
+    settle();
+    assert_eq!(shell.settings.borrow().brightness, Some(5));
+    assert_eq!(shell.fake_backlight.percent(), 5);
+    assert_eq!(shell.fake_backlight.raw(), 50);
+    assert!(shell.has_label("5%"));
+    assert!(!shell.has_label("0%"));
+    shell.press("Left", gdk::Key::Left, none);
+    assert_eq!(shell.settings.borrow().brightness, Some(5));
+    assert_eq!(shell.fake_backlight.percent(), 5);
+
+    for _ in 0..30 {
+        shell.press("Right", gdk::Key::Right, none);
+    }
+    settle();
+    assert_eq!(shell.settings.borrow().brightness, Some(100));
+    assert_eq!(shell.fake_backlight.percent(), 100);
+    assert_eq!(shell.fake_backlight.raw(), 1000);
+    assert!(shell.has_label("100%"));
+    shell.press("Right", gdk::Key::Right, none);
+    assert_eq!(shell.settings.borrow().brightness, Some(100));
+    assert_eq!(shell.fake_backlight.percent(), 100);
+
+    // Editor: the hardware key changes brightness and never enters the text.
+    shell.press("Esc", gdk::Key::Escape, none);
+    settle();
+    assert_eq!(shell.visible(), "editor");
+    let before = contents(&shell.editor.buffer());
+    shell.press("MonBrightnessDown", gdk::Key::MonBrightnessDown, none);
+    settle();
+    assert_eq!(shell.settings.borrow().brightness, Some(95));
+    assert_eq!(Settings::load(&shell.root).brightness, Some(95));
+    assert_eq!(shell.fake_backlight.percent(), 95);
+    assert_eq!(contents(&shell.editor.buffer()), before);
+
+    // Files: the same key works there and stays on Files.
+    shell.press("Ctrl+O", gdk::Key::o, gdk::ModifierType::CONTROL_MASK);
+    settle();
+    assert_eq!(shell.visible(), "files");
+    shell.press("MonBrightnessUp", gdk::Key::MonBrightnessUp, none);
+    settle();
+    assert_eq!(shell.settings.borrow().brightness, Some(100));
+    assert_eq!(shell.fake_backlight.percent(), 100);
+    assert_eq!(shell.visible(), "files");
+
+    // Settings: the displayed value follows the hardware key live.
+    shell.settings_page.open_row(SettingRow::Brightness);
+    settle();
+    assert!(shell.has_label("100%"));
+    shell.press("MonBrightnessDown", gdk::Key::MonBrightnessDown, none);
+    settle();
+    assert_eq!(shell.settings.borrow().brightness, Some(95));
+    assert_eq!(shell.fake_backlight.percent(), 95);
+    assert_eq!(shell.visible(), "settings");
+    assert!(shell.has_label("95%"));
+    assert!(!shell.has_label("100%"));
+}
+
+/// Issue #115 / D7: brightness keys are handled before overlays, modal
+/// dialogs and first run, so they always act and never leak.
+fn brightness_keys_work_over_overlays_dialogs_and_first_run() {
+    let none = gdk::ModifierType::empty();
+    let shell = TestShell::with_backlight(
+        &[("Alpha.md", "# Alpha\n")],
+        "Alpha.md",
+        FakeBacklight::new(50, 1000),
+    );
+    shell.daemon.set_update("none");
+
+    // Command palette: key changes brightness, palette stays open and its
+    // filter query is untouched.
+    shell.press("Ctrl+K", gdk::Key::k, gdk::ModifierType::CONTROL_MASK);
+    settle();
+    assert!(shell.palette.is_open());
+    let labels_before = shell.palette.labels();
+    shell.press("MonBrightnessUp", gdk::Key::MonBrightnessUp, none);
+    settle();
+    assert_eq!(shell.settings.borrow().brightness, Some(55));
+    assert_eq!(shell.fake_backlight.percent(), 55);
+    assert!(
+        shell.palette.is_open(),
+        "brightness key must not close the palette"
+    );
+    assert_eq!(shell.palette.labels(), labels_before);
+    shell.press("Esc", gdk::Key::Escape, none);
+    settle();
+    assert!(!shell.palette.is_open());
+
+    // Key sheet: also keeps its state while brightness changes.
+    shell.press("Ctrl+/", gdk::Key::slash, gdk::ModifierType::CONTROL_MASK);
+    settle();
+    assert!(shell.key_sheet.is_open());
+    shell.press("MonBrightnessDown", gdk::Key::MonBrightnessDown, none);
+    settle();
+    assert_eq!(shell.settings.borrow().brightness, Some(50));
+    assert_eq!(shell.fake_backlight.percent(), 50);
+    assert!(shell.key_sheet.is_open());
+    shell.press("Esc", gdk::Key::Escape, none);
+    settle();
+    assert!(!shell.key_sheet.is_open());
+
+    // Modal confirmation dialog on Files: key still works and the dialog
+    // stays open.
+    shell.press("Ctrl+O", gdk::Key::o, gdk::ModifierType::CONTROL_MASK);
+    settle();
+    assert_eq!(shell.visible(), "files");
+    shell.press("Delete", gdk::Key::Delete, none);
+    wait_for_dialog_button("Delete");
+    shell.press("MonBrightnessUp", gdk::Key::MonBrightnessUp, none);
+    settle();
+    assert_eq!(shell.settings.borrow().brightness, Some(55));
+    assert_eq!(shell.fake_backlight.percent(), 55);
+    assert_eq!(shell.visible(), "files");
+    assert!(has_dialog_button("Delete"), "the dialog stays open");
+    shell.press("Esc", gdk::Key::Escape, none);
+    assert!(!has_dialog_button("Delete"));
+
+    // First run: the closed flow still lets brightness keys through.
+    let first_run = TestShell::with_backlight_and_settings(
+        &[("Alpha.md", "# Alpha\n")],
+        "Alpha.md",
+        FakeBacklight::new(50, 1000),
+        Settings {
+            first_run_complete: false,
+            ..Settings::default()
+        },
+    );
+    first_run.first_run.start();
+    first_run.nav.show("first_run");
+    settle();
+    assert_eq!(first_run.visible(), "first_run");
+    first_run.press("MonBrightnessUp", gdk::Key::MonBrightnessUp, none);
+    settle();
+    assert_eq!(first_run.settings.borrow().brightness, Some(55));
+    assert_eq!(first_run.fake_backlight.percent(), 55);
+    assert_eq!(first_run.visible(), "first_run");
+}
+
+/// Issue #115: startup restores saved brightness (clamping 0 to 5 %), while
+/// an unset setting keeps the existing hardware level instead of forcing
+/// 100 % brightness.
+fn brightness_startup_restores_saved_clamps_zero_and_keeps_hardware_level() {
+    // Saved level restored and applied.
+    let saved = TestShell::with_backlight_and_settings(
+        &[("Alpha.md", "# Alpha\n")],
+        "Alpha.md",
+        FakeBacklight::new(30, 1000),
+        Settings {
+            first_run_complete: true,
+            brightness: Some(60),
+            ..Settings::default()
+        },
+    );
+    assert_eq!(saved.settings.borrow().brightness, Some(60));
+    assert_eq!(saved.fake_backlight.percent(), 60);
+    assert_eq!(saved.fake_backlight.writes(), vec![600]);
+
+    // A hand-edited 0 cannot black out the screen.
+    let zero = TestShell::with_backlight_and_settings(
+        &[("Alpha.md", "# Alpha\n")],
+        "Alpha.md",
+        FakeBacklight::new(30, 1000),
+        Settings {
+            first_run_complete: true,
+            brightness: Some(0),
+            ..Settings::default()
+        },
+    );
+    assert_eq!(zero.settings.borrow().brightness, Some(5));
+    assert_eq!(zero.fake_backlight.percent(), 5);
+    assert_eq!(zero.fake_backlight.writes(), vec![50]);
+
+    // Nothing saved: the hardware level (40 %) stays; no write, no 100 %.
+    let kept = TestShell::with_backlight_and_settings(
+        &[("Alpha.md", "# Alpha\n")],
+        "Alpha.md",
+        FakeBacklight::new(40, 1000),
+        Settings {
+            first_run_complete: true,
+            ..Settings::default()
+        },
+    );
+    assert_eq!(kept.settings.borrow().brightness, None);
+    assert_eq!(kept.fake_backlight.percent(), 40);
+    assert_eq!(kept.fake_backlight.set_calls(), 0);
+    assert!(kept.fake_backlight.writes().is_empty());
+    kept.daemon.set_update("none");
+    kept.settings_page.open_row(SettingRow::Brightness);
+    settle();
+    assert!(kept.has_label("40%"), "the row shows the hardware level");
+    assert_eq!(kept.fake_backlight.set_calls(), 0);
+    assert_eq!(Settings::load(&kept.root).brightness, None);
+
+    // Hardware raw 0 with nothing saved is lifted to the 5 % floor.
+    let dark = TestShell::with_backlight_and_settings(
+        &[("Alpha.md", "# Alpha\n")],
+        "Alpha.md",
+        FakeBacklight::from_raw(0, 1000),
+        Settings {
+            first_run_complete: true,
+            ..Settings::default()
+        },
+    );
+    assert_eq!(dark.fake_backlight.percent(), 5);
+    assert_eq!(dark.fake_backlight.writes(), vec![50]);
+    assert_eq!(dark.settings.borrow().brightness, None);
+}
+
+/// Issue #115: showing the hardware level in Settings while brightness is
+/// unset must never make an unrelated change persist a brightness value.
+fn brightness_auto_detected_level_is_not_persisted_by_unrelated_changes() {
+    let none = gdk::ModifierType::empty();
+    let shell = TestShell::with_backlight(
+        &[("Alpha.md", "# Alpha\n")],
+        "Alpha.md",
+        FakeBacklight::new(40, 1000),
+    );
+    shell.daemon.set_update("none");
+    shell.settings_page.open_row(SettingRow::Brightness);
+    settle();
+    assert!(shell.has_label("40%"));
+    assert_eq!(shell.settings.borrow().brightness, None);
+    assert_eq!(shell.fake_backlight.set_calls(), 0);
+
+    // Change Theme (Automatic -> Light); Settings refreshes and saves.
+    shell.settings_page.open_row(SettingRow::Theme);
+    settle();
+    shell.press("Right", gdk::Key::Right, none);
+    settle();
+    assert_eq!(shell.settings.borrow().theme, ThemeChoice::Light);
+    crate::store::settle().expect("flush settings");
+    let json = std::fs::read_to_string(crate::settings::settings_path(&shell.root))
+        .expect("settings written by the theme change");
+    assert!(
+        !json.contains("brightness"),
+        "an unrelated change must not persist the hardware level: {json}"
+    );
+    assert_eq!(Settings::load(&shell.root).brightness, None);
+    assert!(shell.fake_backlight.writes().is_empty());
+    assert_eq!(shell.fake_backlight.set_calls(), 0);
+}
+
+/// Issue #115: at the 5 % and 100 % limits the hardware keys do nothing: no
+/// D-Bus write, no settings save, no persisted Some(100) from None. A
+/// modifier does not disable the key.
+fn brightness_keys_at_limits_are_noops_and_modifiers_still_step() {
+    let none = gdk::ModifierType::empty();
+
+    // brightness = None at 100 %: Up must not write or persist.
+    let top = TestShell::with_backlight(
+        &[("Alpha.md", "# Alpha\n")],
+        "Alpha.md",
+        FakeBacklight::new(100, 1000),
+    );
+    top.daemon.set_update("none");
+    assert_eq!(top.settings.borrow().brightness, None);
+    assert!(top.fake_backlight.writes().is_empty());
+    top.press("MonBrightnessUp", gdk::Key::MonBrightnessUp, none);
+    settle();
+    assert_eq!(top.fake_backlight.set_calls(), 0);
+    assert!(top.fake_backlight.writes().is_empty());
+    assert_eq!(top.settings.borrow().brightness, None);
+    if let Ok(json) = std::fs::read_to_string(crate::settings::settings_path(&top.root)) {
+        assert!(!json.contains("brightness"), "{json}");
+    }
+    assert_eq!(Settings::load(&top.root).brightness, None);
+
+    // brightness = Some(100) at 100 %: startup applies once, Up adds nothing.
+    let saved = TestShell::with_backlight_and_settings(
+        &[("Alpha.md", "# Alpha\n")],
+        "Alpha.md",
+        FakeBacklight::new(100, 1000),
+        Settings {
+            first_run_complete: true,
+            brightness: Some(100),
+            ..Settings::default()
+        },
+    );
+    saved.daemon.set_update("none");
+    let writes_before = saved.fake_backlight.writes();
+    let calls_before = saved.fake_backlight.set_calls();
+    assert_eq!(calls_before, 1);
+    saved.press("MonBrightnessUp", gdk::Key::MonBrightnessUp, none);
+    settle();
+    assert_eq!(saved.fake_backlight.set_calls(), calls_before);
+    assert_eq!(saved.fake_backlight.writes(), writes_before);
+    assert_eq!(saved.settings.borrow().brightness, Some(100));
+
+    // None at 5 %: Down adds nothing.
+    let bottom = TestShell::with_backlight(
+        &[("Alpha.md", "# Alpha\n")],
+        "Alpha.md",
+        FakeBacklight::new(5, 1000),
+    );
+    bottom.daemon.set_update("none");
+    assert_eq!(bottom.fake_backlight.percent(), 5);
+    bottom.press("MonBrightnessDown", gdk::Key::MonBrightnessDown, none);
+    settle();
+    assert_eq!(bottom.fake_backlight.set_calls(), 0);
+    assert!(bottom.fake_backlight.writes().is_empty());
+    assert_eq!(bottom.settings.borrow().brightness, None);
+
+    // Shift/Ctrl plus a brightness key still steps cleanly.
+    let modified = TestShell::with_backlight(
+        &[("Alpha.md", "# Alpha\n")],
+        "Alpha.md",
+        FakeBacklight::new(40, 1000),
+    );
+    modified.daemon.set_update("none");
+    modified.press(
+        "Shift+MonBrightnessUp",
+        gdk::Key::MonBrightnessUp,
+        gdk::ModifierType::SHIFT_MASK,
+    );
+    settle();
+    assert_eq!(modified.settings.borrow().brightness, Some(45));
+    assert_eq!(modified.fake_backlight.percent(), 45);
+    modified.press(
+        "Ctrl+MonBrightnessDown",
+        gdk::Key::MonBrightnessDown,
+        gdk::ModifierType::CONTROL_MASK,
+    );
+    settle();
+    assert_eq!(modified.settings.borrow().brightness, Some(40));
+    assert_eq!(modified.fake_backlight.percent(), 40);
+    assert_eq!(modified.visible(), "editor");
 }
 
 fn changing_the_language_changes_the_screens_at_once() {

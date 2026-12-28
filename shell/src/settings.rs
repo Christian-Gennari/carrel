@@ -266,6 +266,10 @@ pub struct Settings {
     pub time_zone: String,
     /// Sync once more before shutting down, if a server is paired.
     pub sync_at_shutdown: bool,
+    /// Saved screen brightness percentage (5–100). `None` means the writer
+    /// has not changed it yet, so startup leaves the hardware level alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brightness: Option<u8>,
     /// False until the First run flow reaches the editor.
     pub first_run_complete: bool,
 }
@@ -290,6 +294,7 @@ impl Default for Settings {
             keyboard: "us".to_owned(),
             time_zone: "Local time".to_owned(),
             sync_at_shutdown: false,
+            brightness: None,
             first_run_complete: false,
         }
     }
@@ -346,6 +351,9 @@ impl Settings {
         }
         if self.time_zone.is_empty() {
             self.time_zone = "Local time".to_owned();
+        }
+        if let Some(brightness) = self.brightness {
+            self.brightness = Some(crate::backlight::clamp_percent(brightness));
         }
     }
 

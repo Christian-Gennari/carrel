@@ -114,6 +114,26 @@ impl Keys {
         keycode: u32,
         state: gdk::ModifierType,
     ) -> glib::Propagation {
+        // Brightness keys work on every screen and over every overlay, modal
+        // dialog and first run (issue #115, D7). Without a backlight they are
+        // a quiet no-op; otherwise they never leak into an editor, entry or
+        // palette query.
+        if matches!(
+            keyval,
+            gdk::Key::MonBrightnessUp | gdk::Key::MonBrightnessDown
+        ) {
+            if !self.settings_page.brightness_available() {
+                return glib::Propagation::Proceed;
+            }
+            let delta = if keyval == gdk::Key::MonBrightnessUp {
+                1
+            } else {
+                -1
+            };
+            self.settings_page.step_brightness(delta);
+            return glib::Propagation::Stop;
+        }
+
         let visible = self.visible();
         let control = state.contains(gdk::ModifierType::CONTROL_MASK);
         let shift = state.contains(gdk::ModifierType::SHIFT_MASK);

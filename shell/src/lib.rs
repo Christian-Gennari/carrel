@@ -5,6 +5,7 @@
 //! library crate.
 
 pub mod app;
+pub mod backlight;
 pub mod battery;
 pub mod daemon;
 pub mod editor;

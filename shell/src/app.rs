@@ -11,6 +11,7 @@ use std::sync::Arc;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 
+use crate::backlight::{apply_startup_brightness, real_backlight, Backlight};
 use crate::battery::{Battery, SharedBattery};
 use crate::daemon::{
     Backend, Client, DaemonClient, DaemonEvent, FakeDaemon, ZbusDaemon, SHUTDOWN_SYNC_MESSAGE,
@@ -49,6 +50,8 @@ pub fn run(application: &gtk::Application) {
     };
 
     let settings = Rc::new(RefCell::new(Settings::load(&root)));
+    let backlight: Rc<dyn Backlight> = real_backlight();
+    apply_startup_brightness(&mut settings.borrow_mut(), backlight.as_ref());
     i18n::set_language(&settings.borrow().language);
     let provider = gtk::CssProvider::new();
     if let Some(display) = gdk::Display::default() {
@@ -199,6 +202,7 @@ pub fn run(application: &gtk::Application) {
         Rc::clone(&restyle),
         session_keyboard.clone(),
         Rc::clone(&restart_session),
+        Rc::clone(&backlight),
     );
     let export = ExportPage::new(
         client.clone(),
