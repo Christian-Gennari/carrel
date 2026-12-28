@@ -5400,7 +5400,7 @@ fn idle_dimmed_settings_brightness_step_starts_from_restored_level() {
     settle();
     assert_eq!(shell.visible(), "settings");
     shell.emit_battery(55, false, true);
-    shell.set_idle_config(60, 5_000);
+    shell.set_idle_config(1_000, 5_000);
     pump(|| shell.editor.idle.phase() == IdlePhase::Dimmed);
     assert_eq!(shell.fake_backlight.percent(), 15);
     // A storage probe or update refresh can call refresh() while dimmed.
