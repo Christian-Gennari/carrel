@@ -185,6 +185,11 @@ pub fn decode(bytes: &[u8]) -> Decoded {
 pub struct Journal {
     path: PathBuf,
     file: File,
+    /// A torn tail could not be rolled back; refuse further appends until the
+    /// journal is cleared by a full atomic snapshot.
+    poisoned: bool,
+    #[cfg(test)]
+    fail_rollback: bool,
 }
 
 impl Journal {
@@ -213,6 +218,9 @@ impl Journal {
             Self {
                 path: path.to_path_buf(),
                 file,
+                poisoned: false,
+                #[cfg(test)]
+                fail_rollback: false,
             },
             decoded,
         ))
@@ -231,6 +239,11 @@ impl Journal {
     /// Append records with one `write`. On failure the journal is cut back to
     /// what it held before, so a retry never follows a torn record.
     pub fn append_all(&mut self, records: &[Record]) -> io::Result<()> {
+        if self.poisoned {
+            return Err(io::Error::other(
+                "journal has an unrepaired torn tail; save the document first",
+            ));
+        }
         let mut bytes = Vec::new();
         for record in records {
             bytes.extend_from_slice(&encode(record)?);
@@ -248,7 +261,7 @@ impl Journal {
                         Ok(()) => Err(super::fsutil::enospc_error()),
                         Err(error) => Err(error),
                     };
-                    let _ = self.file.set_len(before);
+                    self.rollback(before);
                     return result;
                 }
                 WriteFault::SyncEnospc => {}
@@ -258,9 +271,33 @@ impl Journal {
         if result.is_err() {
             // Cut back to the last good record so a retry never follows a torn
             // one and a full disk never corrupts the existing journal.
-            let _ = self.file.set_len(before);
+            self.rollback(before);
         }
         result
+    }
+
+    /// Cut a failed append back to the last valid record. If that fails, mark
+    /// the journal poisoned so new records are never appended past a torn one.
+    fn rollback(&mut self, before: u64) {
+        #[cfg(test)]
+        if self.fail_rollback {
+            self.fail_rollback = false;
+            self.poisoned = true;
+            return;
+        }
+        if self.file.set_len(before).is_err() {
+            self.poisoned = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_rollback(&mut self) {
+        self.fail_rollback = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.poisoned
     }
 
     /// The journal file was renamed; the open descriptor followed it.
@@ -284,6 +321,9 @@ impl Journal {
         slow_disk(&self.path);
         self.file.set_len(len)?;
         self.file.seek(SeekFrom::Start(len))?;
+        if len == 0 {
+            self.poisoned = false;
+        }
         Ok(())
     }
 
@@ -291,7 +331,9 @@ impl Journal {
     pub fn clear(&mut self) -> io::Result<()> {
         self.file.set_len(0)?;
         self.file.seek(SeekFrom::Start(0))?;
-        self.file.sync_data()
+        self.file.sync_data()?;
+        self.poisoned = false;
+        Ok(())
     }
 
     pub fn len(&self) -> io::Result<u64> {
@@ -411,6 +453,36 @@ mod tests {
         let (_, decoded) = Journal::open(&path).unwrap();
         assert_eq!(decoded.records.len(), 2);
         assert_eq!(decoded.records[1].text, " world");
+    }
+
+    #[test]
+    fn a_failed_rollback_poisons_the_journal_until_cleared() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("doc.log");
+        let (mut journal, _) = Journal::open(&path).unwrap();
+        journal.append(&Record::edit(1, 0, 0, 0, "hello")).unwrap();
+        journal.sync_data().unwrap();
+
+        let fault = super::super::fsutil::enospc_after(dir.path(), 3);
+        journal.fail_next_rollback();
+        assert!(journal.append(&Record::edit(2, 1, 5, 0, " world")).is_err());
+        assert!(journal.is_poisoned());
+        drop(fault);
+
+        // New valid records must not be appended past the torn tail.
+        let error = journal
+            .append(&Record::edit(3, 2, 11, 0, " again"))
+            .unwrap_err();
+        assert!(error.to_string().contains("torn tail"), "{error}");
+
+        // A full atomic save clears the journal and repairs it.
+        journal.truncate_to(0).unwrap();
+        assert!(!journal.is_poisoned());
+        journal.append(&Record::edit(4, 3, 0, 0, "fresh")).unwrap();
+        journal.sync_data().unwrap();
+        let (_, decoded) = Journal::open(&path).unwrap();
+        assert_eq!(decoded.records.len(), 1);
+        assert_eq!(decoded.records[0].text, "fresh");
     }
 
     #[test]

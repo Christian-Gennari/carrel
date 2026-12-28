@@ -8,7 +8,7 @@
 //! Commits happen after five minutes without changes, before suspend, before
 //! every sync and at shutdown (`spec/01-architecture.md`, Durability step 4).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context, Result};
-use git2::{Oid, Repository, Sort, Tree};
+use git2::{ObjectType, Oid, Repository, Sort, Tree};
 use serde::{Deserialize, Serialize};
 
 /// How many versions `history()` returns for one file.
@@ -135,11 +135,7 @@ impl History {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    fn ensure_space(&self, files: &BTreeMap<String, Vec<u8>>) -> Result<()> {
-        let bytes: u64 = files
-            .values()
-            .map(|content| content.len() as u64)
-            .fold(0u64, u64::saturating_add);
+    fn ensure_space(&self, bytes: u64) -> Result<()> {
         let needed = bytes.saturating_add(HISTORY_SPACE_MARGIN);
         #[cfg(test)]
         let available = {
@@ -164,6 +160,48 @@ impl History {
             }
         }
         Ok(())
+    }
+
+    /// Whether anything differs from the parent tree, and the total bytes of
+    /// new or changed files. Unchanged files need no new Git objects, so they
+    /// must not count against the free-space check.
+    fn compare_with_parent(
+        &self,
+        files: &BTreeMap<String, Vec<u8>>,
+        parent: Option<&Tree>,
+    ) -> Result<(bool, u64)> {
+        let Some(tree) = parent else {
+            let bytes = files
+                .values()
+                .map(|content| content.len() as u64)
+                .fold(0u64, u64::saturating_add);
+            return Ok((!files.is_empty(), bytes));
+        };
+        let mut parent_paths = BTreeSet::new();
+        collect_tree_files(&self.repo, tree, "", &mut parent_paths)?;
+        let mut changed = false;
+        let mut bytes = 0u64;
+        for (path, content) in files {
+            let same = match tree.get_path(Path::new(path)) {
+                Ok(entry) => {
+                    entry.kind() == Some(ObjectType::Blob)
+                        && entry.id() == Oid::hash_object(ObjectType::Blob, content)?
+                }
+                Err(_) => false,
+            };
+            if !same {
+                changed = true;
+                bytes = bytes.saturating_add(content.len() as u64);
+            }
+        }
+        if files.len() != parent_paths.len()
+            || parent_paths
+                .iter()
+                .any(|path| !files.contains_key(path.as_str()))
+        {
+            changed = true;
+        }
+        Ok((changed, bytes))
     }
 
     fn set_clean_fingerprint(&self, fingerprint: Option<TreeFingerprint>) {
@@ -250,12 +288,16 @@ impl History {
         if files.is_empty() {
             return Ok(None);
         }
-        self.ensure_space(files)?;
         let parent = self.head_commit()?;
         let parent_tree = match &parent {
             Some(commit) => Some(commit.tree()?),
             None => None,
         };
+        let (changed, changed_bytes) = self.compare_with_parent(files, parent_tree.as_ref())?;
+        if !changed {
+            return Ok(None);
+        }
+        self.ensure_space(changed_bytes)?;
         let files: Vec<(&str, &[u8])> = files
             .iter()
             .map(|(path, content)| (path.as_str(), content.as_slice()))
@@ -605,7 +647,19 @@ fn build_tree(repo: &Repository, files: &[(&str, &[u8])], parent: Option<&Tree>)
     for (path, content) in files {
         match path.split_once('/') {
             None => {
-                let blob = repo.blob(content)?;
+                let existing = match parent.and_then(|tree| tree.get_name(path)) {
+                    Some(entry)
+                        if entry.kind() == Some(ObjectType::Blob)
+                            && entry.id() == Oid::hash_object(ObjectType::Blob, content)? =>
+                    {
+                        Some(entry.id())
+                    }
+                    _ => None,
+                };
+                let blob = match existing {
+                    Some(blob) => blob,
+                    None => repo.blob(content)?,
+                };
                 builder.insert(path, blob, 0o100644)?;
             }
             Some((directory, rest)) => {
@@ -628,6 +682,37 @@ fn build_tree(repo: &Repository, files: &[(&str, &[u8])], parent: Option<&Tree>)
         builder.insert(directory, subtree, 0o040000)?;
     }
     Ok(builder.write()?)
+}
+
+fn collect_tree_files(
+    repo: &Repository,
+    tree: &Tree,
+    prefix: &str,
+    out: &mut BTreeSet<String>,
+) -> Result<()> {
+    for entry in tree.iter() {
+        let Some(name) = entry.name() else {
+            continue;
+        };
+        let path = if prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        match entry.kind() {
+            Some(ObjectType::Blob) => {
+                out.insert(path);
+            }
+            Some(ObjectType::Tree) => {
+                let object = entry.to_object(repo)?;
+                if let Ok(subtree) = object.into_tree() {
+                    collect_tree_files(repo, &subtree, &path, out)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Remove lock files and libgit2 temporary object files left by a failed
@@ -989,6 +1074,42 @@ mod tests {
         history.set_free_space(None);
         history.commit("after space").unwrap().expect("commit");
         assert_eq!(history.history("draft.md").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn unchanged_and_small_edits_do_not_count_unchanged_files_against_free_space() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open(dir.path()).unwrap();
+        let big = "x".repeat(300_000);
+        for index in 0..4 {
+            write(dir.path(), &format!("big{index}.md"), &big);
+        }
+        write(dir.path(), "draft.md", "one");
+        let first = history.commit("test").unwrap().unwrap();
+
+        // Nothing changed: no commit and no space check, even at zero free.
+        history.set_free_space(Some(0));
+        assert_eq!(history.commit("test").unwrap(), None);
+        assert_eq!(history.history("draft.md").unwrap().len(), 1);
+
+        // 1.2 MB of unchanged files are still on disk, but only the changed
+        // draft (7 bytes plus the 1 MB margin) needs to fit.
+        history.set_free_space(Some(1024 * 1024 + 1024));
+        write(dir.path(), "draft.md", "one two");
+        let second = history.commit("test").unwrap().expect("small edit fits");
+        assert_ne!(first, second);
+        assert_eq!(history.history("draft.md").unwrap().len(), 2);
+
+        // The same margin is not enough for another changed file.
+        history.set_free_space(Some(1024 * 1024));
+        write(dir.path(), "draft.md", "one two three");
+        let error = history.commit("test").unwrap_err().to_string();
+        assert!(error.contains("not enough free space"), "{error}");
+        assert_eq!(history.history("draft.md").unwrap().len(), 2);
+
+        history.set_free_space(None);
+        history.commit("test").unwrap().expect("commit");
+        assert_eq!(history.history("draft.md").unwrap().len(), 3);
     }
 
     #[test]

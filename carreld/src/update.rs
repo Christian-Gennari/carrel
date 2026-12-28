@@ -18,7 +18,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -33,8 +33,11 @@ const READY_FILE: &str = "ready";
 /// Spare space kept free besides the downloaded payload for metadata, the
 /// status file, and a few drafts saved while the download runs.
 pub const UPDATE_SPACE_MARGIN: u64 = 64 * 1024 * 1024;
-/// Timeout for the manifest and HEAD size requests.
-const SIZE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Conservative free-space floor when a server does not report a size.
+pub const MIN_UNKNOWN_PAYLOAD_SPACE: u64 = 512 * 1024 * 1024;
+/// Per-request timeout and overall deadline for the pre-flight HTTP requests.
+const UPDATE_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const UPDATE_HTTP_DEADLINE: Duration = Duration::from_secs(30);
 
 /// The update state as `UpdateStatus()` returns it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +136,132 @@ pub struct Updater {
     free_space: Option<u64>,
 }
 
+/// One blocking HTTP client and one deadline for every pre-flight request of
+/// one update check, so a slow server cannot hold the radio window open for
+/// minutes.
+struct HttpFetch {
+    client: reqwest::blocking::Client,
+    deadline: Instant,
+}
+
+impl HttpFetch {
+    fn new() -> Result<Self> {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(UPDATE_HTTP_REQUEST_TIMEOUT)
+            .user_agent(format!("carreld/{}", env!("CARGO_PKG_VERSION")))
+            .build()
+            .context("build the update HTTP client")?;
+        Ok(Self {
+            client,
+            deadline: Instant::now() + UPDATE_HTTP_DEADLINE,
+        })
+    }
+
+    fn timeout(&self, what: &str) -> Result<Duration> {
+        let remaining = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| anyhow::anyhow!("timed out checking the update ({what})"))?;
+        Ok(remaining.min(UPDATE_HTTP_REQUEST_TIMEOUT))
+    }
+
+    fn fetch_manifest(&self, url: &str) -> Result<Vec<u8>> {
+        let manifest_url = format!("{}/SHA256SUMS", url.trim_end_matches('/'));
+        let response = self
+            .client
+            .get(&manifest_url)
+            .timeout(self.timeout("SHA256SUMS")?)
+            .send()
+            .with_context(|| format!("fetch {manifest_url}"))?;
+        if !response.status().is_success() {
+            bail!("fetch {manifest_url}: HTTP {}", response.status().as_u16());
+        }
+        Ok(response.bytes().context("read SHA256SUMS")?.to_vec())
+    }
+
+    /// Ask one file's size: HEAD Content-Length first, then a one-byte Range
+    /// GET with Content-Range, and `None` when a 2xx server reports neither.
+    fn content_length(&self, url: &str, name: &str) -> Result<Option<u64>> {
+        let target = format!("{}/{}", url.trim_end_matches('/'), name);
+        let response = self
+            .client
+            .head(&target)
+            .timeout(self.timeout(&format!("size of {name}"))?)
+            .send()
+            .with_context(|| format!("ask the size of {name}"))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+            || status == reqwest::StatusCode::NOT_IMPLEMENTED
+        {
+            return self.range_length(&target, name);
+        }
+        if !status.is_success() {
+            bail!("ask the size of {name}: HTTP {}", status.as_u16());
+        }
+        if let Some(length) = header_u64(response.headers(), reqwest::header::CONTENT_LENGTH) {
+            return Ok(Some(length));
+        }
+        self.range_length(&target, name)
+    }
+
+    fn range_length(&self, target: &str, name: &str) -> Result<Option<u64>> {
+        let response = self
+            .client
+            .get(target)
+            .header(reqwest::header::RANGE, "bytes=0-0")
+            .timeout(self.timeout(&format!("size of {name}"))?)
+            .send()
+            .with_context(|| format!("ask the size of {name}"))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+            || status == reqwest::StatusCode::NOT_IMPLEMENTED
+        {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            bail!("ask the size of {name}: HTTP {}", status.as_u16());
+        }
+        if let Some(total) = response
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(content_range_total)
+        {
+            return Ok(Some(total));
+        }
+        if status == reqwest::StatusCode::OK {
+            if let Some(total) = header_u64(response.headers(), reqwest::header::CONTENT_LENGTH) {
+                return Ok(Some(total));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn header_u64(
+    headers: &reqwest::header::HeaderMap,
+    name: reqwest::header::HeaderName,
+) -> Option<u64> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+}
+
+fn content_range_total(value: &str) -> Option<u64> {
+    value.rsplit_once('/')?.1.trim().parse::<u64>().ok()
+}
+
+/// Space needed before starting the download: payload plus the margin, or the
+/// conservative floor when the server did not report a size.
+fn required_space(payload_bytes: Option<u64>) -> u64 {
+    match payload_bytes {
+        Some(bytes) => bytes.saturating_add(UPDATE_SPACE_MARGIN),
+        None => MIN_UNKNOWN_PAYLOAD_SPACE,
+    }
+}
+
 impl Updater {
     /// Build the updater for a daemon state directory (usually
     /// `/data/.carrel`).  Environment variables make it testable.
@@ -215,7 +344,7 @@ impl Updater {
             .with_context(|| format!("write update status {}", path.display()))
     }
 
-    fn fetch_manifest(&self, url: &str) -> Result<Vec<u8>> {
+    fn fetch_manifest(&self, http: &HttpFetch, url: &str) -> Result<Vec<u8>> {
         #[cfg(test)]
         if let Some(sizes) = &self.manifest_sizes {
             let body: String = sizes
@@ -224,47 +353,17 @@ impl Updater {
                 .collect();
             return Ok(body.into_bytes());
         }
-        let manifest_url = format!("{}/SHA256SUMS", url.trim_end_matches('/'));
-        let client = reqwest::blocking::Client::builder()
-            .timeout(SIZE_TIMEOUT)
-            .user_agent(format!("carreld/{}", env!("CARGO_PKG_VERSION")))
-            .build()
-            .context("build the update HTTP client")?;
-        let response = client
-            .get(&manifest_url)
-            .send()
-            .with_context(|| format!("fetch {manifest_url}"))?
-            .error_for_status()
-            .with_context(|| format!("fetch {manifest_url}"))?;
-        Ok(response.bytes().context("read SHA256SUMS")?.to_vec())
+        http.fetch_manifest(url)
     }
 
-    fn content_length(&self, url: &str, name: &str) -> Result<u64> {
+    fn content_length(&self, http: &HttpFetch, url: &str, name: &str) -> Result<Option<u64>> {
         #[cfg(test)]
         if let Some(sizes) = &self.manifest_sizes {
             if let Some((_, size)) = sizes.iter().find(|(file, _)| file == name) {
-                return Ok(*size);
+                return Ok(Some(*size));
             }
         }
-        let target = format!("{}/{}", url.trim_end_matches('/'), name);
-        let client = reqwest::blocking::Client::builder()
-            .timeout(SIZE_TIMEOUT)
-            .user_agent(format!("carreld/{}", env!("CARGO_PKG_VERSION")))
-            .build()
-            .context("build the update HTTP client")?;
-        let response = client
-            .head(&target)
-            .send()
-            .with_context(|| format!("ask the size of {name}"))?;
-        if !response.status().is_success() {
-            bail!("ask the size of {name}: HTTP {}", response.status());
-        }
-        response
-            .headers()
-            .get(reqwest::header::CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .with_context(|| format!("{name} has no Content-Length"))
+        http.content_length(url, name)
     }
 
     fn available_space(&self, path: &Path) -> Result<u64> {
@@ -276,19 +375,27 @@ impl Updater {
             .with_context(|| format!("check free space on {}", path.display()))
     }
 
-    /// Total bytes the release files will take in the staging directory and
-    /// the free space of the filesystem that holds it. `/var/tmp` is on the
-    /// same `/data` partition on Carrel; when it is a separate filesystem we
-    /// check the smaller of the two.
-    fn update_payload_bytes(&self, url: &str, version: &str, other_slot: char) -> Result<u64> {
-        let manifest = self.fetch_manifest(url)?;
+    /// Total bytes the release files will take in the staging directory, or
+    /// `None` when a 2xx server omitted both size headers.
+    fn update_payload_bytes(
+        &self,
+        http: &HttpFetch,
+        url: &str,
+        version: &str,
+        other_slot: char,
+    ) -> Result<Option<u64>> {
+        let manifest = self.fetch_manifest(http, url)?;
         let names = manifest_names(&manifest)?;
         let required = required_payload_files(&names, version, other_slot)?;
         let mut total = 0u64;
+        let mut unknown = false;
         for name in &required {
-            total = total.saturating_add(self.content_length(url, name)?);
+            match self.content_length(http, url, name)? {
+                Some(size) => total = total.saturating_add(size),
+                None => unknown = true,
+            }
         }
-        Ok(total)
+        Ok((!unknown).then_some(total))
     }
 
     /// Check the release URL and download the newest release into the staging
@@ -353,7 +460,10 @@ impl Updater {
 
         // Refuse a download that cannot fit before systemd-sysupdate starts,
         // so the last free bytes are not consumed by a partial payload.
-        let payload_bytes = match self.update_payload_bytes(&url, &version, other) {
+        let payload_bytes = match (|| -> Result<Option<u64>> {
+            let http = HttpFetch::new()?;
+            self.update_payload_bytes(&http, &url, &version, other)
+        })() {
             Ok(bytes) => bytes,
             Err(error) => {
                 let _ = fs::remove_dir_all(&staged);
@@ -364,7 +474,9 @@ impl Updater {
                 bail!("{message}");
             }
         };
-        let needed = payload_bytes.saturating_add(UPDATE_SPACE_MARGIN);
+        let needed = required_space(payload_bytes);
+        // systemd-sysupdate writes regular files directly into `staged`, so
+        // the free space that matters is the staging filesystem's.
         let available_bytes = match self.available_space(&staged) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -376,23 +488,12 @@ impl Updater {
                 bail!("{message}");
             }
         };
-        let var_tmp = Path::new("/var/tmp");
-        let available_bytes = if var_tmp.is_dir() {
-            match self.available_space(var_tmp) {
-                Ok(var_available) => available_bytes.min(var_available),
-                Err(_) => available_bytes,
-            }
-        } else {
-            available_bytes
-        };
         if available_bytes < needed {
             let _ = fs::remove_dir_all(&staged);
             let _ = fs::remove_file(self.dir.join(READY_FILE));
             let message = format!(
-                "not enough free space for update {version}: need {} (payload {} plus {} spare), only {} available",
+                "not enough free space for update {version}: need {}, only {} available",
                 crate::disk::format_bytes(needed),
-                crate::disk::format_bytes(payload_bytes),
-                crate::disk::format_bytes(UPDATE_SPACE_MARGIN),
                 crate::disk::format_bytes(available_bytes),
             );
             let state = UpdateState::error(&message);
@@ -733,7 +834,167 @@ fn read_tail(path: &Path, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use tempfile::TempDir;
+
+    struct TestResponse {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        omit_length: bool,
+    }
+
+    impl TestResponse {
+        fn new(status: u16) -> Self {
+            Self {
+                status,
+                headers: Vec::new(),
+                body: Vec::new(),
+                omit_length: false,
+            }
+        }
+
+        fn header(mut self, name: &str, value: impl Into<String>) -> Self {
+            self.headers.push((name.to_owned(), value.into()));
+            self
+        }
+
+        fn body(mut self, body: impl Into<Vec<u8>>) -> Self {
+            self.body = body.into();
+            self
+        }
+
+        fn without_length(mut self) -> Self {
+            self.omit_length = true;
+            self
+        }
+    }
+
+    struct TestServer {
+        addr: SocketAddr,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl TestServer {
+        fn start<F>(handler: F) -> Self
+        where
+            F: Fn(&str, &str, &BTreeMap<String, String>) -> TestResponse + Send + 'static,
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_thread = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                while !stop_thread.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = handle_test_connection(stream, &handler);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                addr,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn url(&self) -> String {
+            format!("http://{}/", self.addr)
+        }
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect(self.addr);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn handle_test_connection<F>(mut stream: TcpStream, handler: &F) -> std::io::Result<()>
+    where
+        F: Fn(&str, &str, &BTreeMap<String, String>) -> TestResponse,
+    {
+        stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let read = stream.read(&mut chunk)?;
+            if read == 0 {
+                break;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+            if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&buffer);
+        let mut lines = text.split("\r\n");
+        let mut request = lines.next().unwrap_or("").split_whitespace();
+        let method = request.next().unwrap_or("");
+        let path = request.next().unwrap_or("");
+        let mut headers = BTreeMap::new();
+        for line in lines {
+            if line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+            }
+        }
+        let response = handler(method, path, &headers);
+        let reason = match response.status {
+            200 => "OK",
+            206 => "Partial Content",
+            302 => "Found",
+            400 => "Bad Request",
+            404 => "Not Found",
+            405 => "Method Not Allowed",
+            501 => "Not Implemented",
+            _ => "Status",
+        };
+        let mut out = format!(
+            "HTTP/1.1 {} {}\r\nConnection: close\r\n",
+            response.status, reason
+        );
+        let mut has_length = false;
+        for (name, value) in &response.headers {
+            if name.eq_ignore_ascii_case("content-length") {
+                has_length = true;
+            }
+            out.push_str(&format!("{name}: {value}\r\n"));
+        }
+        if !response.omit_length && !has_length {
+            out.push_str(&format!("Content-Length: {}\r\n", response.body.len()));
+        }
+        out.push_str("\r\n");
+        stream.write_all(out.as_bytes())?;
+        if method != "HEAD" {
+            stream.write_all(&response.body)?;
+        }
+        stream.flush()
+    }
+
+    const TEST_MANIFEST: &str = "aaaa  carrel-root-0.3.0.raw\n\
+bbbb  carrel-verity-0.3.0.raw\n\
+cccc  carrel-verity-sig-0.3.0.sig\n\
+dddd  carrel-a-0.3.0.conf\n\
+eeee  carrel-b-0.3.0.conf\n\
+ffff  carrel-kernel-6.12.116+deb13-amd64.tar\n";
 
     #[test]
     fn wire_format_matches_the_shell_contract() {
@@ -893,6 +1154,203 @@ mod tests {
         assert!(dir.join("payload/carrel-root-b-0.2.0.raw").is_file());
         assert!(!staged.exists());
         assert!(marker.is_file());
+    }
+
+    #[test]
+    fn required_space_uses_the_margin_or_the_unknown_floor() {
+        assert_eq!(required_space(Some(100 * 1024 * 1024)), 164 * 1024 * 1024);
+        assert_eq!(required_space(None), MIN_UNKNOWN_PAYLOAD_SPACE);
+        assert_eq!(MIN_UNKNOWN_PAYLOAD_SPACE, 512 * 1024 * 1024);
+    }
+
+    #[test]
+    fn local_http_head_content_length_is_read() {
+        let server = TestServer::start(|method, path, _| {
+            if method == "HEAD" && path == "/carrel-root-0.3.0.raw" {
+                TestResponse::new(200).header("Content-Length", "12345")
+            } else {
+                TestResponse::new(404)
+            }
+        });
+        let http = HttpFetch::new().unwrap();
+        assert_eq!(
+            http.content_length(&server.url(), "carrel-root-0.3.0.raw")
+                .unwrap(),
+            Some(12345)
+        );
+    }
+
+    #[test]
+    fn local_http_302_redirect_is_followed_for_the_manifest() {
+        let server = TestServer::start(|method, path, _| match (method, path) {
+            ("GET", "/SHA256SUMS") => {
+                TestResponse::new(302).header("Location", "/signed/SHA256SUMS")
+            }
+            ("GET", "/signed/SHA256SUMS") => TestResponse::new(200).body(TEST_MANIFEST),
+            _ => TestResponse::new(404),
+        });
+        let http = HttpFetch::new().unwrap();
+        let manifest = http.fetch_manifest(&server.url()).unwrap();
+        assert_eq!(
+            manifest_names(&manifest).unwrap()[0],
+            "carrel-root-0.3.0.raw"
+        );
+    }
+
+    #[test]
+    fn local_http_405_head_falls_back_to_range_bytes_0_0() {
+        let saw_range = Arc::new(AtomicBool::new(false));
+        let saw_range_thread = Arc::clone(&saw_range);
+        let server = TestServer::start(move |method, _path, headers| match method {
+            "HEAD" => TestResponse::new(405),
+            "GET" => {
+                let range = headers.get("range").map(String::as_str);
+                if range == Some("bytes=0-0") {
+                    saw_range_thread.store(true, Ordering::SeqCst);
+                    TestResponse::new(206)
+                        .header("Content-Range", "bytes 0-0/98765")
+                        .header("Content-Length", "1")
+                        .body("x")
+                } else {
+                    TestResponse::new(400)
+                }
+            }
+            _ => TestResponse::new(400),
+        });
+        let http = HttpFetch::new().unwrap();
+        assert_eq!(
+            http.content_length(&server.url(), "asset.raw").unwrap(),
+            Some(98765)
+        );
+        assert!(saw_range.load(Ordering::SeqCst), "the GET carried Range");
+    }
+
+    #[test]
+    fn local_http_missing_content_length_falls_back_to_range() {
+        let saw_range = Arc::new(AtomicBool::new(false));
+        let saw_range_thread = Arc::clone(&saw_range);
+        let server = TestServer::start(move |method, _path, headers| match method {
+            "HEAD" => TestResponse::new(200).without_length(),
+            "GET" => {
+                if headers.get("range").map(String::as_str) == Some("bytes=0-0") {
+                    saw_range_thread.store(true, Ordering::SeqCst);
+                    TestResponse::new(206)
+                        .header("Content-Range", "bytes 0-0/424242")
+                        .header("Content-Length", "1")
+                        .body("x")
+                } else {
+                    TestResponse::new(400)
+                }
+            }
+            _ => TestResponse::new(400),
+        });
+        let http = HttpFetch::new().unwrap();
+        assert_eq!(
+            http.content_length(&server.url(), "asset.raw").unwrap(),
+            Some(424242)
+        );
+        assert!(saw_range.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn local_http_missing_both_size_headers_reports_unknown() {
+        let server = TestServer::start(|method, _path, _| match method {
+            "HEAD" => TestResponse::new(200).without_length(),
+            "GET" => TestResponse::new(200).without_length(),
+            _ => TestResponse::new(400),
+        });
+        let http = HttpFetch::new().unwrap();
+        assert_eq!(
+            http.content_length(&server.url(), "asset.raw").unwrap(),
+            None
+        );
+        assert_eq!(required_space(None), MIN_UNKNOWN_PAYLOAD_SPACE);
+    }
+
+    #[test]
+    fn an_update_with_unknown_sizes_uses_the_512_mb_floor() {
+        let manifest = TEST_MANIFEST.to_owned();
+        let server = TestServer::start(move |method, path, _| match (method, path) {
+            ("GET", "/SHA256SUMS") => TestResponse::new(200).body(manifest.clone()),
+            ("HEAD", path) if path.starts_with("/carrel-") => {
+                TestResponse::new(200).without_length()
+            }
+            ("GET", path) if path.starts_with("/carrel-") => {
+                TestResponse::new(200).without_length()
+            }
+            _ => TestResponse::new(404),
+        });
+        let temp = TempDir::new().unwrap();
+        let script = temp.path().join("sysupdate");
+        shell_script(
+            &script,
+            "for arg in \"$@\"; do last=$arg; done\n\
+             if [ \"$last\" = check-new ]; then echo 0.3.0; fi\n\
+             exit 0\n",
+        );
+        let mut updater = Updater {
+            dir: temp.path().join("update"),
+            url: Some(server.url()),
+            sysupdate: script,
+            systemctl: PathBuf::from("/bin/false"),
+            slot: Some('a'),
+            running: Some("0.2.10".into()),
+            manifest_sizes: None,
+            free_space: Some(450 * 1024 * 1024),
+        };
+        let error = updater.check_and_stage().unwrap_err().to_string();
+        assert!(
+            error.contains("not enough free space for update 0.3.0"),
+            "{error}"
+        );
+        assert!(error.contains("512 MB"), "{error}");
+        assert!(error.contains("450 MB"), "{error}");
+        assert!(!updater.dir.join("staged").exists());
+
+        // With ample free space the unknown payload size is allowed through.
+        updater.free_space = Some(1024 * 1024 * 1024);
+        let state = updater.check_and_stage().unwrap();
+        assert_eq!(state.state, "ready");
+    }
+
+    #[test]
+    fn local_http_preflight_uses_one_client_for_manifest_and_sizes() {
+        let manifest = TEST_MANIFEST.to_owned();
+        let server = TestServer::start(move |method, path, _| match (method, path) {
+            ("GET", "/SHA256SUMS") => TestResponse::new(200).body(manifest.clone()),
+            ("HEAD", "/carrel-root-0.3.0.raw") => {
+                TestResponse::new(200).header("Content-Length", "1000")
+            }
+            ("HEAD", "/carrel-verity-0.3.0.raw") => {
+                TestResponse::new(200).header("Content-Length", "2000")
+            }
+            ("HEAD", "/carrel-verity-sig-0.3.0.sig") => {
+                TestResponse::new(200).header("Content-Length", "30")
+            }
+            ("HEAD", "/carrel-b-0.3.0.conf") => {
+                TestResponse::new(200).header("Content-Length", "40")
+            }
+            ("HEAD", "/carrel-kernel-6.12.116+deb13-amd64.tar") => {
+                TestResponse::new(200).header("Content-Length", "3000")
+            }
+            _ => TestResponse::new(404),
+        });
+        let temp = TempDir::new().unwrap();
+        let updater = Updater {
+            dir: temp.path().join("update"),
+            url: Some(server.url()),
+            sysupdate: PathBuf::from("/bin/false"),
+            systemctl: PathBuf::from("/bin/false"),
+            slot: Some('a'),
+            running: Some("0.2.10".into()),
+            manifest_sizes: None,
+            free_space: None,
+        };
+        let http = HttpFetch::new().unwrap();
+        let payload = updater
+            .update_payload_bytes(&http, &server.url(), "0.3.0", 'b')
+            .unwrap();
+        assert_eq!(payload, Some(6070));
     }
 
     #[test]

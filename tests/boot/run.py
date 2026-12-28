@@ -1501,13 +1501,14 @@ def scenario_keyboard(image: Path, out: Path, timeout: float) -> None:
         qemu.type_text("Before ")
         time.sleep(0.8)
 
-        # Open Settings (Ctrl+,), jump to Keyboard layout (End, then 4× Up),
-        # cycle 8 steps from US to Swedish, and leave with Esc to reload cage.
+        # Open Settings (Ctrl+,), jump to Keyboard layout (End, then 5× Up:
+        # About, Update, Storage, Time zone, Language, Keyboard), cycle 8
+        # steps from US to Swedish, and leave with Esc to reload cage.
         qemu.key("ctrl-comma")
         time.sleep(1.5)
         qemu.key("end")
         time.sleep(0.3)
-        for _ in range(4):
+        for _ in range(5):
             qemu.key("up")
             time.sleep(0.2)
         for _ in range(8):
@@ -1700,13 +1701,13 @@ def scenario_smart_quotes(image: Path, out: Path, timeout: float) -> None:
         time.sleep(1.5)
         for index, layout in enumerate(layouts):
             if index:
-                # Settings > Keyboard layout one step on (End, then 4x Up),
+                # Settings > Keyboard layout one step on (End, then 5x Up),
                 # Esc reloads the session with the new XKB layout.
                 qemu.key("ctrl-comma")
                 time.sleep(1.5)
                 qemu.key("end")
                 time.sleep(0.3)
-                for _ in range(4):
+                for _ in range(5):
                     qemu.key("up")
                     time.sleep(0.2)
                 qemu.key("right")

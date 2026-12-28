@@ -691,9 +691,9 @@ impl Store {
             paths: paths.iter().map(|path| rel_string(path)).collect(),
         };
         let json = serde_json::to_vec_pretty(&marker).map_err(io::Error::other)?;
-        // atomic_write removes its temp file on every failure (ENOSPC
-        // included), so a full disk never leaves a partial marker behind.
-        fsutil::atomic_write(&final_path, &json).map_err(StoreError::Io)?;
+        // Hidden temp file: a full disk removes it on every failure, and a
+        // leftover never looks like a marker if it is scanned during a crash.
+        fsutil::atomic_write_hidden(&final_path, &json).map_err(StoreError::Io)?;
         Ok(final_path)
     }
 

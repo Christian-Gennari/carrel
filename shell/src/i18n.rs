@@ -185,6 +185,24 @@ pub fn daemon_message(message: &str) -> String {
     {
         return trf("daemon.paired_with", &[("name", name)]);
     }
+    if let Some(rest) = message.strip_prefix("not enough free space for update ") {
+        if let Some((version, rest)) = rest.split_once(": need ") {
+            if let Some((needed, rest)) = rest.split_once(", only ") {
+                if let Some(available) = rest.strip_suffix(" available") {
+                    if !version.is_empty() && !needed.is_empty() && !available.is_empty() {
+                        return trf(
+                            "update.not_enough_space",
+                            &[
+                                ("version", version),
+                                ("needed", needed),
+                                ("available", available),
+                            ],
+                        );
+                    }
+                }
+            }
+        }
+    }
     message.to_owned()
 }
 
@@ -315,6 +333,29 @@ mod tests {
             "Synchronisiere vor dem Herunterfahren…"
         );
         set_language("English");
+    }
+
+    #[test]
+    fn the_daemons_update_space_refusal_is_translated() {
+        let raw = "not enough free space for update 0.3.0: need 2 GB, only 450 MB available";
+        assert_eq!(
+            daemon_message(raw),
+            "Not enough free space for update 0.3.0: need 2 GB, only 450 MB available"
+        );
+        set_language("Deutsch");
+        let german = daemon_message(raw);
+        assert!(german.contains("Update 0.3.0"), "{german}");
+        assert!(
+            german.contains("2 GB") && german.contains("450 MB"),
+            "{german}"
+        );
+        assert!(!german.contains("not enough"), "{german}");
+        set_language("English");
+        // An unrelated or malformed sentence stays as the daemon wrote it.
+        assert_eq!(
+            daemon_message("sync failed: timeout"),
+            "sync failed: timeout"
+        );
     }
 
     #[test]

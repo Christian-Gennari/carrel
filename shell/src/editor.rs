@@ -2,6 +2,7 @@
 //! scrolling, the bottom line and the durability wiring.
 
 use std::cell::{Cell, OnceCell, RefCell};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
@@ -18,7 +19,7 @@ use crate::keys::{punctuation_shortcut, PunctuationShortcut};
 use crate::markdown::{self, CachedLine, Kind, LineCache};
 use crate::settings::{GoalDisplay, Settings};
 use crate::speller::Speller;
-use crate::storage::{self, StorageProbe};
+use crate::storage::{self, StorageInfo, StorageProbe};
 use crate::store::{display_name, naming, stats, DailyStats, Document, StatsWriter, Store};
 use crate::theme;
 use crate::time;
@@ -68,6 +69,8 @@ pub struct EditorPage {
     /// pop-up, never focusable, never in the way of typing.
     storage_note: gtk::Label,
     storage_probe: StorageProbe,
+    storage_in_flight: Cell<bool>,
+    storage_again: Cell<bool>,
     hairline: gtk::DrawingArea,
     hairline_fraction: Rc<Cell<f64>>,
     hairline_color: Rc<RefCell<(f64, f64, f64)>>,
@@ -353,6 +356,8 @@ impl EditorPage {
             note,
             storage_note,
             storage_probe,
+            storage_in_flight: Cell::new(false),
+            storage_again: Cell::new(false),
             hairline,
             hairline_fraction,
             hairline_color,
@@ -561,24 +566,15 @@ impl EditorPage {
             }
         });
 
-        // Battery and clock refresh, even when the cursor never moves.
+        // Battery, clock and storage refresh, even when the cursor never
+        // moves. Storage is probed only while the editor is mapped.
         let weak = Rc::downgrade(self);
         glib::timeout_add_seconds_local(20, move || {
             if let Some(page) = weak.upgrade() {
                 page.refresh_status();
-                page.refresh_storage();
-                glib::ControlFlow::Continue
-            } else {
-                glib::ControlFlow::Break
-            }
-        });
-
-        // Low storage is checked with one fast statvfs every five seconds, so
-        // the quiet line appears and leaves without waiting for a key.
-        let weak = Rc::downgrade(self);
-        glib::timeout_add_seconds_local(5, move || {
-            if let Some(page) = weak.upgrade() {
-                page.refresh_storage();
+                if page.widget.is_mapped() {
+                    page.refresh_storage();
+                }
                 glib::ControlFlow::Continue
             } else {
                 glib::ControlFlow::Break
@@ -1515,13 +1511,25 @@ impl EditorPage {
     }
 
     /// Flush and report the error instead of only printing it, for History's
-    /// replace-the-file flow.
-    pub fn flush_now(&self) -> Result<(), String> {
+    /// replace-the-file flow and before the window closes.
+    pub fn flush_now(self: &Rc<Self>) -> Result<(), String> {
         if let Some(doc) = self.doc.borrow().as_ref() {
-            doc.flush().map_err(|error| error.to_string())?;
+            if let Err(error) = doc.flush() {
+                let message = error.to_string();
+                self.save_error.set(true);
+                self.refresh_status();
+                self.refresh_storage();
+                return Err(message);
+            }
         }
         self.save_stats();
-        crate::store::settle().map_err(|error| error.to_string())?;
+        if let Err(error) = crate::store::settle() {
+            let message = error.to_string();
+            self.save_error.set(true);
+            self.refresh_status();
+            self.refresh_storage();
+            return Err(message);
+        }
         self.save_error.set(false);
         self.refresh_status();
         self.refresh_storage();
@@ -1719,8 +1727,10 @@ impl EditorPage {
             .then(|| self.storage_note.text().to_string())
     }
 
-    pub fn open_rel(&self, rel: &Path) -> Result<(), String> {
-        self.close_document();
+    pub fn open_rel(self: &Rc<Self>, rel: &Path) -> Result<(), String> {
+        // Flush the open document first, without dropping it. If the disk is
+        // full, the old document, its buffer and its pending edits stay open.
+        self.flush_before_switch()?;
         let doc = self.store.open_document(rel).map_err(|error| {
             trf(
                 "editor.cannot_open",
@@ -1763,6 +1773,25 @@ impl EditorPage {
         self.update_status(false);
         self.scroll_to_cursor();
         self.update_start_hint();
+        self.refresh_storage();
+        Ok(())
+    }
+
+    /// Flush the open document before replacing, creating or closing it.
+    /// Returns an error and leaves the document open when saving fails.
+    fn flush_before_switch(self: &Rc<Self>) -> Result<(), String> {
+        if let Some(doc) = self.doc.borrow().as_ref() {
+            if let Err(error) = doc.flush() {
+                self.save_error.set(true);
+                self.refresh_status();
+                self.refresh_storage();
+                return Err(trf(
+                    "editor.cannot_save_open",
+                    &[("error", &error.to_string())],
+                ));
+            }
+        }
+        self.save_error.set(false);
         Ok(())
     }
 
@@ -1802,6 +1831,9 @@ impl EditorPage {
         }
         // A name still being given up must be free before picking one.
         self.finish_rename();
+        // Save the open document first: a full disk must not drop its edits or
+        // leave a new empty file behind when the switch cannot happen.
+        self.flush_before_switch()?;
         let rel = self
             .store
             .unique_rel_path(dir, "Untitled", "md")
@@ -1834,7 +1866,7 @@ impl EditorPage {
     }
 
     /// Wait until a new name is on disk, before a screen lists or moves files.
-    pub fn finish_rename(&self) {
+    pub fn finish_rename(self: &Rc<Self>) {
         if let Some(doc) = self.doc.borrow().as_ref() {
             if let Err(error) = doc.finish_rename() {
                 eprintln!("carrel: cannot name file: {error}");
@@ -1875,7 +1907,7 @@ impl EditorPage {
     }
 
     /// Writes happen on other threads; show here that one of them failed.
-    fn check_disk(&self) {
+    fn check_disk(self: &Rc<Self>) {
         let (failed, kept) = match self.doc.borrow().as_ref() {
             Some(doc) => (
                 doc.failed(),
@@ -1897,26 +1929,13 @@ impl EditorPage {
         };
         if changed {
             self.refresh_status();
-            self.refresh_storage();
+            if self.widget.is_mapped() {
+                self.refresh_storage();
+            }
         }
     }
 
-    /// Update the one quiet low-space line above the bottom line. It is never
-    /// a pop-up, never takes focus and never interrupts typing.
-    pub(crate) fn refresh_storage(&self) {
-        let out_of_space = self
-            .doc
-            .borrow()
-            .as_ref()
-            .is_some_and(Document::out_of_space);
-        let text = if out_of_space {
-            Some(tr("storage.full_line").to_owned())
-        } else {
-            self.storage_probe
-                .get(self.store.root())
-                .ok()
-                .and_then(storage::low_line)
-        };
+    fn set_storage_note(&self, text: Option<String>) {
         match text {
             Some(text) => {
                 if self.storage_note.text() != text {
@@ -1926,6 +1945,49 @@ impl EditorPage {
             }
             None => self.storage_note.set_visible(false),
         }
+    }
+
+    fn apply_storage_result(&self, result: io::Result<StorageInfo>) {
+        let out_of_space = self
+            .doc
+            .borrow()
+            .as_ref()
+            .is_some_and(Document::out_of_space);
+        let text = if out_of_space {
+            Some(tr("storage.full_line").to_owned())
+        } else {
+            result.ok().and_then(storage::low_line)
+        };
+        self.set_storage_note(text);
+    }
+
+    /// Ask for a storage reading, coalesced so at most one background probe
+    /// runs at a time. Fixed and test probes answer immediately.
+    pub(crate) fn refresh_storage(self: &Rc<Self>) {
+        if self
+            .doc
+            .borrow()
+            .as_ref()
+            .is_some_and(Document::out_of_space)
+        {
+            self.set_storage_note(Some(tr("storage.full_line").to_owned()));
+            return;
+        }
+        if self.storage_in_flight.replace(true) {
+            self.storage_again.set(true);
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        self.storage_probe.fetch(self.store.root(), move |result| {
+            let Some(page) = weak.upgrade() else {
+                return;
+            };
+            page.storage_in_flight.set(false);
+            page.apply_storage_result(result);
+            if page.storage_again.replace(false) {
+                page.refresh_storage();
+            }
+        });
     }
 
     /// Name a new file from its first line once the writer pauses. Forced on
@@ -1979,6 +2041,8 @@ impl EditorPage {
                 if let Err(error) = doc.flush() {
                     eprintln!("carrel: cannot name {}: {error}", current.display());
                     self.save_error.set(true);
+                    self.refresh_status();
+                    self.refresh_storage();
                     return;
                 }
             }
@@ -1993,7 +2057,7 @@ impl EditorPage {
 
     /// Rename the currently open document in place, keeping the buffer,
     /// cursor position, and undo history intact.
-    pub fn rename_current(&self, raw_name: &str) -> Result<PathBuf, String> {
+    pub fn rename_current(self: &Rc<Self>, raw_name: &str) -> Result<PathBuf, String> {
         self.finish_rename();
         let Some(source) = self.current_rel() else {
             return Err(tr("editor.no_file").to_owned());
@@ -2062,14 +2126,10 @@ impl EditorPage {
         }
     }
 
+    /// Detach the open document after it has been flushed successfully.
     fn close_document(&self) {
         if let Some(doc) = self.doc.borrow_mut().take() {
-            if let Err(error) = doc.flush() {
-                eprintln!(
-                    "carrel: could not flush {}: {error}",
-                    doc.rel_path().display()
-                );
-            }
+            debug_assert!(!doc.is_dirty(), "close_document requires a clean flush");
         }
         *self.current.borrow_mut() = None;
         self.document_name.set_text("");
@@ -2077,18 +2137,22 @@ impl EditorPage {
     }
 
     /// Close the open document if `path` is it, or is a folder containing it.
+    /// Flushes first and leaves the document open when the flush fails.
     /// Returns the old path so the caller can reopen it after a move.
-    pub fn close_if_affected(&self, path: &Path) -> Option<PathBuf> {
-        let current = self.current_rel()?;
+    pub fn close_if_affected(self: &Rc<Self>, path: &Path) -> Result<Option<PathBuf>, String> {
+        let Some(current) = self.current_rel() else {
+            return Ok(None);
+        };
         if current == path || current.starts_with(path) {
+            self.flush_before_switch()?;
             self.close_document();
-            Some(current)
+            Ok(Some(current))
         } else {
-            None
+            Ok(None)
         }
     }
 
-    pub fn flush(&self) {
+    pub fn flush(self: &Rc<Self>) {
         if let Some(doc) = self.doc.borrow().as_ref() {
             match doc.flush() {
                 Ok(()) => {
@@ -2106,7 +2170,9 @@ impl EditorPage {
             self.save_error.set(true);
         }
         self.refresh_status();
-        self.refresh_storage();
+        if self.widget.is_mapped() {
+            self.refresh_storage();
+        }
     }
 
     fn save_settings(&self) {

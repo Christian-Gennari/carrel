@@ -9,6 +9,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::rc::Rc;
+use std::thread;
 
 use crate::i18n::trf;
 
@@ -82,9 +83,10 @@ pub fn low_line(info: StorageInfo) -> Option<String> {
         .then(|| trf("storage.low_line", &[("free", &format_bytes(info.free))]))
 }
 
-/// True for the OS "no space left on device" error (`ENOSPC`).
+/// True for the OS "no space left on device" error (`ENOSPC`) or exceeding a
+/// disk quota (`EDQUOT`).
 pub fn is_out_of_space(error: &io::Error) -> bool {
-    error.raw_os_error() == Some(libc::ENOSPC)
+    matches!(error.raw_os_error(), Some(code) if code == libc::ENOSPC || code == libc::EDQUOT)
 }
 
 /// Query the filesystem holding `path` with `statvfs`. It is a single cheap
@@ -110,40 +112,82 @@ pub fn query(path: &Path) -> io::Result<StorageInfo> {
 
 /// An injectable storage query. Production uses [`StorageProbe::real`]; GTK
 /// tests and `dev/screenshot.sh` use fixed or dynamic values.
+///
+/// Immediate probes answer synchronously and are deterministic in tests and
+/// screenshots. The real probe runs `statvfs` on a worker thread so the GTK
+/// main loop never touches the filesystem, and delivers the result back on the
+/// main context.
 type StorageQuery = dyn Fn(&Path) -> io::Result<StorageInfo>;
 
 #[derive(Clone)]
 pub struct StorageProbe {
     query: Rc<StorageQuery>,
+    real: bool,
 }
 
 impl StorageProbe {
     /// The real query, with the screenshot/test environment override when
-    /// `CARREL_SHOT_STORAGE_FREE_BYTES` is set.
+    /// `CARREL_SHOT_STORAGE_FREE_BYTES` is set. The override is immediate.
     pub fn real() -> Self {
         if let Some(info) = env_override() {
             return Self::fixed(info);
         }
-        Self::dynamic(query)
+        Self::real_query()
     }
 
-    /// Always return the same reading.
+    /// Always return the same reading, synchronously.
     pub fn fixed(info: StorageInfo) -> Self {
         Self::dynamic(move |_| Ok(info))
     }
 
-    /// Wrap any query (a closure or a fake cell in the tests).
+    /// Wrap any query (a closure or a fake cell in the tests). Immediate.
     pub fn dynamic<F>(query: F) -> Self
     where
         F: Fn(&Path) -> io::Result<StorageInfo> + 'static,
     {
         Self {
             query: Rc::new(query),
+            real: false,
         }
     }
 
-    pub fn get(&self, path: &Path) -> io::Result<StorageInfo> {
-        (self.query)(path)
+    /// Convenience for the real query: mark it as the only kind that runs off
+    /// the main thread.
+    fn real_query() -> Self {
+        Self {
+            query: Rc::new(query),
+            real: true,
+        }
+    }
+
+    /// Ask for a reading. Immediate probes call `done` before returning; the
+    /// real probe runs on a worker thread and calls `done` on the GTK main
+    /// context.
+    pub fn fetch<F>(&self, path: &Path, done: F)
+    where
+        F: FnOnce(io::Result<StorageInfo>) + 'static,
+    {
+        if !self.real {
+            done((self.query)(path));
+            return;
+        }
+        let path = path.to_path_buf();
+        let (sender, receiver) = async_channel::bounded(1);
+        let spawned = thread::Builder::new()
+            .name("carrel-storage".to_owned())
+            .spawn(move || {
+                let result = query(&path);
+                let _ = sender.send_blocking(result);
+            });
+        if spawned.is_err() {
+            done(Err(io::Error::other("could not start the storage probe")));
+            return;
+        }
+        glib::spawn_future_local(async move {
+            if let Ok(result) = receiver.recv().await {
+                done(result);
+            }
+        });
     }
 }
 
@@ -225,10 +269,36 @@ mod tests {
     }
 
     #[test]
-    fn enospc_is_recognised() {
-        let error = io::Error::from_raw_os_error(libc::ENOSPC);
-        assert!(is_out_of_space(&error));
+    fn enospc_and_edquot_are_recognised() {
+        assert!(is_out_of_space(&io::Error::from_raw_os_error(libc::ENOSPC)));
+        assert!(is_out_of_space(&io::Error::from_raw_os_error(libc::EDQUOT)));
         assert!(!is_out_of_space(&io::Error::from(io::ErrorKind::NotFound)));
+    }
+
+    #[test]
+    fn fixed_and_dynamic_probes_answer_immediately() {
+        let info = StorageInfo {
+            free: 450 * MB,
+            total: 32 * GB,
+        };
+        let seen = Rc::new(std::cell::RefCell::new(None));
+        let seen_result = Rc::clone(&seen);
+        StorageProbe::fixed(info).fetch(Path::new("/nonexistent"), move |result| {
+            *seen_result.borrow_mut() = Some(result.unwrap());
+        });
+        assert_eq!(*seen.borrow(), Some(info));
+
+        let seen = Rc::new(std::cell::RefCell::new(None));
+        let seen_result = Rc::clone(&seen);
+        let called = Rc::new(std::cell::Cell::new(false));
+        let called_result = Rc::clone(&called);
+        let probe = StorageProbe::dynamic(move |_| Ok(info));
+        probe.fetch(Path::new("/nonexistent"), move |result| {
+            called_result.set(true);
+            *seen_result.borrow_mut() = Some(result.unwrap());
+        });
+        assert!(called.get());
+        assert_eq!(*seen.borrow(), Some(info));
     }
 
     #[test]

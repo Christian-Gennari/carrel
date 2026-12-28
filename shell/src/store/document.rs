@@ -573,6 +573,9 @@ fn write_snapshot(inner: &DocInner, require_idle: bool, always_sync: bool) -> St
         if always_sync {
             drain(inner, &mut inner.journal.lock().expect("journal mutex"))?;
             sync_journal(inner)?;
+            let mut state = inner.state.lock().expect("document state");
+            state.failed = false;
+            state.out_of_space = false;
         }
         return Ok(());
     };
@@ -606,8 +609,6 @@ fn write_snapshot(inner: &DocInner, require_idle: bool, always_sync: bool) -> St
         let mut journal = inner.journal.lock().expect("journal mutex");
         let clean = {
             let mut state = inner.state.lock().expect("document state");
-            state.failed = false;
-            state.out_of_space = false;
             let clean = state.seq == checkpoint_seq.saturating_add(1);
             if clean {
                 state.dirty = false;
@@ -623,6 +624,13 @@ fn write_snapshot(inner: &DocInner, require_idle: bool, always_sync: bool) -> St
     };
     if clean {
         sync_journal(inner)?;
+    }
+    // Clear the failure flags only after the journal truncate and sync have
+    // succeeded (or when fresh edits keep the journal alive after a save).
+    {
+        let mut state = inner.state.lock().expect("document state");
+        state.failed = false;
+        state.out_of_space = false;
     }
     Ok(())
 }
@@ -1318,6 +1326,23 @@ mod tests {
         assert!(!doc.out_of_space());
         assert_eq!(std::fs::metadata(&journal_path).unwrap().len(), 0);
         assert!(!dir.path().join("note.md.tmp").exists());
+    }
+
+    #[test]
+    fn a_clean_flush_clears_stuck_failure_flags() {
+        let (_dir, store, _journal) = setup();
+        let doc = store.open_document(Path::new("note.md")).unwrap();
+        {
+            let mut state = doc.inner.state.lock().expect("document state");
+            state.failed = true;
+            state.out_of_space = true;
+            state.dirty = false;
+        }
+        assert!(doc.failed());
+        assert!(doc.out_of_space());
+        doc.flush().unwrap();
+        assert!(!doc.failed());
+        assert!(!doc.out_of_space());
     }
 
     #[test]

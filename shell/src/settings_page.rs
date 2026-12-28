@@ -551,6 +551,11 @@ pub struct SettingsPage {
     settings: Rc<RefCell<Settings>>,
     root: PathBuf,
     storage_probe: StorageProbe,
+    storage_in_flight: Cell<bool>,
+    storage_again: Cell<bool>,
+    /// The gentle 20 s storage probe timer, alive only while Settings is
+    /// mapped so a closed screen causes no wakeups.
+    storage_timer: RefCell<Option<glib::SourceId>>,
     /// A short update or action error is flashing in the status slot; the
     /// low-space line waits until it clears.
     status_is_error: Cell<bool>,
@@ -627,6 +632,9 @@ impl SettingsPage {
             settings,
             root,
             storage_probe,
+            storage_in_flight: Cell::new(false),
+            storage_again: Cell::new(false),
+            storage_timer: RefCell::new(None),
             status_is_error: Cell::new(false),
             client,
             nav,
@@ -659,11 +667,76 @@ impl SettingsPage {
         let weak = Rc::downgrade(self);
         self.widget.connect_map(move |_| {
             if let Some(page) = weak.upgrade() {
+                page.start_storage_timer();
+                page.probe_storage();
                 page.load_update();
                 page.refresh();
                 page.screen.focus_page();
             }
         });
+        let weak = Rc::downgrade(self);
+        self.widget.connect_unmap(move |_| {
+            if let Some(page) = weak.upgrade() {
+                page.stop_storage_timer();
+            }
+        });
+    }
+
+    fn start_storage_timer(self: &Rc<Self>) {
+        if self.storage_timer.borrow().is_some() {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_seconds_local(20, move || {
+            if let Some(page) = weak.upgrade() {
+                if page.widget.is_mapped() {
+                    page.probe_storage();
+                }
+                glib::ControlFlow::Continue
+            } else {
+                glib::ControlFlow::Break
+            }
+        });
+        *self.storage_timer.borrow_mut() = Some(id);
+    }
+
+    fn stop_storage_timer(&self) {
+        if let Some(id) = self.storage_timer.borrow_mut().take() {
+            id.remove();
+        }
+    }
+
+    /// Ask for a storage reading, coalesced so at most one background probe
+    /// runs at a time. Fixed and test probes answer immediately.
+    pub(crate) fn probe_storage(self: &Rc<Self>) {
+        if self.storage_in_flight.replace(true) {
+            self.storage_again.set(true);
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        self.storage_probe.fetch(&self.root, move |result| {
+            let Some(page) = weak.upgrade() else {
+                return;
+            };
+            page.storage_in_flight.set(false);
+            let info = result.ok();
+            let changed = page.state.borrow().storage != info;
+            if changed {
+                page.state.borrow_mut().set_storage(info);
+                page.update_status_line();
+                if page.widget.is_mapped() {
+                    page.refresh();
+                }
+            }
+            if page.storage_again.replace(false) {
+                page.probe_storage();
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn storage_timer_active(&self) -> bool {
+        self.storage_timer.borrow().is_some()
     }
 
     fn load_update(self: &Rc<Self>) {
@@ -862,8 +935,8 @@ impl SettingsPage {
 
     pub(crate) fn refresh(self: &Rc<Self>) {
         self.screen.set_title(tr("settings.title"));
-        let storage_info = self.storage_probe.get(&self.root).ok();
-        self.state.borrow_mut().set_storage(storage_info);
+        // Render from the cached reading. A real statvfs reads on its worker
+        // thread via probe_storage, never on every Up/Down/Left/Right key.
         self.update_status_line();
         while let Some(child) = self.list.first_child() {
             self.list.remove(&child);

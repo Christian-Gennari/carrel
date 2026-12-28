@@ -226,8 +226,19 @@ pub(crate) fn slow_disk(_path: &Path) {
 }
 
 /// Write `bytes` to `path` atomically:
-/// `name.ext.tmp` → fsync → rename → fsync the directory.
+/// `name.ext.tmp` → fsync → rename → fsync the directory. The directory sync
+/// happens after the rename, and the temp file is removed on every failure.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write_with(path, bytes, false)
+}
+
+/// Like [`atomic_write`], but the temp file is hidden: `.{name}.tmp`.
+/// Used for markers whose directory is scanned for visible temporary files.
+pub fn atomic_write_hidden(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write_with(path, bytes, true)
+}
+
+fn atomic_write_with(path: &Path, bytes: &[u8], hidden: bool) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "file has no parent directory")
     })?;
@@ -236,8 +247,16 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let file_name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file has no name"))?;
-    let mut tmp_name = file_name.to_os_string();
-    tmp_name.push(".tmp");
+    let tmp_name = if hidden {
+        let mut name = std::ffi::OsString::from(".");
+        name.push(file_name);
+        name.push(".tmp");
+        name
+    } else {
+        let mut name = file_name.to_os_string();
+        name.push(".tmp");
+        name
+    };
     let tmp = path.with_file_name(tmp_name);
 
     slow_disk(path);
@@ -355,6 +374,25 @@ mod tests {
 
         atomic_write(&path, b"new text").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "new text");
+    }
+
+    #[test]
+    fn hidden_atomic_write_leaves_no_temp_on_failure_or_success() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("marker.json");
+        let fault = enospc_on_sync(dir.path());
+        assert!(atomic_write_hidden(&path, b"marker").is_err());
+        assert!(!path.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        drop(fault);
+
+        atomic_write_hidden(&path, b"marker").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"marker");
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["marker.json"]);
     }
 
     #[test]

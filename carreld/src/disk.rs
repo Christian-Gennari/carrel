@@ -73,15 +73,21 @@ fn one_decimal(value: f64) -> String {
     }
 }
 
-/// Write `bytes` atomically: hidden temp file → sync → rename → sync dir.
-/// On every error the temp file is removed and the existing target is left
-/// exactly as it was.
+/// True for the OS out-of-space errors: `ENOSPC` and `EDQUOT`.
+pub fn is_out_of_space(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(code) if code == libc::ENOSPC || code == libc::EDQUOT)
+}
+
+/// Write `bytes` atomically: hidden temp file → write → sync → rename → sync
+/// the directory. The directory sync happens after the rename. On every error
+/// the temp file is removed and the existing target is left exactly as it was.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_atomic_mode(path, bytes, None)
 }
 
-/// Like [`write_atomic`], creating a missing file with `mode` (for example
-/// `0o600` for a credential file). An existing file keeps its permissions.
+/// Like [`write_atomic`], with an explicit file mode. When `mode` is `Some`,
+/// that mode is always enforced, even if the existing file had wider
+/// permissions (for example tightening a credential file to `0o600`).
 pub fn write_atomic_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "file has no parent directory")
@@ -110,11 +116,11 @@ pub fn write_atomic_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Re
             options.mode(mode);
         }
         let mut file = options.open(&temporary)?;
-        if let Some(permissions) = existing_permissions {
-            let _ = file.set_permissions(permissions);
-        } else if let Some(mode) = mode {
+        if let Some(mode) = mode {
             use std::os::unix::fs::PermissionsExt;
-            let _ = file.set_permissions(fs::Permissions::from_mode(mode));
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        } else if let Some(permissions) = existing_permissions {
+            let _ = file.set_permissions(permissions);
         }
         #[cfg(test)]
         if let Some(WriteFault::PartialEnospc(limit)) = fault {
@@ -231,6 +237,34 @@ mod tests {
         assert_eq!(format_bytes(64 * GB), "64 GB");
         assert_eq!(format_bytes(2 * TB), "2 TB");
         assert!(!format_bytes(64 * GB).contains("GiB"));
+    }
+
+    #[test]
+    fn enospc_and_edquot_are_out_of_space() {
+        assert!(is_out_of_space(&io::Error::from_raw_os_error(libc::ENOSPC)));
+        assert!(is_out_of_space(&io::Error::from_raw_os_error(libc::EDQUOT)));
+        assert!(!is_out_of_space(&io::Error::from(io::ErrorKind::NotFound)));
+    }
+
+    #[test]
+    fn an_explicit_mode_tightens_an_existing_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync.toml");
+        fs::write(&path, b"old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        write_atomic_mode(&path, b"secret", Some(0o600)).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "secret");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "an explicit mode must tighten an existing wider file"
+        );
     }
 
     #[test]
