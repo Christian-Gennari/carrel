@@ -472,14 +472,16 @@ EOF
     CARREL_SETTINGS_SELECT=99 shoot settings-bottom-$theme_b "$theme_b" true true settings ""
     # Storage (issue #118): the Device row with normal space, then low space
     # with the one quiet line and the Trash destination on Enter.
-    CARREL_FAKE_UPDATE=none CARREL_SETTINGS_SELECT=18 \
+    # With a fixed theme and no ready-update row, Device has five rows after
+    # Look, Writing and Connections: Storage is row 16 (About is 18).
+    CARREL_FAKE_UPDATE=none CARREL_SETTINGS_SELECT=16 \
         shoot settings-storage-$theme_a "$theme_a" true true settings ""
-    CARREL_FAKE_UPDATE=none CARREL_SETTINGS_SELECT=18 \
+    CARREL_FAKE_UPDATE=none CARREL_SETTINGS_SELECT=16 \
         shoot settings-storage-$theme_b "$theme_b" true true settings ""
-    CARREL_FAKE_UPDATE=none CARREL_SETTINGS_SELECT=18 CARREL_SHOT_STORAGE_FREE_BYTES=471859200 \
+    CARREL_FAKE_UPDATE=none CARREL_SETTINGS_SELECT=16 CARREL_SHOT_STORAGE_FREE_BYTES=471859200 \
         CARREL_SHOT_STORAGE_TOTAL_BYTES=34359738368 \
         shoot settings-storage-low-$theme_a "$theme_a" true true settings ""
-    CARREL_FAKE_UPDATE=none CARREL_SETTINGS_SELECT=18 CARREL_SHOT_STORAGE_FREE_BYTES=471859200 \
+    CARREL_FAKE_UPDATE=none CARREL_SETTINGS_SELECT=16 CARREL_SHOT_STORAGE_FREE_BYTES=471859200 \
         CARREL_SHOT_STORAGE_TOTAL_BYTES=34359738368 \
         shoot settings-storage-low-$theme_b "$theme_b" true true settings ""
     # The Look sample follows a font and size change at once: Mono at 24 px.
