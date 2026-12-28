@@ -300,6 +300,9 @@ pub enum DaemonEvent {
     /// logind announced a suspend or a power off (`PrepareForSleep(true)`,
     /// `PrepareForShutdown(true)`): write the open file now.
     Flush,
+    /// logind resumed from suspend (`PrepareForSleep(false)`): wake the
+    /// screen and restart the idle timer (issue #117).
+    Wake,
 }
 
 /// The `SyncStatus` message of the last sync before power off
@@ -801,7 +804,9 @@ fn tracing_warn(message: &str) {
     eprintln!("carrel: {message}");
 }
 
-/// Turn logind's "about to sleep or power off" into [`DaemonEvent::Flush`].
+/// Turn logind's sleep/power signals into [`DaemonEvent`]s.
+/// `PrepareForSleep(true)` and `PrepareForShutdown(true)` flush the open file;
+/// `PrepareForSleep(false)` wakes the screen and restarts the idle timer.
 /// `carreld` holds the delay inhibitor and waits a moment before it reads the
 /// writing folder; the shell only has to listen.
 async fn run_logind_loop(
@@ -818,13 +823,21 @@ async fn run_logind_loop(
     .await?;
     let mut signals = logind.receive_all_signals().await?;
     while let Some(message) = signals.next().await {
-        let pending = message.header().member().is_some_and(|member| {
-            matches!(member.as_str(), "PrepareForSleep" | "PrepareForShutdown")
-        }) && message.body().deserialize::<bool>().unwrap_or(false);
-        if pending {
+        let member = message
+            .header()
+            .member()
+            .map(|member| member.as_str().to_owned());
+        let sleeping = message.body().deserialize::<bool>().unwrap_or(false);
+        let event = match member.as_deref() {
+            Some("PrepareForSleep") if sleeping => Some(DaemonEvent::Flush),
+            Some("PrepareForSleep") => Some(DaemonEvent::Wake),
+            Some("PrepareForShutdown") if sleeping => Some(DaemonEvent::Flush),
+            _ => None,
+        };
+        if let Some(event) = event {
             if let Ok(listeners) = listeners.lock() {
                 for listener in listeners.iter() {
-                    listener(DaemonEvent::Flush);
+                    listener(event.clone());
                 }
             }
         }

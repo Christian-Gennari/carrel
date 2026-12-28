@@ -2,19 +2,24 @@
 //! scrolling, the bottom line and the durability wiring.
 
 use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gtk::prelude::*;
 use gtk::{gdk, glib, pango};
 use sourceview::prelude::*;
 
+use crate::backlight::Backlight;
 use crate::battery::{Battery, BatteryHint, BATTERY_NOTE_SECONDS};
 use crate::focus::{self, Lines};
 use crate::goal;
 use crate::i18n::{tr, trf, trn};
+use crate::idle::IdleController;
 use crate::keys::{punctuation_shortcut, PunctuationShortcut};
 use crate::markdown::{self, CachedLine, Kind, LineCache};
 use crate::settings::{GoalDisplay, Settings};
@@ -45,6 +50,21 @@ const TYPING_DIM: Duration = Duration::from_millis(1400);
 /// The one quiet line an empty document shows, where the text will begin.
 /// Its i18n key.
 pub const START_HINT: &str = "editor.start_hint";
+
+/// The delay after the last edit before an untitled document is named from
+/// its first line (issue #117: one-shot per edit, no repeating timer).
+const NAMING_DELAY: Duration = Duration::from_millis(1500);
+
+static NEXT_DOCUMENT_ID: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// Main-thread pages waiting for document worker notifications. The
+    /// worker sends through `glib::idle_add_once`, which must be `Send` and
+    /// cannot hold the `Rc<EditorPage>` directly.
+    static DOCUMENT_PAGES: RefCell<BTreeMap<u64, Weak<EditorPage>>> = const {
+        RefCell::new(BTreeMap::new())
+    };
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OpenCite {
@@ -127,6 +147,29 @@ pub struct EditorPage {
     /// Smart quotes: the typed straight quote waiting for its user action to
     /// end (see [`EditorPage::convert_quote`]).
     quote_typing: QuoteTyping,
+    /// Idle dim and screen off (issue #117).
+    pub idle: Rc<IdleController>,
+    /// One-shot timer that names an untitled document after the last edit.
+    naming_timer: Cell<Option<glib::SourceId>>,
+    /// One-shot timer for the next minute boundary when the clock is visible.
+    clock_timer: Cell<Option<glib::SourceId>>,
+    document_id: u64,
+    document_notify_scheduled: Arc<AtomicBool>,
+}
+
+impl Drop for EditorPage {
+    fn drop(&mut self) {
+        if let Some(id) = self.naming_timer.take() {
+            id.remove();
+        }
+        if let Some(id) = self.clock_timer.take() {
+            id.remove();
+        }
+        let id = self.document_id;
+        DOCUMENT_PAGES.with(|pages| {
+            pages.borrow_mut().remove(&id);
+        });
+    }
 }
 
 /// What the editor knows while a straight quote is typed. The quote is
@@ -154,8 +197,17 @@ impl EditorPage {
         stack: gtk::Stack,
         css: gtk::CssProvider,
         battery: Rc<dyn Battery>,
+        backlight: Rc<dyn Backlight>,
     ) -> Rc<Self> {
-        Self::new_with_storage(store, settings, stack, css, battery, StorageProbe::real())
+        Self::new_with_storage(
+            store,
+            settings,
+            stack,
+            css,
+            battery,
+            backlight,
+            StorageProbe::real(),
+        )
     }
 
     pub fn new_with_storage(
@@ -164,6 +216,7 @@ impl EditorPage {
         stack: gtk::Stack,
         css: gtk::CssProvider,
         battery: Rc<dyn Battery>,
+        backlight: Rc<dyn Backlight>,
         storage_probe: StorageProbe,
     ) -> Rc<Self> {
         let buffer = sourceview::Buffer::new(None);
@@ -344,6 +397,12 @@ impl EditorPage {
         let spell_next = buffer.create_mark(None, &start_iter, true);
         let mut line_cache = LineCache::new();
         line_cache.rebuild("");
+        let idle = IdleController::new(
+            Rc::clone(&backlight),
+            Rc::clone(&battery),
+            Rc::clone(&settings),
+        );
+        let document_id = NEXT_DOCUMENT_ID.fetch_add(1, Ordering::Relaxed);
         let page = Rc::new(Self {
             widget,
             view,
@@ -400,8 +459,26 @@ impl EditorPage {
             spell_pass: Cell::new(false),
             weak: OnceCell::new(),
             quote_typing: QuoteTyping::default(),
+            idle,
+            naming_timer: Cell::new(None),
+            clock_timer: Cell::new(None),
+            document_id,
+            document_notify_scheduled: Arc::new(AtomicBool::new(false)),
         });
         let _ = page.weak.set(Rc::downgrade(&page));
+        DOCUMENT_PAGES.with(|pages| {
+            pages
+                .borrow_mut()
+                .insert(page.document_id, Rc::downgrade(&page));
+        });
+        {
+            let weak = Rc::downgrade(&page);
+            page.idle.set_flush(move || {
+                if let Some(page) = weak.upgrade() {
+                    page.flush();
+                }
+            });
+        }
         page.install();
         page.sync_spelling();
         page
@@ -414,6 +491,13 @@ impl EditorPage {
             if let Some(page) = weak.upgrade() {
                 page.refresh_status();
                 page.refresh_storage();
+                page.sync_clock_timer();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.widget.connect_unmap(move |_| {
+            if let Some(page) = weak.upgrade() {
+                page.stop_clock_timer();
             }
         });
         let weak = Rc::downgrade(self);
@@ -566,33 +650,11 @@ impl EditorPage {
             }
         });
 
-        // Battery, clock and storage refresh, even when the cursor never
-        // moves. Storage is probed only while the editor is mapped.
-        let weak = Rc::downgrade(self);
-        glib::timeout_add_seconds_local(20, move || {
-            if let Some(page) = weak.upgrade() {
-                page.refresh_status();
-                if page.widget.is_mapped() {
-                    page.refresh_storage();
-                }
-                glib::ControlFlow::Continue
-            } else {
-                glib::ControlFlow::Break
-            }
-        });
-
-        // A new file is named from its first line once the writer pauses.
-        let weak = Rc::downgrade(self);
-        glib::timeout_add_seconds_local(1, move || {
-            if let Some(page) = weak.upgrade() {
-                page.check_disk();
-                page.show_external();
-                page.maybe_name_untitled(false);
-                glib::ControlFlow::Continue
-            } else {
-                glib::ControlFlow::Break
-            }
-        });
+        // No repeating timer lives in the editor (issue #117). Battery
+        // changes refresh the bottom line; document worker callbacks drive
+        // disk checks, external reloads and save errors; naming is a single
+        // one-shot after an edit; the clock (when enabled) waits for the next
+        // minute boundary.
     }
 
     /// Remember a straight quote the writer typed, so it can become a smart
@@ -713,9 +775,91 @@ impl EditorPage {
         self.dim_chrome();
         self.schedule_restyle();
         self.schedule_status();
+        self.schedule_naming_timer();
         // Typing inserts after the cursor, so the insert mark itself does not
         // move; the page still has to follow the line as it travels.
         self.scroll_to_cursor();
+    }
+
+    fn cancel_naming_timer(&self) {
+        if let Some(id) = self.naming_timer.take() {
+            id.remove();
+        }
+    }
+
+    /// One-shot auto-naming after the writer pauses in an untitled file.
+    fn schedule_naming_timer(self: &Rc<Self>) {
+        self.cancel_naming_timer();
+        if !self.untitled.get() || self.renaming.get() {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(NAMING_DELAY, move || {
+            let Some(page) = weak.upgrade() else {
+                return;
+            };
+            page.naming_timer.set(None);
+            if page.untitled.get() && !page.renaming.get() {
+                page.maybe_name_untitled(false);
+            }
+        });
+        self.naming_timer.set(Some(id));
+    }
+
+    fn stop_clock_timer(&self) {
+        if let Some(id) = self.clock_timer.take() {
+            id.remove();
+        }
+    }
+
+    /// Keep a single one-shot timer aimed at the next wall-clock minute while
+    /// the clock is enabled and the editor is mapped. With the default clock
+    /// off, the editor has zero periodic timers (issue #117).
+    fn sync_clock_timer(self: &Rc<Self>) {
+        self.stop_clock_timer();
+        if !self.widget.is_mapped() {
+            return;
+        }
+        let (clock, time_zone) = {
+            let settings = self.settings.borrow();
+            (settings.clock, settings.time_zone.clone())
+        };
+        if !clock {
+            return;
+        }
+        let delay = u64::from(time::seconds_until_next_minute(&time_zone));
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(Duration::from_secs(delay), move || {
+            let Some(page) = weak.upgrade() else {
+                return;
+            };
+            page.clock_timer.set(None);
+            page.refresh_status();
+            page.sync_clock_timer();
+        });
+        self.clock_timer.set(Some(id));
+    }
+
+    /// Wire the open document's worker notifications into one coalesced
+    /// main-loop check (issue #117: replaces the 1 s timer).
+    fn wire_document(self: &Rc<Self>, doc: &Document) {
+        let scheduled = Arc::clone(&self.document_notify_scheduled);
+        let id = self.document_id;
+        doc.set_notify(Arc::new(move || {
+            if scheduled.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let scheduled = Arc::clone(&scheduled);
+            glib::idle_add_once(move || {
+                scheduled.store(false, Ordering::SeqCst);
+                let page = DOCUMENT_PAGES
+                    .with(|pages| pages.borrow().get(&id).and_then(|weak| weak.upgrade()));
+                if let Some(page) = page {
+                    page.check_disk();
+                    page.show_external();
+                }
+            });
+        }));
     }
 
     /// The bottom line and the document's name step back while the writer
@@ -1716,6 +1860,26 @@ impl EditorPage {
     }
 
     #[cfg(test)]
+    pub(crate) fn clock_timer_active(&self) -> bool {
+        if let Some(id) = self.clock_timer.take() {
+            self.clock_timer.set(Some(id));
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn naming_timer_active(&self) -> bool {
+        if let Some(id) = self.naming_timer.take() {
+            self.naming_timer.set(Some(id));
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn chrome_dimmed(&self) -> bool {
         self.bottom.has_css_class("typing")
     }
@@ -1745,12 +1909,14 @@ impl EditorPage {
                 ],
             )
         })?;
+        self.wire_document(&doc);
         let text = doc.text();
         let words = stats::count_words(&text);
 
         *self.doc.borrow_mut() = Some(doc);
         *self.current.borrow_mut() = Some(rel.to_path_buf());
         self.untitled.set(false);
+        self.cancel_naming_timer();
         self.save_error.set(false);
 
         self.loading.set(true);
@@ -1779,6 +1945,8 @@ impl EditorPage {
         self.scroll_to_cursor();
         self.update_start_hint();
         self.refresh_storage();
+        self.check_disk();
+        self.show_external();
         Ok(())
     }
 
@@ -1863,10 +2031,15 @@ impl EditorPage {
         Ok(())
     }
 
-    pub fn set_renaming(&self, renaming: bool) {
+    pub fn set_renaming(self: &Rc<Self>, renaming: bool) {
         self.renaming.set(renaming);
-        if !renaming {
+        if renaming {
+            self.cancel_naming_timer();
+        } else {
             self.last_edit_at.set(Instant::now());
+            if self.untitled.get() {
+                self.schedule_naming_timer();
+            }
         }
     }
 
@@ -1881,11 +2054,14 @@ impl EditorPage {
     }
 
     /// A sync may have written the open file: read it again, off the main
-    /// loop. The one-second timer shows a changed text.
-    pub fn look_at_disk(&self) {
+    /// loop. The document's notify callback runs `show_external` when the read
+    /// finishes.
+    pub fn look_at_disk(self: &Rc<Self>) {
         if let Some(doc) = self.doc.borrow().as_ref() {
             doc.look_at_disk();
         }
+        self.check_disk();
+        self.show_external();
     }
 
     /// Show the text a sync wrote to the open file, if it has no unsaved
@@ -1940,6 +2116,9 @@ impl EditorPage {
             self.refresh_status();
             if self.widget.is_mapped() {
                 self.refresh_storage();
+            }
+            if !failed && self.untitled.get() && !self.renaming.get() {
+                self.schedule_naming_timer();
             }
         }
     }
@@ -2022,6 +2201,7 @@ impl EditorPage {
             .unwrap_or_default();
         if !stem.starts_with("Untitled") {
             self.untitled.set(false);
+            self.cancel_naming_timer();
             return;
         }
         let text = self.buffer_text();
@@ -2064,6 +2244,7 @@ impl EditorPage {
         }
         *self.current.borrow_mut() = Some(target.clone());
         self.untitled.set(false);
+        self.cancel_naming_timer();
         if let Err(error) = self.store.set_last_file(Some(&target)) {
             eprintln!("carrel: could not remember last file: {error}");
         }
@@ -2084,6 +2265,7 @@ impl EditorPage {
             .map_or_else(|| PathBuf::from(&new_name), |parent| parent.join(&new_name));
         if target == source {
             self.untitled.set(false);
+            self.cancel_naming_timer();
             return Ok(target);
         }
         if self.store.root().join(&target).exists() {
@@ -2113,7 +2295,9 @@ impl EditorPage {
                 self.update_document_name();
                 match self.store.open_document(&target) {
                     Ok(doc) => {
+                        self.wire_document(&doc);
                         *self.doc.borrow_mut() = Some(doc);
+                        self.cancel_naming_timer();
                         Ok(target)
                     }
                     Err(error) => {
@@ -2133,6 +2317,7 @@ impl EditorPage {
                 let rename_error = trf("editor.cannot_rename", &[("error", &error.to_string())]);
                 match self.store.open_document(&source) {
                     Ok(doc) => {
+                        self.wire_document(&doc);
                         *self.doc.borrow_mut() = Some(doc);
                         Err(rename_error)
                     }
@@ -2161,6 +2346,8 @@ impl EditorPage {
             debug_assert!(!doc.is_dirty(), "close_document requires a clean flush");
         }
         *self.current.borrow_mut() = None;
+        self.untitled.set(false);
+        self.cancel_naming_timer();
         self.document_name.set_text("");
         self.document_name.set_visible(false);
     }
@@ -2367,6 +2554,7 @@ impl EditorPage {
         // and cursor movement use the incremental `sync_focus`.
         self.reapply_focus();
         self.refresh_status();
+        self.sync_clock_timer();
         let weak = Rc::downgrade(self);
         glib::idle_add_local_once(move || {
             if let Some(page) = weak.upgrade() {

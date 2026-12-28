@@ -16,6 +16,7 @@ use gtk::{gdk, glib};
 use crate::backlight::{clamp_percent, step_percent, Backlight, MAX_BRIGHTNESS_PERCENT};
 use crate::daemon::Client;
 use crate::i18n::{self, tr, trf, trn};
+use crate::idle::IdleController;
 use crate::locale;
 use crate::nav::Navigator;
 use crate::settings::{
@@ -596,6 +597,7 @@ pub struct SettingsPage {
     settings: Rc<RefCell<Settings>>,
     root: PathBuf,
     backlight: Rc<dyn Backlight>,
+    idle: Rc<IdleController>,
     storage_probe: StorageProbe,
     storage_in_flight: Cell<bool>,
     storage_again: Cell<bool>,
@@ -622,6 +624,7 @@ impl SettingsPage {
         session_keyboard: Option<String>,
         on_restart_session: Rc<dyn Fn()>,
         backlight: Rc<dyn Backlight>,
+        idle: Rc<IdleController>,
     ) -> Rc<Self> {
         Self::new_with_storage(
             client,
@@ -633,6 +636,7 @@ impl SettingsPage {
             on_restart_session,
             StorageProbe::real(),
             backlight,
+            idle,
         )
     }
 
@@ -647,6 +651,7 @@ impl SettingsPage {
         on_restart_session: Rc<dyn Fn()>,
         storage_probe: StorageProbe,
         backlight: Rc<dyn Backlight>,
+        idle: Rc<IdleController>,
     ) -> Rc<Self> {
         let screen = ui::Screen::new(tr("settings.title"));
         screen.set_hints(&[
@@ -684,6 +689,7 @@ impl SettingsPage {
             settings,
             root,
             backlight,
+            idle,
             storage_probe,
             storage_in_flight: Cell::new(false),
             storage_again: Cell::new(false),
@@ -927,6 +933,7 @@ impl SettingsPage {
             }
         }
         self.backlight.set_percent(next);
+        self.idle.on_brightness_changed(next);
         if self.widget.is_mapped() {
             self.refresh();
         }
@@ -945,6 +952,7 @@ impl SettingsPage {
             if row == SettingRow::Brightness {
                 if let Some(percent) = self.settings.borrow().brightness {
                     self.backlight.set_percent(percent);
+                    self.idle.on_brightness_changed(percent);
                 }
             } else {
                 i18n::set_language(&self.settings.borrow().language);

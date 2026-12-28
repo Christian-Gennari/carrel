@@ -267,26 +267,43 @@ The raw per-run records (`snapshot-*/snapshot.txt`, `run.json`,
 post-window capture, `lspci-vv.txt`, `nvme-apst.txt`) are the source for every
 cell. Keep them with the results.
 
+### Before/after issue #117 (real hardware)
+
+Status: **not measured yet** — the before/after power and wakeup comparison
+must be filled in from physical tier 1 laptop runs; QEMU numbers do not count
+and no measurements are assumed here.
+
+| Machine / OS | Scenario | Before #117 avg power (mW) | After #117 avg power (mW) | Before / after top wakeup | Notes |
+|---|---|---:|---:|---|---|
+| `<tier 1 model>` — Carrel (before #117) | idle in editor | | | | |
+| `<tier 1 model>` — Carrel (#117) | idle in editor | | | | |
+| `<tier 1 model>` — Carrel (before #117) | steady typing | | | | |
+| `<tier 1 model>` — Carrel (#117) | steady typing | | | | |
+| `<tier 1 model>` — Carrel (before #117) | suspended | | | | |
+| `<tier 1 model>` — Carrel (#117) | suspended | | | | |
+
 ## Wakeup and timer audit (code survey, issue #116)
 
 This is the audit of `carrel-shell`, `carreld` and the related image settings
-for avoidable wakeups. Fixing them is issue #117; no shell or daemon code was
-changed here. Line numbers are from this commit. The baseline should confirm
-which of these actually appear as wakeup sources on hardware.
+for avoidable wakeups. Line numbers are from the original survey commit. The
+software fixes from issue #117 are now implemented and marked **Resolved in
+#117** below; real-hardware wakeup and drain confirmation still needs a
+physical laptop (the tables above and the before/after table below stay empty
+until then).
 
 ### `carrel-shell`
 
 | Source (file:line) | Interval / trigger | State when idle | Assessment / initial rank |
 |---|---|---|---|
-| `shell/src/editor.rs:546` | Repeating 1 s GLib timer (`timeout_add_seconds_local(1)`) calling `check_disk()`, `show_external()`, `maybe_name_untitled(false)` | Always installed, every screen (callbacks return early) | **P1 high** — about 60 wakeups/min idle. The work is event-driven: look at disk after a sync event (`app.rs:285`), schedule naming with a one-shot timer after the last edit, and report disk/rename errors from the document callbacks or only while dirty. |
-| `shell/src/export.rs:723` | Repeating 2 s GLib timer; its callback checks `page.widget.is_mapped()` and calls `load_drives()` only when Export is mapped and the step is Configure | Always installed and firing every 2 s even when hidden (`app.rs:201` constructs it at startup); hidden ticks still wake the main loop and skip `load_drives()` | **P1 high** — about 30 wakeup callbacks/min forever, including from the editor. Start it only when Export is mapped/Configure and stop it when hidden; or react to drive changes from the daemon. |
-| `shell/src/editor.rs:535` | Repeating 20 s timer refreshing bottom line (clock and battery label) | Always active | **P2 medium** — 3 wakeups/min and a GTK label update even when the clock is disabled and on battery/no battery. Refresh on battery signal from the daemon and on minute boundaries only when the clock is visible, or slow it while idle. |
-| `shell/src/app.rs:160` | Repeating 60 s timer checking `theme::active_theme` for Automatic day/night switching | Always active | **P3 low/medium** — 1 wakeup/min; the theme changes at most twice a day. A single-shot timer scheduled for the next hour boundary (or next day/night transition) is enough. |
+| `shell/src/editor.rs:546` | Repeating 1 s GLib timer (`timeout_add_seconds_local(1)`) calling `check_disk()`, `show_external()`, `maybe_name_untitled(false)` | Always installed, every screen (callbacks return early) | **Resolved in #117** — the 1 s timer is removed. Document worker failures, rename errors and external changes notify one coalesced `glib::idle_add_once` check; naming is one one-shot 1500 ms timer after an edit in an untitled file. |
+| `shell/src/export.rs:723` | Repeating 2 s GLib timer; its callback checks `page.widget.is_mapped()` and calls `load_drives()` only when Export is mapped and the step is Configure | Always installed and firing every 2 s even when hidden (`app.rs:201` constructs it at startup); hidden ticks still wake the main loop and skip `load_drives()` | **Resolved in #117** — the 2 s drive poll starts only while Export is mapped and on Configure, stops on unmap or any other step, and restarts on `reopen()`. |
+| `shell/src/editor.rs:535` | Repeating 20 s timer refreshing bottom line (clock and battery label) | Always active | **Resolved in #117** — removed. Battery signals refresh the bottom line; storage probes on map and save/flush error changes; the clock uses one one-shot timer aimed at the next wall-clock minute only when enabled and mapped (none by default). |
+| `shell/src/app.rs:160` | Repeating 60 s timer checking `theme::active_theme` for Automatic day/night switching | Always active | **Resolved in #117** — removed. Automatic schedules one one-shot timer for 07:00:00 or 19:00:00 in the configured time zone plus 1 s, and reschedules on restyle; fixed themes have no timer. |
 | `shell/src/editor.rs:694` (`TYPING_DIM` at `:42`) | One-shot 1.4 s timer per edit to un-dim chrome | Only while typing; overlapping timers during steady typing | **P4 low** — not an idle wakeup; steady typing creates one timer per key (about 3–5/s) plus the timers below. Worth coalescing when #117 touches typing power. |
 | `shell/src/editor.rs:708`, `:721`, `:997` | One-shot 30 ms restyle, 140 ms status, 250 ms spacing-dictionary load per edit/settings | Only during typing or settings changes | **P4 low** — bounded by user input; not idle, but per-key timer churn is part of the typing-case overhead. |
 | `shell/src/editor.rs:522`, `:1443`, `:2156`, `:2182`; `shell/src/app.rs:388`, `:400` | One-shot timers: 40/450 ms at map, 2–30 s note flash, 50 ms after bottom-line toggle, idle one-shot on style reapply; the app.rs ones exist only for `CARREL_SHOT_QUOTE_TEXT`/`CARREL_SHOT_KEYS` screenshots | Startup or user action only | **P4 low** — no idle periodicity; the 30 s shutdown-sync note only while shutting down (`app.rs:282`). |
 | `shell/src/files.rs:1406`, `shell/src/quotes.rs:715`, `shell/src/sync.rs:1024`, `shell/src/settings_page.rs:773` | One-shot 4 s flash, 120 ms search debounce, 2 s pairing beat, 5 s status clear | Only on the screen/action that schedules them | **P4 low** — transient user-facing timers, not idle wakeups. |
-| `shell/src/stall.rs:56` (`TICK` at `:17`) | Repeating 5 ms timer when `<writing>/.carrel/stall-log` exists or `CARREL_STALL_LOG=1`; the marker is read only at shell startup (`app.rs:342`, `stall.rs:25-30`) | Off by default; opt-in test/real-hardware hook | **Conditional, highest if enabled** — 200 wakeups/s. Removing the marker after boot does not stop a running timer: remove it and restart `carrel-session.service` (or reboot). Not active on a clean Carrel device; consider gating it more tightly in #117. |
+| `shell/src/stall.rs:56` (`TICK` at `:17`) | Repeating 5 ms timer when `<writing>/.carrel/stall-log` exists or `CARREL_STALL_LOG=1`; the marker is read only at shell startup (`app.rs:342`, `stall.rs:25-30`) | Off by default; opt-in test/real-hardware hook | **Conditional, keep off** — not changed in #117 because it is an explicit diagnostic that does not run on a clean device. Removing the marker after boot does not stop a running timer: remove it and restart `carrel-session.service` (or reboot). |
 | `shell/src/store/document.rs:33-34`, `:425-465`, `:660-760`; `shell/src/store/stats.rs:110-119`; `shell/src/store/fsutil.rs:23-44` | Condvar waits; 500 ms journal `fdatasync` deadline only while dirty; 5 s idle-save deadline only after the last edit | Blocked on condition variables when there is nothing to save | **Good** — no periodic disk wakeup when idle; the 5 s save is a single deadline, not a repeating timer. |
 | `shell/src/daemon.rs:773`, `:794` | 5 s retry loop when the logind or daemon zbus signal loop ends | Blocks on signals normally; only retries when daemon/logind is absent or restarted | **Low/abnormal** — not an idle wakeup on a healthy Carrel boot, but worth moving to signal-driven reconnect when #117 touches it. |
 
@@ -294,8 +311,8 @@ which of these actually appear as wakeup sources on hardware.
 
 | Source (file:line) | Interval / trigger | State when idle | Assessment / initial rank |
 |---|---|---|---|
-| `carreld/src/daemon.rs:1281-1292` (`TICK` at `:44`) and `carreld/src/power.rs:69-105` | Repeating 30 s timer calling `check_battery()`; each call opens a new system-bus connection (`power.rs:70-73`), creates UPower proxies and reads properties/calls `EnumerateDevices` when needed | Always active | **P1 high** — 2 wakeups/min plus D-Bus traffic and a fresh bus connection every time. UPower itself also polls the battery (about every 30 s by default; `/etc/UPower/UPower.conf`). Prefer UPower change signals (`Device.Changed`/`DeviceChanged`) or a direct `/sys/class/power_supply` read with a persistent connection and no periodic poll, keeping the 3 % low-battery policy. |
-| `carreld/src/daemon.rs:1264-1277` (`TICK` at `:44`, `IDLE_COMMIT` at `:41`) | Repeating 30 s timer calling `radio().expire_window()` and `commit_if_idle_async(..., 5 min)`; `history.rs:147` runs `inspect_tree()` over `/data/writing` each tick | Always active | **P2 medium** — 2 wakeups/min and a filesystem metadata walk every 30 s while idle. Arm a single deadline only after an edit (for the 5 min idle commit), and only while a radio window is open for `expire_window()`. |
+| `carreld/src/daemon.rs:1281-1292` (`TICK` at `:44`) and `carreld/src/power.rs:69-105` | Repeating 30 s timer calling `check_battery()`; each call opens a new system-bus connection (`power.rs:70-73`), creates UPower proxies and reads properties/calls `EnumerateDevices` when needed | Always active | **Resolved in #117** — the 30 s poll is removed. `UPowerPower` caches one connection (dropping it on error) and `battery_watcher` subscribes to `PropertiesChanged` on `DisplayDevice` plus `DeviceAdded`/`DeviceRemoved`; if UPower is absent or the stream ends it falls back to a 120 s check, keeping the 3 % suspend policy. UPower's own baseline polling remains. |
+| `carreld/src/daemon.rs:1264-1277` (`TICK` at `:44`, `IDLE_COMMIT` at `:41`) | Repeating 30 s timer calling `radio().expire_window()` and `commit_if_idle_async(..., 5 min)`; `history.rs:147` runs `inspect_tree()` over `/data/writing` each tick | Always active | **Resolved in #117** — the 30 s sweep is removed. Radio expiry sleeps on `Notify` while blocked and only arms `sleep_until` while a window is open. Idle history commit uses an `inotify` watcher on `/data/writing` (including new subdirs, ignoring `.carrel/`) to arm one 5 min deadline after edits, with one startup check and a 5 min periodic fallback only when inotify setup fails. |
 | `carreld/src/power.rs:287` | `tokio::time::timeout(3600 s)` around `wait_resume` | Only after a suspend, cancelled on resume | **Low** — one safety timeout per suspend; not idle. |
 | `carreld/src/daemon.rs:1302-1325`, `:1327-1361` | `sleep_watcher`/`shutdown_watcher` wait on logind inhibitor fds and signal streams. `sleep_watcher` retries every 60 s only if logind is unavailable or a wait fails (`:1309`, `:1315`, `:1322`). In `shutdown_watcher`, `:1358` sleeps 60 s after each loop iteration (including after a normal shutdown request); normally the system powers off first, and it loops again only if shutdown is cancelled or logind is unavailable | Blocked on logind signals normally | **Low/abnormal** — no periodic wakeup on healthy logind; the 60 s shutdown sleep normally precedes poweroff. |
 | `carreld/src/daemon.rs:64`, `:68`, `:614`, `:656`, `:884`, `:1047`; `carreld/src/network.rs:213`, `:345`; `carreld/src/gdrive/oauth.rs:244`; `carreld/src/update.rs:317` | Pairing poll 2 s / timeout 600 s, connectivity poll 250 ms, Wi-Fi scan poll 200 ms, Google OAuth poll, update download poll 500 ms, shutdown-sync wait loops | Only during an explicit pairing, Wi-Fi screen, sync, shutdown sync or update operation | **Low** — user-requested active work; radio is blocked outside these windows (rule 2). Keep them as they are for #117. |
@@ -319,9 +336,11 @@ which of these actually appear as wakeup sources on hardware.
 
 ## Initial ranked list of what is worth fixing
 
-This ranking is from the code audit above and must be confirmed or reordered
-with the real hardware baseline. Priorities are for idle battery life; the
-`typing` and `suspend` baselines show whether they matter in those cases.
+This ranking is from the code audit above. Items 1–6 are **resolved in issue
+#117** in `carrel-shell` and `carreld`; physical laptop measurements remain
+needed to confirm the real-hardware savings and to decide items 7–8.
+Priorities are for idle battery life; the `typing` and `suspend` baselines
+show whether they matter in those cases.
 
 1. **`carrel-shell` 1 s editor timer** (`shell/src/editor.rs:546`, P1) —
    highest idle wakeup count; make disk checks/naming event-driven.

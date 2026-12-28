@@ -6,10 +6,12 @@
 //! accent and border; dim text and the other quiet shades are mixed from them,
 //! so there is no second accent and no pure black.
 
-use gtk::gdk;
 use gtk::CssProvider;
+use gtk::{gdk, glib};
 
-use crate::settings::{Settings, Theme};
+use std::time::Duration;
+
+use crate::settings::{Settings, Theme, DAY_END_HOUR, DAY_START_HOUR};
 use crate::time;
 
 /// The one type scale for the whole interface, in pixels. Body rows follow
@@ -278,6 +280,49 @@ pub fn prefers_dark(settings: &Settings) -> bool {
 /// is unknown, because a day theme is the calmer mistake.
 pub fn local_hour(time_zone: &str) -> u8 {
     time::hour(time_zone)
+}
+
+/// Exact time from `now` until the next Automatic day/night boundary
+/// (07:00:00 or 19:00:00 in `now`'s time zone), plus a one-second margin so
+/// clock rounding or an early timer wake can never re-arm before the boundary.
+pub fn duration_until_next_transition_from(now: &glib::DateTime) -> Duration {
+    let hour = now.hour().clamp(0, 23) as u8;
+    let (target_hour, next_day) = if hour < DAY_START_HOUR {
+        (DAY_START_HOUR, false)
+    } else if hour < DAY_END_HOUR {
+        (DAY_END_HOUR, false)
+    } else {
+        (DAY_START_HOUR, true)
+    };
+    let day = if next_day {
+        now.add_days(1).unwrap_or_else(|_| now.clone())
+    } else {
+        now.clone()
+    };
+    let target = glib::DateTime::new(
+        &now.timezone(),
+        day.year(),
+        day.month(),
+        day.day_of_month(),
+        i32::from(target_hour),
+        0,
+        0.0,
+    );
+    match target {
+        Ok(target) => {
+            let seconds = target.to_unix().saturating_sub(now.to_unix()).max(0) as u64;
+            Duration::from_secs(seconds) + Duration::from_secs(1)
+        }
+        Err(_) => Duration::from_secs(60),
+    }
+}
+
+/// Exact time until the next Automatic boundary in the configured time zone.
+pub fn duration_until_next_theme_change(time_zone: &str) -> Duration {
+    match time::now(time_zone) {
+        Some(now) => duration_until_next_transition_from(&now),
+        None => Duration::from_secs(60),
+    }
 }
 
 /// The WCAG AA minimum for body text. Dim text aims a little above it so
@@ -1395,6 +1440,45 @@ mod tests {
             "#121318",
             "the default night theme is Dark"
         );
+    }
+
+    #[test]
+    fn automatic_theme_timer_targets_the_exact_next_boundary_plus_one_second() {
+        // 2026-01-15 12:00:00 UTC.
+        const NOON: i64 = 1_768_478_400;
+        let at = |unix: i64, zone: &str| time::at_unix(unix, zone).expect("date");
+        // 06:59:30 UTC -> 30 s to 07:00, plus 1 s margin.
+        let before_day = at(NOON - 5 * 3600 - 30, "UTC");
+        assert_eq!(
+            duration_until_next_transition_from(&before_day),
+            Duration::from_secs(31)
+        );
+        // Exactly 07:00:00 -> next boundary is 19:00:00 (12 h), plus margin.
+        let morning = at(NOON - 5 * 3600, "UTC");
+        assert_eq!(
+            duration_until_next_transition_from(&morning),
+            Duration::from_secs(12 * 3600 + 1)
+        );
+        // 18:59:59 -> 1 s to 19:00, plus margin.
+        let before_night = at(NOON + 6 * 3600 + 59 * 60 + 59, "UTC");
+        assert_eq!(
+            duration_until_next_transition_from(&before_night),
+            Duration::from_secs(2)
+        );
+        // 19:00:00 -> tomorrow's 07:00 (12 h), plus margin.
+        let night = at(NOON + 7 * 3600, "UTC");
+        assert_eq!(
+            duration_until_next_transition_from(&night),
+            Duration::from_secs(12 * 3600 + 1)
+        );
+        // A time zone far from UTC uses its own local boundary.
+        let tokyo = at(NOON, "Asia/Tokyo"); // 21:00 local -> 07:00 next day (10 h)
+        assert_eq!(
+            duration_until_next_transition_from(&tokyo),
+            Duration::from_secs(10 * 3600 + 1)
+        );
+        assert!(duration_until_next_theme_change("UTC") > Duration::from_secs(1));
+        assert!(duration_until_next_theme_change("UTC") <= Duration::from_secs(12 * 3600 + 61));
     }
 
     #[test]

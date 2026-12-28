@@ -617,6 +617,17 @@ pub struct ExportPage {
     editor: Rc<EditorPage>,
     store: Store,
     updating: Cell<bool>,
+    /// Two-second drive check, alive only while Export is mapped and on the
+    /// Configure step (issue #117: no idle wakeups while hidden).
+    drive_poll: Cell<Option<glib::SourceId>>,
+}
+
+impl Drop for ExportPage {
+    fn drop(&mut self) {
+        if let Some(id) = self.drive_poll.take() {
+            id.remove();
+        }
+    }
 }
 
 impl ExportPage {
@@ -671,6 +682,7 @@ impl ExportPage {
             editor,
             store,
             updating: Cell::new(false),
+            drive_poll: Cell::new(None),
         });
         page.install();
         page
@@ -713,22 +725,56 @@ impl ExportPage {
             if let Some(page) = weak.upgrade() {
                 page.on_open();
                 page.screen.focus_page();
+                page.sync_drive_poll();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.widget.connect_unmap(move |_| {
+            if let Some(page) = weak.upgrade() {
+                page.stop_drive_poll();
             }
         });
 
         // A drive can arrive at any moment. Two quiet checks a second are
         // enough for the To row to turn into the drive while the writer
-        // watches, and they stop as soon as the screen is hidden.
+        // watches; the timer starts only while Export is mapped and on the
+        // Configure step (issue #117).
+    }
+
+    fn stop_drive_poll(&self) {
+        if let Some(id) = self.drive_poll.take() {
+            id.remove();
+        }
+    }
+
+    fn sync_drive_poll(self: &Rc<Self>) {
+        let wanted = self.widget.is_mapped() && self.state.borrow().step == ExportStep::Configure;
+        if !wanted {
+            self.stop_drive_poll();
+            return;
+        }
+        if let Some(id) = self.drive_poll.take() {
+            self.drive_poll.set(Some(id));
+            return;
+        }
+        self.start_drive_poll();
+    }
+
+    fn start_drive_poll(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
-        glib::timeout_add_seconds_local(2, move || {
+        let id = glib::timeout_add_seconds_local(2, move || {
             let Some(page) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
             if page.widget.is_mapped() && page.state.borrow().step == ExportStep::Configure {
                 page.load_drives();
+                glib::ControlFlow::Continue
+            } else {
+                page.drive_poll.set(None);
+                glib::ControlFlow::Break
             }
-            glib::ControlFlow::Continue
         });
+        self.drive_poll.set(Some(id));
     }
 
     /// Open the screen with the choices it remembers. Used when Ctrl+E is
@@ -940,6 +986,16 @@ impl ExportPage {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn drive_poll_active(&self) -> bool {
+        if let Some(id) = self.drive_poll.take() {
+            self.drive_poll.set(Some(id));
+            true
+        } else {
+            false
+        }
+    }
+
     /// Whether the action is enabled, for the GTK scenario that plugs a drive
     /// in after the screen opened.
     #[cfg(test)]
@@ -1086,6 +1142,7 @@ impl ExportPage {
                 self.screen.set_hints(hints);
             }
         }
+        self.sync_drive_poll();
     }
 
     fn rebuild_rows(self: &Rc<Self>) {

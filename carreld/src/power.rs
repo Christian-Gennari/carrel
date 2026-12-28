@@ -52,57 +52,173 @@ impl BatteryStatus {
 #[async_trait]
 pub trait Power: Send + Sync {
     async fn battery(&self) -> Result<BatteryStatus>;
+
+    /// Wait for one indication that the battery may have changed. Returns
+    /// `Ok(())` on an event, or `Err` when the battery service is unavailable
+    /// or its signal stream ended (the daemon then falls back to a slow poll).
+    async fn watch_changes(&self) -> Result<()> {
+        bail!("battery change notifications are unavailable")
+    }
 }
 
-/// UPower over the system bus.
-#[derive(Debug, Default)]
-pub struct UPowerPower;
+/// A persistent connection slot: reuse one bus connection until it closes,
+/// and reconnect cleanly when the service restarts or a call fails.
+#[derive(Debug)]
+struct ConnectionCache<T> {
+    slot: Mutex<Option<T>>,
+}
+
+impl<T> Default for ConnectionCache<T> {
+    fn default() -> Self {
+        Self {
+            slot: Mutex::new(None),
+        }
+    }
+}
+
+impl<T: Clone> ConnectionCache<T> {
+    async fn get_or_connect<F, Fut>(&self, is_closed: impl Fn(&T) -> bool, connect: F) -> Result<T>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let mut slot = self.slot.lock().await;
+        if let Some(existing) = slot.as_ref() {
+            if !is_closed(existing) {
+                return Ok(existing.clone());
+            }
+        }
+        let fresh = connect().await?;
+        *slot = Some(fresh.clone());
+        Ok(fresh)
+    }
+
+    async fn clear(&self) {
+        *self.slot.lock().await = None;
+    }
+}
+
+/// UPower over the system bus, with one cached connection (issue #117).
+pub struct UPowerPower {
+    connection: ConnectionCache<Connection>,
+}
+
+impl Default for UPowerPower {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl UPowerPower {
     pub fn new() -> Self {
-        Self
+        Self {
+            connection: ConnectionCache::default(),
+        }
+    }
+
+    async fn connection(&self) -> Result<Connection> {
+        self.connection
+            .get_or_connect(
+                |connection| connection.is_closed(),
+                || async {
+                    Connection::system()
+                        .await
+                        .context("connect to the system bus to reach UPower")
+                },
+            )
+            .await
+    }
+
+    async fn forget_connection(&self) {
+        self.connection.clear().await;
+    }
+}
+
+async fn battery_with(connection: &Connection) -> Result<BatteryStatus> {
+    let upower = zbus::Proxy::new(connection, UPOWER, UPOWER_PATH, UPOWER).await?;
+
+    // Prefer the display device: UPower aggregates several batteries there.
+    if let Ok(path) = upower
+        .get_property::<zbus::zvariant::OwnedObjectPath>("DisplayDevice")
+        .await
+    {
+        if let Ok(status) = read_device(connection, path.as_str()).await {
+            return Ok(status);
+        }
+    }
+
+    let reply = upower.call_method("EnumerateDevices", &()).await?;
+    let devices: Vec<zbus::zvariant::OwnedObjectPath> = reply.body().deserialize()?;
+    let mut best: Option<BatteryStatus> = None;
+    for path in devices {
+        let Ok(status) = read_battery(connection, path.as_str()).await else {
+            continue;
+        };
+        if !status.present {
+            continue;
+        }
+        best = Some(match best {
+            Some(current) if current.percent <= status.percent => BatteryStatus {
+                present: true,
+                // Charging wins: the laptop is on the charger.
+                charging: current.charging || status.charging,
+                ..current
+            },
+            _ => status,
+        });
+    }
+    Ok(best.unwrap_or(BatteryStatus::UNKNOWN))
+}
+
+async fn watch_upower_changes(connection: &Connection) -> Result<()> {
+    let upower = zbus::Proxy::new(connection, UPOWER, UPOWER_PATH, UPOWER).await?;
+    // Reading the display device path also proves UPower is actually on the
+    // bus; an absent service returns an error and the daemon falls back to a
+    // slow poll instead of waiting forever on match rules.
+    let display: zbus::zvariant::OwnedObjectPath = upower
+        .get_property("DisplayDevice")
+        .await
+        .context("read UPower DisplayDevice")?;
+    let properties = zbus::Proxy::new(
+        connection,
+        UPOWER,
+        display.as_str(),
+        "org.freedesktop.DBus.Properties",
+    )
+    .await?;
+    let changed = properties.receive_signal("PropertiesChanged").await?;
+    let added = upower.receive_signal("DeviceAdded").await?;
+    let removed = upower.receive_signal("DeviceRemoved").await?;
+    let mut events =
+        futures_util::stream::select(changed, futures_util::stream::select(added, removed));
+    match events.next().await {
+        Some(_) => Ok(()),
+        None => bail!("the UPower signal stream ended"),
     }
 }
 
 #[async_trait]
 impl Power for UPowerPower {
     async fn battery(&self) -> Result<BatteryStatus> {
-        let connection = Connection::system()
-            .await
-            .context("connect to the system bus to reach UPower")?;
-        let upower = zbus::Proxy::new(&connection, UPOWER, UPOWER_PATH, UPOWER).await?;
-
-        // Prefer the display device: UPower aggregates several batteries there.
-        if let Ok(path) = upower
-            .get_property::<zbus::zvariant::OwnedObjectPath>("DisplayDevice")
-            .await
-        {
-            if let Ok(status) = read_device(&connection, path.as_str()).await {
-                return Ok(status);
+        let connection = self.connection().await?;
+        match battery_with(&connection).await {
+            Ok(status) => Ok(status),
+            Err(error) => {
+                self.forget_connection().await;
+                Err(error)
             }
         }
+    }
 
-        let reply = upower.call_method("EnumerateDevices", &()).await?;
-        let devices: Vec<zbus::zvariant::OwnedObjectPath> = reply.body().deserialize()?;
-        let mut best: Option<BatteryStatus> = None;
-        for path in devices {
-            let Ok(status) = read_battery(&connection, path.as_str()).await else {
-                continue;
-            };
-            if !status.present {
-                continue;
+    async fn watch_changes(&self) -> Result<()> {
+        let connection = self.connection().await?;
+        match watch_upower_changes(&connection).await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.forget_connection().await;
+                Err(error)
             }
-            best = Some(match best {
-                Some(current) if current.percent <= status.percent => BatteryStatus {
-                    present: true,
-                    // Charging wins: the laptop is on the charger.
-                    charging: current.charging || status.charging,
-                    ..current
-                },
-                _ => status,
-            });
         }
-        Ok(best.unwrap_or(BatteryStatus::UNKNOWN))
     }
 }
 
@@ -318,5 +434,96 @@ impl DelayGuard for LogindInhibitor {
             }
         }
         bail!("the logind signal stream ended")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[derive(Clone)]
+    struct FakeConnection {
+        id: u32,
+        closed: Arc<AtomicBool>,
+    }
+
+    #[tokio::test]
+    async fn the_upower_connection_is_reused_and_reconnects_after_close_or_clear() {
+        let cache: ConnectionCache<FakeConnection> = ConnectionCache::default();
+        let attempts = AtomicUsize::new(0);
+        let closed = Arc::new(AtomicBool::new(false));
+        let connect = || async {
+            let id = attempts.fetch_add(1, Ordering::SeqCst) as u32 + 1;
+            Ok(FakeConnection {
+                id,
+                closed: Arc::clone(&closed),
+            })
+        };
+
+        let first = cache
+            .get_or_connect(|c| c.closed.load(Ordering::SeqCst), connect)
+            .await
+            .unwrap();
+        let second = cache
+            .get_or_connect(|c| c.closed.load(Ordering::SeqCst), connect)
+            .await
+            .unwrap();
+        assert_eq!(first.id, 1);
+        assert_eq!(second.id, 1);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1, "reuse one connection");
+
+        closed.store(true, Ordering::SeqCst);
+        let third = cache
+            .get_or_connect(|c| c.closed.load(Ordering::SeqCst), connect)
+            .await
+            .unwrap();
+        assert_eq!(third.id, 2);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2, "reconnect after close");
+
+        cache.clear().await;
+        let fourth = cache
+            .get_or_connect(|c| c.closed.load(Ordering::SeqCst), connect)
+            .await
+            .unwrap();
+        assert_eq!(fourth.id, 3);
+        assert_eq!(attempts.load(Ordering::SeqCst), 3, "reconnect after error");
+    }
+
+    #[tokio::test]
+    async fn a_failed_reconnect_returns_an_error_and_does_not_poison_the_cache() {
+        let cache: ConnectionCache<FakeConnection> = ConnectionCache::default();
+        let failed: Result<FakeConnection> = cache
+            .get_or_connect(|_| false, || async { bail!("UPower is absent") })
+            .await;
+        assert!(failed.is_err());
+
+        let attempts = AtomicUsize::new(0);
+        let closed = Arc::new(AtomicBool::new(false));
+        let connected = cache
+            .get_or_connect(
+                |c| c.closed.load(Ordering::SeqCst),
+                || async {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    Ok(FakeConnection {
+                        id: 1,
+                        closed: Arc::clone(&closed),
+                    })
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(connected.id, 1);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn charging_states_include_charging_full_and_pending_charge() {
+        assert!(is_charging(UPOWER_STATE_CHARGING));
+        assert!(is_charging(UPOWER_STATE_FULLY_CHARGED));
+        assert!(is_charging(UPOWER_STATE_PENDING_CHARGE));
+        assert!(!is_charging(2)); // discharging
+        assert!(!is_charging(0));
     }
 }

@@ -78,6 +78,10 @@ struct DocInner {
     state: Mutex<DocState>,
     cv: Condvar,
     append_cv: Condvar,
+    /// Called from the worker thread when a save failure, rename error or
+    /// external change needs the editor's attention. The editor coalesces
+    /// bursts into one main-loop callback (issue #117).
+    notify: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     before_atomic_write: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -216,6 +220,7 @@ pub fn open(
         state: Mutex::new(state),
         cv: Condvar::new(),
         append_cv: Condvar::new(),
+        notify: Mutex::new(None),
         #[cfg(test)]
         before_atomic_write: Mutex::new(None),
     });
@@ -239,6 +244,13 @@ pub fn open(
 }
 
 impl Document {
+    /// Install a callback for save failures, rename errors and external file
+    /// changes. Called off the main loop, so the listener must only schedule
+    /// work on the GTK main loop.
+    pub fn set_notify(&self, callback: Arc<dyn Fn() + Send + Sync>) {
+        *self.inner.notify.lock().expect("document notify") = Some(callback);
+    }
+
     pub fn rel_path(&self) -> PathBuf {
         self.inner.location.lock().expect("location").rel.clone()
     }
@@ -418,6 +430,15 @@ impl Drop for Document {
     }
 }
 
+/// Tell the editor that a document status changed. Never holds a document
+/// lock while the listener runs.
+fn notify(inner: &DocInner) {
+    let callback = inner.notify.lock().expect("document notify").clone();
+    if let Some(callback) = callback {
+        callback();
+    }
+}
+
 /// Write every queued record to the journal. The journal lock keeps the file
 /// in queue order; the state lock is held only to take the queue.
 fn drain(inner: &DocInner, journal: &mut Journal) -> io::Result<()> {
@@ -453,6 +474,7 @@ fn append_loop(inner: Arc<DocInner>) {
         let result = drain(&inner, &mut inner.journal.lock().expect("journal mutex"));
         if let Err(error) = result {
             eprintln!("carrel: journal write failed: {error}");
+            notify(&inner);
             thread::sleep(inner.cfg.sync_interval);
         }
     }
@@ -470,6 +492,7 @@ fn move_document(inner: &DocInner) -> StoreResult<()> {
         // The save failure must reach the editor so it can restore the real
         // path; save_snapshot already set failed/out_of_space.
         inner.state.lock().expect("document state").rename_failed = true;
+        notify(inner);
         return Err(error);
     }
     let from = inner.location.lock().expect("location").clone();
@@ -485,6 +508,8 @@ fn move_document(inner: &DocInner) -> StoreResult<()> {
             state.out_of_space = true;
         }
         state.rename_failed = true;
+        drop(state);
+        notify(inner);
     }
     renamed.map_err(StoreError::Io)
 }
@@ -534,6 +559,10 @@ fn now_ms() -> u64 {
 /// Save a snapshot of the document without holding the state mutex across
 /// any disk access. Caller must hold `inner.save_lock`.
 fn save_snapshot(inner: &DocInner, require_idle: bool, always_sync: bool) -> StoreResult<()> {
+    let before = {
+        let state = inner.state.lock().expect("document state");
+        (state.failed, state.out_of_space)
+    };
     let result = write_snapshot(inner, require_idle, always_sync);
     if let Err(error) = &result {
         let mut state = inner.state.lock().expect("document state");
@@ -543,6 +572,13 @@ fn save_snapshot(inner: &DocInner, require_idle: bool, always_sync: bool) -> Sto
                 state.out_of_space = true;
             }
         }
+    }
+    let after = {
+        let state = inner.state.lock().expect("document state");
+        (state.failed, state.out_of_space)
+    };
+    if before != after || result.is_err() {
+        notify(inner);
     }
     result
 }
@@ -685,9 +721,17 @@ fn read_external(inner: &DocInner) {
     let Ok(text) = fs::read_to_string(&path) else {
         return;
     };
-    let mut state = inner.state.lock().expect("document state");
-    if fnv1a64(text.as_bytes()) != state.disk {
-        state.external = Some((text, state.disk));
+    let changed = {
+        let mut state = inner.state.lock().expect("document state");
+        if fnv1a64(text.as_bytes()) != state.disk {
+            state.external = Some((text, state.disk));
+            true
+        } else {
+            false
+        }
+    };
+    if changed {
+        notify(inner);
     }
 }
 
@@ -792,6 +836,8 @@ fn writer_loop(inner: Arc<DocInner>) {
                     if state.dirty {
                         state.dirty_since = Some(Instant::now());
                     }
+                    drop(state);
+                    notify(&inner);
                 }
             }
         }

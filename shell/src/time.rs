@@ -54,6 +54,15 @@ pub fn clock_text(time_zone: &str) -> Option<String> {
         .map(|text| text.to_string())
 }
 
+/// Whole seconds until the next wall-clock minute boundary in `time_zone`,
+/// clamped to 1..=60. Used for the one-shot bottom-line clock timer.
+pub fn seconds_until_next_minute(time_zone: &str) -> u8 {
+    let second = now(time_zone)
+        .map(|dt| dt.second().clamp(0, 59))
+        .unwrap_or(0) as u8;
+    (60 - second).clamp(1, 60)
+}
+
 /// Calendar date (`YYYY-MM-DD`) in `time_zone`.
 pub fn date(time_zone: &str) -> String {
     now(time_zone)
@@ -144,6 +153,14 @@ mod tests {
             utc_clock, tokyo_clock,
             "UTC and Asia/Tokyo are 9 hours apart"
         );
+    }
+
+    #[test]
+    fn the_next_minute_timer_waits_at_most_sixty_seconds() {
+        for zone in ["UTC", "Asia/Tokyo", "Europe/Stockholm", "Local time"] {
+            let seconds = seconds_until_next_minute(zone);
+            assert!((1..=60).contains(&seconds), "{zone}: {seconds}");
+        }
     }
 
     #[test]

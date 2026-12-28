@@ -16,7 +16,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
@@ -45,6 +45,15 @@ pub trait Backlight: fmt::Debug {
 
     /// Apply `percent` (clamped to 5..=100). Returns the clamped percentage.
     fn set_percent(&self, percent: u8) -> u8;
+
+    /// Turn the panel backlight fully off (raw 0) for idle screen-off. Only
+    /// the idle controller calls this; user brightness controls never do.
+    fn blank(&self);
+
+    /// True while [`Backlight::blank`] has turned the panel off.
+    fn blanked(&self) -> bool {
+        false
+    }
 
     /// True only while the hardware reports raw brightness 0 and needs the
     /// safe floor written back on startup.
@@ -251,6 +260,7 @@ impl BrightnessWorker {
         brightness_path: PathBuf,
         max_brightness: u64,
         percent: Arc<AtomicU8>,
+        blanked: Arc<AtomicBool>,
     ) -> Option<Self> {
         let shared = Arc::new((
             Mutex::new(WorkerState {
@@ -262,6 +272,7 @@ impl BrightnessWorker {
         ));
         let worker_shared = Arc::clone(&shared);
         let worker_percent = Arc::clone(&percent);
+        let worker_blanked = Arc::clone(&blanked);
         let spawned = thread::Builder::new()
             .name("carrel-backlight".to_owned())
             .spawn(move || {
@@ -270,6 +281,7 @@ impl BrightnessWorker {
                     brightness_path,
                     max_brightness,
                     worker_percent,
+                    worker_blanked,
                 )
             });
         match spawned {
@@ -281,7 +293,7 @@ impl BrightnessWorker {
         }
     }
 
-    fn send(&self, device: String, raw: u64, percent: u8) {
+    fn send(&self, device: String, raw: u64, percent: Option<u8>) {
         let (lock, ready) = &*self.shared;
         let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         state.generation = state.generation.wrapping_add(1);
@@ -290,7 +302,9 @@ impl BrightnessWorker {
             raw,
             generation: state.generation,
         });
-        self.percent.store(percent, Ordering::Relaxed);
+        if let Some(percent) = percent {
+            self.percent.store(percent, Ordering::Relaxed);
+        }
         ready.notify_one();
     }
 }
@@ -316,6 +330,7 @@ fn resync_percent_if_latest(
     path: &Path,
     max_brightness: u64,
     percent: &AtomicU8,
+    blanked: &AtomicBool,
 ) {
     let Some(actual) = read_number(path) else {
         return;
@@ -324,6 +339,7 @@ fn resync_percent_if_latest(
     let state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if state.generation == generation && state.pending.is_none() {
         percent.store(raw_to_percent(actual, max_brightness), Ordering::Relaxed);
+        blanked.store(actual == 0, Ordering::Relaxed);
     }
 }
 
@@ -332,6 +348,7 @@ fn run_brightness_worker(
     brightness_path: PathBuf,
     max_brightness: u64,
     percent: Arc<AtomicU8>,
+    blanked: Arc<AtomicBool>,
 ) {
     let (lock, ready) = &*shared;
     let mut connection: Option<zbus::blocking::Connection> = None;
@@ -364,6 +381,7 @@ fn run_brightness_worker(
                         &brightness_path,
                         max_brightness,
                         &percent,
+                        &blanked,
                     );
                     continue;
                 }
@@ -381,6 +399,7 @@ fn run_brightness_worker(
                 &brightness_path,
                 max_brightness,
                 &percent,
+                &blanked,
             );
         }
     }
@@ -407,6 +426,7 @@ pub struct SysBacklight {
     device: Option<String>,
     max_brightness: u64,
     percent: Arc<AtomicU8>,
+    blanked: Arc<AtomicBool>,
     dark: bool,
     worker: Option<BrightnessWorker>,
 }
@@ -417,6 +437,7 @@ impl fmt::Debug for SysBacklight {
             .field("device", &self.device)
             .field("max_brightness", &self.max_brightness)
             .field("percent", &self.percent())
+            .field("blanked", &self.blanked())
             .field("dark", &self.dark)
             .finish()
     }
@@ -435,6 +456,7 @@ impl SysBacklight {
                 device: None,
                 max_brightness: 0,
                 percent: Arc::new(AtomicU8::new(MAX_BRIGHTNESS_PERCENT)),
+                blanked: Arc::new(AtomicBool::new(false)),
                 dark: false,
                 worker: None,
             };
@@ -442,13 +464,20 @@ impl SysBacklight {
         let initial = raw_to_percent(found.brightness, found.max_brightness);
         let dark = found.brightness == 0;
         let percent = Arc::new(AtomicU8::new(initial));
+        let blanked = Arc::new(AtomicBool::new(dark));
         let brightness_path = sysfs_dir.join(&found.name).join("brightness");
         Self {
             device: Some(found.name),
             max_brightness: found.max_brightness,
             percent: Arc::clone(&percent),
+            blanked: Arc::clone(&blanked),
             dark,
-            worker: BrightnessWorker::spawn(brightness_path, found.max_brightness, percent),
+            worker: BrightnessWorker::spawn(
+                brightness_path,
+                found.max_brightness,
+                percent,
+                blanked,
+            ),
         }
     }
 
@@ -474,11 +503,23 @@ impl Backlight for SysBacklight {
         let percent = clamp_percent(percent);
         if let (Some(device), Some(worker)) = (self.device.as_ref(), self.worker.as_ref()) {
             let raw = percent_to_raw(percent, self.max_brightness);
-            worker.send(device.clone(), raw, percent);
+            worker.send(device.clone(), raw, Some(percent));
+            self.blanked.store(false, Ordering::Relaxed);
         } else {
             self.percent.store(percent, Ordering::Relaxed);
         }
         percent
+    }
+
+    fn blank(&self) {
+        if let (Some(device), Some(worker)) = (self.device.as_ref(), self.worker.as_ref()) {
+            worker.send(device.clone(), 0, None);
+            self.blanked.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn blanked(&self) -> bool {
+        self.blanked.load(Ordering::Relaxed)
     }
 
     fn is_dark(&self) -> bool {
@@ -496,6 +537,7 @@ struct FakeState {
     max_brightness: u64,
     percent: Cell<u8>,
     raw: Cell<u64>,
+    blanked: Cell<bool>,
     writes: RefCell<Vec<u64>>,
     set_calls: Cell<usize>,
 }
@@ -518,6 +560,7 @@ impl FakeBacklight {
                 max_brightness,
                 percent: Cell::new(percent),
                 raw: Cell::new(raw),
+                blanked: Cell::new(false),
                 writes: RefCell::new(Vec::new()),
                 set_calls: Cell::new(0),
             }),
@@ -533,6 +576,7 @@ impl FakeBacklight {
                 max_brightness,
                 percent: Cell::new(raw_to_percent(raw, max_brightness)),
                 raw: Cell::new(raw),
+                blanked: Cell::new(raw == 0),
                 writes: RefCell::new(Vec::new()),
                 set_calls: Cell::new(0),
             }),
@@ -547,6 +591,7 @@ impl FakeBacklight {
                 max_brightness: 0,
                 percent: Cell::new(MAX_BRIGHTNESS_PERCENT),
                 raw: Cell::new(0),
+                blanked: Cell::new(false),
                 writes: RefCell::new(Vec::new()),
                 set_calls: Cell::new(0),
             }),
@@ -574,6 +619,10 @@ impl FakeBacklight {
     pub fn max_brightness(&self) -> u64 {
         self.state.max_brightness
     }
+
+    pub fn blanked(&self) -> bool {
+        self.state.blanked.get()
+    }
 }
 
 impl Backlight for FakeBacklight {
@@ -593,9 +642,24 @@ impl Backlight for FakeBacklight {
         let raw = percent_to_raw(percent, self.state.max_brightness);
         self.state.raw.set(raw);
         self.state.percent.set(percent);
+        self.state.blanked.set(false);
         self.state.set_calls.set(self.state.set_calls.get() + 1);
         self.state.writes.borrow_mut().push(raw);
         percent
+    }
+
+    fn blank(&self) {
+        if !self.state.available {
+            return;
+        }
+        self.state.raw.set(0);
+        self.state.blanked.set(true);
+        self.state.set_calls.set(self.state.set_calls.get() + 1);
+        self.state.writes.borrow_mut().push(0);
+    }
+
+    fn blanked(&self) -> bool {
+        self.state.blanked.get()
     }
 
     fn is_dark(&self) -> bool {
@@ -762,6 +826,33 @@ mod tests {
         assert_eq!(step_percent(0, -1), 5);
         assert_eq!(step_percent(60, -20), 5);
         assert_eq!(step_percent(60, 20), 100);
+    }
+
+    #[test]
+    fn blank_sends_raw_zero_but_set_percent_never_goes_below_the_floor() {
+        let fake = FakeBacklight::new(60, 1000);
+        fake.blank();
+        assert!(fake.blanked());
+        assert_eq!(fake.raw(), 0);
+        assert_eq!(fake.writes(), vec![0]);
+        // `percent()` stays a valid 5..=100 reading while the panel is off.
+        assert_eq!(fake.percent(), 60);
+
+        let restored = fake.set_percent(0);
+        assert_eq!(restored, MIN_BRIGHTNESS_PERCENT);
+        assert!(!fake.blanked());
+        assert_eq!(fake.raw(), 50);
+        assert_eq!(fake.writes(), vec![0, 50]);
+        for percent in 0..=100u8 {
+            let fake = FakeBacklight::new(60, 1000);
+            fake.blank();
+            fake.set_percent(percent);
+            assert!(
+                fake.raw() >= 1,
+                "set_percent({percent}) must never send raw 0"
+            );
+            assert_eq!(fake.raw(), percent_to_raw(percent.clamp(5, 100), 1000));
+        }
     }
 
     #[test]
@@ -953,11 +1044,13 @@ mod tests {
             Condvar::new(),
         );
         let percent = AtomicU8::new(45);
+        let blanked = AtomicBool::new(false);
 
         // When generation 1 is still the latest and nothing newer is pending,
         // a failed write resyncs cached percent back to the sysfs reading (40%).
-        resync_percent_if_latest(&shared, 1, &brightness_path, 1000, &percent);
+        resync_percent_if_latest(&shared, 1, &brightness_path, 1000, &percent, &blanked);
         assert_eq!(percent.load(Ordering::Relaxed), 40);
+        assert!(!blanked.load(Ordering::Relaxed));
 
         // If a newer write (generation 2, 50%) is queued before generation 1's
         // failure finishes resyncing, the stale resync must NOT overwrite 50%.
@@ -971,7 +1064,7 @@ mod tests {
             });
             percent.store(50, Ordering::Relaxed);
         }
-        resync_percent_if_latest(&shared, 1, &brightness_path, 1000, &percent);
+        resync_percent_if_latest(&shared, 1, &brightness_path, 1000, &percent, &blanked);
         assert_eq!(percent.load(Ordering::Relaxed), 50);
     }
 }
