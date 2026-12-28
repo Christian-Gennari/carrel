@@ -299,6 +299,56 @@ mod tests {
     }
 
     #[test]
+    fn a_full_disk_state_write_keeps_the_old_cursor_and_file_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = SyncState::from_dir(dir.path()).unwrap();
+        state.set_cursor("5").unwrap();
+        let id = Uuid::now_v7();
+        let file = FileState {
+            file_id: id,
+            path: "a.md".into(),
+            rev: 1,
+            hash: "h1".into(),
+            deleted: false,
+            modified_at: 10,
+        };
+        state.upsert(&file).unwrap();
+
+        // Force SQLITE_FULL by making the database unable to grow.
+        let pages: i64 = state
+            .conn
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap();
+        state
+            .conn
+            .execute_batch(&format!("PRAGMA max_page_count = {pages};"))
+            .unwrap();
+        let huge = "x".repeat(200_000);
+        let error = state.set_cursor(&huge).unwrap_err();
+        assert!(
+            format!("{error:#}").to_lowercase().contains("full"),
+            "{error:#}"
+        );
+        assert_eq!(state.cursor().unwrap(), "5");
+
+        let mut changed = file.clone();
+        changed.path = huge;
+        let error = state.upsert(&changed).unwrap_err();
+        assert!(
+            format!("{error:#}").to_lowercase().contains("full"),
+            "{error:#}"
+        );
+        assert_eq!(state.file_by_id(id).unwrap(), Some(file));
+
+        state
+            .conn
+            .execute_batch("PRAGMA max_page_count = 100000;")
+            .unwrap();
+        state.set_cursor("6").unwrap();
+        assert_eq!(state.cursor().unwrap(), "6");
+    }
+
+    #[test]
     fn path_prefers_live_rows() {
         let dir = tempfile::tempdir().unwrap();
         let mut state = SyncState::from_dir(dir.path()).unwrap();

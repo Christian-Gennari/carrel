@@ -184,7 +184,7 @@ async fn main() -> Result<()> {
         Command::Pair(args) => run_pair(args).await,
         Command::GdrivePair(args) => run_gdrive_pair(args).await,
         Command::GdriveSync(args) => run_gdrive_sync(args).await,
-        Command::Update(args) => run_update(args),
+        Command::Update(args) => run_update(args).await,
         Command::Clock(args) => run_clock(args).await,
     }
 }
@@ -210,17 +210,24 @@ async fn run_clock(args: ClockArgs) -> Result<()> {
 /// `carreld update`: check/download a signed release inside a short radio
 /// window.  This is the manual equivalent of the update part of a sync
 /// session, used by tests and service technicians.
-fn run_update(args: UpdateArgs) -> Result<()> {
+async fn run_update(args: UpdateArgs) -> Result<()> {
     let radio = Arc::new(RadioManager::new(Arc::new(SysfsRfkill::new())));
     let _guard = radio.hold("update")?;
-    let updater = Updater::new(&args.state).with_url(args.url);
-    let state = updater.check_and_stage()?;
-    println!("{}", state.wire());
-    if args.apply {
-        updater.apply()?;
-        println!("applying");
-    }
-    Ok(())
+    let state_dir = args.state.clone();
+    let url = args.url.clone();
+    let apply = args.apply;
+    tokio::task::spawn_blocking(move || {
+        let updater = Updater::new(&state_dir).with_url(url);
+        let state = updater.check_and_stage()?;
+        println!("{}", state.wire());
+        if apply {
+            updater.apply()?;
+            println!("applying");
+        }
+        Ok(())
+    })
+    .await
+    .context("update task stopped")?
 }
 
 async fn run_sync(args: SyncArgs) -> Result<()> {

@@ -5,8 +5,7 @@
 
 use std::fmt;
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -165,23 +164,15 @@ pub(crate) fn read_document(path: &Path) -> Result<toml::Table> {
     }
 }
 
-/// Write a file that contains credentials: mode 0600, synced to disk.
+/// Write a file that contains credentials: mode 0600, synced to disk. The
+/// atomic replace means a full disk leaves the previous configuration intact.
 pub(crate) fn write_private(path: &Path, text: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
         fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).ok();
     }
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .with_context(|| format!("write {}", path.display()))?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).ok();
-    Ok(())
+    crate::disk::write_atomic_mode(path, text.as_bytes(), Some(0o600))
+        .with_context(|| format!("write {}", path.display()))
 }
 
 #[cfg(test)]
@@ -277,6 +268,32 @@ mod tests {
         assert!(config.server_name.is_none(), "{config:?}");
         let text = fs::read_to_string(SyncConfig::path(dir.path())).unwrap();
         assert!(text.contains("[gdrive]"), "{text}");
+    }
+
+    #[test]
+    fn a_full_disk_config_save_keeps_the_previous_file() {
+        let dir = tempfile::tempdir().unwrap();
+        sample().save(dir.path()).unwrap();
+        let before = fs::read(SyncConfig::path(dir.path())).unwrap();
+
+        let mut updated = sample();
+        updated.token = "new-token".into();
+        let fault = crate::disk::enospc_on_sync(dir.path());
+        let error = updated.save(dir.path()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("No space left on device"),
+            "{error:#}"
+        );
+        assert_eq!(fs::read(SyncConfig::path(dir.path())).unwrap(), before);
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["sync.toml"], "no temp config file remains");
+        drop(fault);
+
+        updated.save(dir.path()).unwrap();
+        assert_eq!(SyncConfig::load(dir.path()).unwrap(), updated);
     }
 
     #[test]

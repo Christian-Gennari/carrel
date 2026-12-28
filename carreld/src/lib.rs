@@ -9,6 +9,7 @@ pub mod clock;
 pub mod config;
 pub mod daemon;
 pub mod dbus;
+pub mod disk;
 pub mod export;
 pub mod gdrive;
 pub mod history;

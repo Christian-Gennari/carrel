@@ -13,8 +13,8 @@
 //! window.  `ApplyUpdate` only moves the already verified payload into place
 //! and starts `carrel-update.service`, which applies it and reboots.
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread::sleep;
@@ -29,6 +29,12 @@ pub const UPDATE_URL_FILE: &str = "/usr/lib/carrel/update-url";
 pub const SYSUPDATE: &str = "/usr/lib/systemd/systemd-sysupdate";
 const STATUS_FILE: &str = "status.json";
 const READY_FILE: &str = "ready";
+
+/// Spare space kept free besides the downloaded payload for metadata, the
+/// status file, and a few drafts saved while the download runs.
+pub const UPDATE_SPACE_MARGIN: u64 = 64 * 1024 * 1024;
+/// Timeout for the manifest and HEAD size requests.
+const SIZE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The update state as `UpdateStatus()` returns it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +127,10 @@ pub struct Updater {
     /// The running release (`IMAGE_VERSION` in os-release). A release that is
     /// not newer is never offered.
     running: Option<String>,
+    #[cfg(test)]
+    manifest_sizes: Option<Vec<(String, u64)>>,
+    #[cfg(test)]
+    free_space: Option<u64>,
 }
 
 impl Updater {
@@ -155,6 +165,10 @@ impl Updater {
             systemctl,
             slot,
             running,
+            #[cfg(test)]
+            manifest_sizes: None,
+            #[cfg(test)]
+            free_space: None,
         }
     }
 
@@ -196,13 +210,85 @@ impl Updater {
         fs::create_dir_all(&self.dir)
             .with_context(|| format!("create update directory {}", self.dir.display()))?;
         let path = self.dir.join(STATUS_FILE);
-        let temporary = path.with_extension("json.tmp");
         let text = serde_json::to_vec(state)?;
-        let mut file = fs::File::create(&temporary)?;
-        file.write_all(&text)?;
-        file.sync_all()?;
-        fs::rename(&temporary, &path)?;
-        Ok(())
+        crate::disk::write_atomic(&path, &text)
+            .with_context(|| format!("write update status {}", path.display()))
+    }
+
+    fn fetch_manifest(&self, url: &str) -> Result<Vec<u8>> {
+        #[cfg(test)]
+        if let Some(sizes) = &self.manifest_sizes {
+            let body: String = sizes
+                .iter()
+                .map(|(name, _)| format!("{:064x}  {}\n", 0, name))
+                .collect();
+            return Ok(body.into_bytes());
+        }
+        let manifest_url = format!("{}/SHA256SUMS", url.trim_end_matches('/'));
+        let client = reqwest::blocking::Client::builder()
+            .timeout(SIZE_TIMEOUT)
+            .user_agent(format!("carreld/{}", env!("CARGO_PKG_VERSION")))
+            .build()
+            .context("build the update HTTP client")?;
+        let response = client
+            .get(&manifest_url)
+            .send()
+            .with_context(|| format!("fetch {manifest_url}"))?
+            .error_for_status()
+            .with_context(|| format!("fetch {manifest_url}"))?;
+        Ok(response.bytes().context("read SHA256SUMS")?.to_vec())
+    }
+
+    fn content_length(&self, url: &str, name: &str) -> Result<u64> {
+        #[cfg(test)]
+        if let Some(sizes) = &self.manifest_sizes {
+            if let Some((_, size)) = sizes.iter().find(|(file, _)| file == name) {
+                return Ok(*size);
+            }
+        }
+        let target = format!("{}/{}", url.trim_end_matches('/'), name);
+        let client = reqwest::blocking::Client::builder()
+            .timeout(SIZE_TIMEOUT)
+            .user_agent(format!("carreld/{}", env!("CARGO_PKG_VERSION")))
+            .build()
+            .context("build the update HTTP client")?;
+        let response = client
+            .head(&target)
+            .send()
+            .with_context(|| format!("ask the size of {name}"))?;
+        if !response.status().is_success() {
+            bail!("ask the size of {name}: HTTP {}", response.status());
+        }
+        response
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .with_context(|| format!("{name} has no Content-Length"))
+    }
+
+    fn available_space(&self, path: &Path) -> Result<u64> {
+        #[cfg(test)]
+        if let Some(bytes) = self.free_space {
+            return Ok(bytes);
+        }
+        crate::disk::free_bytes(path)
+            .with_context(|| format!("check free space on {}", path.display()))
+    }
+
+    /// Total bytes the release files will take in the staging directory and
+    /// the free space of the filesystem that holds it. `/var/tmp` is on the
+    /// same `/data` partition on Carrel; when it is a separate filesystem we
+    /// check the smaller of the two.
+    fn update_payload_bytes(&self, url: &str, version: &str, other_slot: char) -> Result<u64> {
+        let manifest = self.fetch_manifest(url)?;
+        let names = manifest_names(&manifest)?;
+        let required = required_payload_files(&names, version, other_slot)?;
+        let mut total = 0u64;
+        for name in &required {
+            total = total.saturating_add(self.content_length(url, name)?);
+        }
+        Ok(total)
     }
 
     /// Check the release URL and download the newest release into the staging
@@ -264,18 +350,86 @@ impl Updater {
         // Remove files from an older staged version so the progress count and
         // the eventual payload only contain this release.
         remove_staged_files(&staged, &version)?;
-        self.run_update(&definitions, &staged, 4, "sysupdate.log")?;
 
-        // The kernel and initrds are versioned by the kernel, not the
-        // release, so they are a second sysupdate pass.  A release without
-        // them (up to 0.2.2) makes this a no-op.
-        let kernel_definitions = self.write_kernel_definitions(&url, &staged)?;
-        self.run_update(&kernel_definitions, &staged, 5, "sysupdate-kernel.log")?;
+        // Refuse a download that cannot fit before systemd-sysupdate starts,
+        // so the last free bytes are not consumed by a partial payload.
+        let payload_bytes = match self.update_payload_bytes(&url, &version, other) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&staged);
+                let _ = fs::remove_file(self.dir.join(READY_FILE));
+                let message = format!("could not read the release sizes: {error:#}");
+                let state = UpdateState::error(&message);
+                let _ = self.write_status(&state);
+                bail!("{message}");
+            }
+        };
+        let needed = payload_bytes.saturating_add(UPDATE_SPACE_MARGIN);
+        let available_bytes = match self.available_space(&staged) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&staged);
+                let _ = fs::remove_file(self.dir.join(READY_FILE));
+                let message = format!("could not check free space for the update: {error:#}");
+                let state = UpdateState::error(&message);
+                let _ = self.write_status(&state);
+                bail!("{message}");
+            }
+        };
+        let var_tmp = Path::new("/var/tmp");
+        let available_bytes = if var_tmp.is_dir() {
+            match self.available_space(var_tmp) {
+                Ok(var_available) => available_bytes.min(var_available),
+                Err(_) => available_bytes,
+            }
+        } else {
+            available_bytes
+        };
+        if available_bytes < needed {
+            let _ = fs::remove_dir_all(&staged);
+            let _ = fs::remove_file(self.dir.join(READY_FILE));
+            let message = format!(
+                "not enough free space for update {version}: need {} (payload {} plus {} spare), only {} available",
+                crate::disk::format_bytes(needed),
+                crate::disk::format_bytes(payload_bytes),
+                crate::disk::format_bytes(UPDATE_SPACE_MARGIN),
+                crate::disk::format_bytes(available_bytes),
+            );
+            let state = UpdateState::error(&message);
+            let _ = self.write_status(&state);
+            bail!("{message}");
+        }
 
-        let ready = UpdateState::ready(&version);
-        fs::write(self.dir.join(READY_FILE), format!("{version}\n"))?;
-        self.write_status(&ready)?;
-        Ok(ready)
+        let result = (|| -> Result<()> {
+            self.run_update(&definitions, &staged, 4, "sysupdate.log")?;
+
+            // The kernel and initrds are versioned by the kernel, not the
+            // release, so they are a second sysupdate pass. A release without
+            // them (up to 0.2.2) makes this a no-op.
+            let kernel_definitions = self.write_kernel_definitions(&url, &staged)?;
+            self.run_update(&kernel_definitions, &staged, 5, "sysupdate-kernel.log")?;
+
+            let ready = UpdateState::ready(&version);
+            crate::disk::write_atomic(
+                &self.dir.join(READY_FILE),
+                format!("{version}\n").as_bytes(),
+            )?;
+            self.write_status(&ready)?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => Ok(UpdateState::ready(&version)),
+            Err(error) => {
+                // A failed download (ENOSPC or any sysupdate error) must not
+                // leave partial files eating the last free space.
+                let _ = fs::remove_dir_all(&staged);
+                let _ = fs::remove_file(self.dir.join(READY_FILE));
+                let message = format!("{error:#}");
+                let state = UpdateState::error(&message);
+                let _ = self.write_status(&state);
+                Err(error)
+            }
+        }
     }
 
     /// Run one sysupdate pass and report the staged-file percentage until it
@@ -303,8 +457,6 @@ impl Updater {
             if let Some(status) = child.try_wait()? {
                 if !status.success() {
                     let message = read_tail(&log_path, 400);
-                    let state = UpdateState::error(message.clone());
-                    self.write_status(&state)?;
                     bail!("downloading update failed: {message}");
                 }
                 break;
@@ -462,6 +614,56 @@ fn current_slot() -> Option<char> {
         .and_then(|value| value.chars().next())
 }
 
+/// Names in a `SHA256SUMS` manifest, ignoring the hashes.
+fn manifest_names(manifest: &[u8]) -> Result<Vec<String>> {
+    let text = std::str::from_utf8(manifest).context("SHA256SUMS is not UTF-8")?;
+    let mut names = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some(name) = line.split_whitespace().nth(1) else {
+            bail!("malformed SHA256SUMS line: {line}");
+        };
+        names.push(name.trim_start_matches('*').to_owned());
+    }
+    if names.is_empty() {
+        bail!("SHA256SUMS has no files");
+    }
+    Ok(names)
+}
+
+/// The files systemd-sysupdate will download for `version` into the other
+/// slot, from the manifest names. The kernel archive (when the release has
+/// one) carries the kernel version, not the release version.
+fn required_payload_files(
+    names: &[String],
+    version: &str,
+    other_slot: char,
+) -> Result<Vec<String>> {
+    let present: BTreeMap<&str, ()> = names.iter().map(|name| (name.as_str(), ())).collect();
+    let mut required = Vec::new();
+    for name in [
+        format!("carrel-root-{version}.raw"),
+        format!("carrel-verity-{version}.raw"),
+        format!("carrel-verity-sig-{version}.sig"),
+        format!("carrel-{other_slot}-{version}.conf"),
+    ] {
+        if !present.contains_key(name.as_str()) {
+            bail!("SHA256SUMS is missing {name}");
+        }
+        required.push(name);
+    }
+    for name in names
+        .iter()
+        .filter(|name| name.starts_with("carrel-kernel-") && name.ends_with(".tar"))
+    {
+        required.push(name.clone());
+    }
+    Ok(required)
+}
+
 fn remove_staged_files(staged: &Path, version: &str) -> Result<()> {
     for entry in fs::read_dir(staged)? {
         let entry = entry?;
@@ -555,6 +757,8 @@ mod tests {
             systemctl: PathBuf::from("/bin/false"),
             slot: Some('a'),
             running: None,
+            manifest_sizes: None,
+            free_space: None,
         };
         updater.write_status(&UpdateState::ready("0.2.0")).unwrap();
         assert_eq!(updater.status(), UpdateState::ready("0.2.0"));
@@ -568,6 +772,8 @@ mod tests {
             systemctl: PathBuf::from("/bin/false"),
             slot: Some('a'),
             running: Some(running.into()),
+            manifest_sizes: None,
+            free_space: None,
         }
     }
 
@@ -646,6 +852,8 @@ mod tests {
             systemctl: PathBuf::from("/bin/false"),
             slot: Some('a'),
             running: None,
+            manifest_sizes: None,
+            free_space: None,
         };
         let error = updater.apply().unwrap_err().to_string();
         assert!(error.contains("no update is ready"), "{error}");
@@ -677,11 +885,175 @@ mod tests {
             systemctl: script,
             slot: Some('a'),
             running: None,
+            manifest_sizes: None,
+            free_space: None,
         };
         updater.write_status(&UpdateState::ready("0.2.0")).unwrap();
         updater.apply().unwrap();
         assert!(dir.join("payload/carrel-root-b-0.2.0.raw").is_file());
         assert!(!staged.exists());
         assert!(marker.is_file());
+    }
+
+    #[test]
+    fn manifest_names_and_required_files_cover_this_release_and_slot() {
+        let manifest = b"aaaa  carrel-root-0.3.0.raw\nbbbb  carrel-verity-0.3.0.raw\ncccc  carrel-verity-sig-0.3.0.sig\ndddd  carrel-a-0.3.0.conf\neeee  carrel-b-0.3.0.conf\nffff  carrel-kernel-6.12.116+deb13-amd64.tar\n";
+        let names = manifest_names(manifest).unwrap();
+        let required = required_payload_files(&names, "0.3.0", 'b').unwrap();
+        assert_eq!(
+            required,
+            vec![
+                "carrel-root-0.3.0.raw",
+                "carrel-verity-0.3.0.raw",
+                "carrel-verity-sig-0.3.0.sig",
+                "carrel-b-0.3.0.conf",
+                "carrel-kernel-6.12.116+deb13-amd64.tar",
+            ]
+        );
+        assert!(required_payload_files(&names, "0.3.1", 'b').is_err());
+        // Releases before the kernel archive are still accepted.
+        let old = manifest_names(
+            b"aaaa  carrel-root-0.2.1.raw\n\
+              bbbb  carrel-verity-0.2.1.raw\n\
+              cccc  carrel-verity-sig-0.2.1.sig\n\
+              dddd  carrel-b-0.2.1.conf\n",
+        )
+        .unwrap();
+        assert_eq!(required_payload_files(&old, "0.2.1", 'b').unwrap().len(), 4);
+    }
+
+    fn shell_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
+        let mut permissions = fs::metadata(path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions).unwrap();
+    }
+
+    fn staging_updater(temp: &TempDir, script: &Path) -> Updater {
+        Updater {
+            dir: temp.path().join("update"),
+            url: Some("https://example.invalid/".into()),
+            sysupdate: script.to_path_buf(),
+            systemctl: PathBuf::from("/bin/false"),
+            slot: Some('a'),
+            running: Some("0.2.10".into()),
+            manifest_sizes: Some(vec![
+                ("carrel-root-0.3.0.raw".into(), 200 * 1024 * 1024),
+                ("carrel-verity-0.3.0.raw".into(), 50 * 1024 * 1024),
+                ("carrel-verity-sig-0.3.0.sig".into(), 4 * 1024),
+                ("carrel-b-0.3.0.conf".into(), 1024),
+                (
+                    "carrel-kernel-6.12.116+deb13-amd64.tar".into(),
+                    30 * 1024 * 1024,
+                ),
+            ]),
+            free_space: None,
+        }
+    }
+
+    #[test]
+    fn an_update_that_does_not_fit_is_refused_before_downloading() {
+        let temp = TempDir::new().unwrap();
+        let marker = temp.path().join("update-called");
+        let script = temp.path().join("sysupdate");
+        shell_script(
+            &script,
+            &format!(
+                "for arg in \"$@\"; do last=$arg; done\n\
+                 if [ \"$last\" = check-new ]; then echo 0.3.0; exit 0; fi\n\
+                 touch '{}'\n\
+                 exit 0\n",
+                marker.display()
+            ),
+        );
+        let mut updater = staging_updater(&temp, &script);
+        updater.free_space = Some(300 * 1024 * 1024);
+        let error = updater.check_and_stage().unwrap_err().to_string();
+        assert!(
+            error.contains("not enough free space for update 0.3.0"),
+            "{error}"
+        );
+        assert!(error.contains("need"), "{error}");
+        assert!(error.contains("available"), "{error}");
+        assert!(
+            error.contains("300 MB"),
+            "the message names available space: {error}"
+        );
+        assert!(!marker.exists(), "sysupdate update must not start");
+        assert!(!updater.dir.join("staged").exists(), "no partial staging");
+        assert!(!updater.dir.join(READY_FILE).exists());
+        let state = updater.status();
+        assert_eq!(state.state, "error");
+        assert!(state
+            .message
+            .unwrap_or_default()
+            .contains("not enough free space"));
+    }
+
+    #[test]
+    fn a_failed_download_cleans_partial_staging_files() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join("update");
+        let staged = dir.join("staged");
+        let script = temp.path().join("sysupdate");
+        shell_script(
+            &script,
+            &format!(
+                "for arg in \"$@\"; do last=$arg; done\n\
+                 if [ \"$last\" = check-new ]; then echo 0.3.0; exit 0; fi\n\
+                 mkdir -p '{}'\n\
+                 echo partial > '{}/carrel-root-0.3.0.raw'\n\
+                 echo failed >&2\n\
+                 exit 1\n",
+                staged.display(),
+                staged.display()
+            ),
+        );
+        let mut updater = staging_updater(&temp, &script);
+        updater.free_space = Some(4 * 1024 * 1024 * 1024);
+        assert!(updater.check_and_stage().is_err());
+        assert!(!staged.exists(), "partial staging files are removed");
+        assert!(!updater.dir.join(READY_FILE).exists());
+        let state = updater.status();
+        assert_eq!(state.state, "error");
+        assert!(state
+            .message
+            .unwrap_or_default()
+            .contains("downloading update failed"));
+    }
+
+    #[tokio::test]
+    async fn the_blocking_update_client_builds_inside_spawn_blocking() {
+        // The daemon calls check_and_stage from spawn_blocking; reqwest's
+        // blocking client must not panic in that context.
+        let result = tokio::task::spawn_blocking(|| {
+            reqwest::blocking::Client::builder()
+                .user_agent("carreld-test")
+                .build()
+                .map(|_| ())
+        })
+        .await
+        .expect("blocking task");
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn an_update_that_fits_downloads_and_becomes_ready() {
+        let temp = TempDir::new().unwrap();
+        let script = temp.path().join("sysupdate");
+        shell_script(
+            &script,
+            "for arg in \"$@\"; do last=$arg; done\n\
+             if [ \"$last\" = check-new ]; then echo 0.3.0; fi\n\
+             exit 0\n",
+        );
+        let mut updater = staging_updater(&temp, &script);
+        updater.free_space = Some(4 * 1024 * 1024 * 1024);
+        let state = updater.check_and_stage().unwrap();
+        assert_eq!(state.state, "ready");
+        assert_eq!(state.version.as_deref(), Some("0.3.0"));
+        assert!(updater.dir.join(READY_FILE).is_file());
+        assert_eq!(updater.status().state, "ready");
     }
 }
