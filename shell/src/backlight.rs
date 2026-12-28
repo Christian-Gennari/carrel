@@ -14,7 +14,7 @@
 use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -75,8 +75,9 @@ pub fn percent_to_raw(percent: u8, max: u64) -> u64 {
     if max == 0 {
         return 0;
     }
-    let percent = u64::from(percent.min(100));
-    ((percent * max + 50) / 100).clamp(1, max)
+    let percent = u128::from(percent.min(MAX_BRIGHTNESS_PERCENT));
+    let max = u128::from(max);
+    ((percent * max + 50) / 100).clamp(1, max) as u64
 }
 
 /// Convert a raw sysfs brightness reading to a safe percentage. Raw 0 clamps
@@ -243,7 +244,11 @@ impl fmt::Debug for BrightnessWorker {
 }
 
 impl BrightnessWorker {
-    fn spawn() -> Option<Self> {
+    fn spawn(
+        brightness_path: PathBuf,
+        max_brightness: u64,
+        percent: Arc<AtomicU8>,
+    ) -> Option<Self> {
         let shared = Arc::new((
             Mutex::new(WorkerState {
                 pending: None,
@@ -254,7 +259,9 @@ impl BrightnessWorker {
         let worker_shared = Arc::clone(&shared);
         let spawned = thread::Builder::new()
             .name("carrel-backlight".to_owned())
-            .spawn(move || run_brightness_worker(worker_shared));
+            .spawn(move || {
+                run_brightness_worker(worker_shared, brightness_path, max_brightness, percent)
+            });
         match spawned {
             Ok(_handle) => Some(Self { shared }),
             Err(error) => {
@@ -274,6 +281,9 @@ impl BrightnessWorker {
 
 impl Drop for BrightnessWorker {
     fn drop(&mut self) {
+        // The worker is detached: it sees `closed` and exits once any
+        // in-flight call finishes, so a hung D-Bus call never blocks GTK
+        // shutdown. The saved level in settings.json is restored next startup.
         let (lock, ready) = &*self.shared;
         let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         state.closed = true;
@@ -281,7 +291,18 @@ impl Drop for BrightnessWorker {
     }
 }
 
-fn run_brightness_worker(shared: Arc<(Mutex<WorkerState>, Condvar)>) {
+fn resync_percent_from_sysfs(path: &Path, max_brightness: u64, percent: &AtomicU8) {
+    if let Some(actual) = read_number(path) {
+        percent.store(raw_to_percent(actual, max_brightness), Ordering::Relaxed);
+    }
+}
+
+fn run_brightness_worker(
+    shared: Arc<(Mutex<WorkerState>, Condvar)>,
+    brightness_path: PathBuf,
+    max_brightness: u64,
+    percent: Arc<AtomicU8>,
+) {
     let (lock, ready) = &*shared;
     let mut connection: Option<zbus::blocking::Connection> = None;
     loop {
@@ -307,6 +328,7 @@ fn run_brightness_worker(shared: Arc<(Mutex<WorkerState>, Condvar)>) {
                 Ok(connected) => connection = Some(connected),
                 Err(error) => {
                     eprintln!("carrel: brightness: {error}");
+                    resync_percent_from_sysfs(&brightness_path, max_brightness, &percent);
                     continue;
                 }
             }
@@ -317,6 +339,7 @@ fn run_brightness_worker(shared: Arc<(Mutex<WorkerState>, Condvar)>) {
         if let Err(error) = set_logind_brightness(connected, &pending.device, pending.raw) {
             eprintln!("carrel: brightness: {error}");
             connection = None;
+            resync_percent_from_sysfs(&brightness_path, max_brightness, &percent);
         }
     }
 }
@@ -341,7 +364,7 @@ fn set_logind_brightness(
 pub struct SysBacklight {
     device: Option<String>,
     max_brightness: u64,
-    percent: AtomicU8,
+    percent: Arc<AtomicU8>,
     dark: bool,
     worker: Option<BrightnessWorker>,
 }
@@ -369,19 +392,21 @@ impl SysBacklight {
             return Self {
                 device: None,
                 max_brightness: 0,
-                percent: AtomicU8::new(MAX_BRIGHTNESS_PERCENT),
+                percent: Arc::new(AtomicU8::new(MAX_BRIGHTNESS_PERCENT)),
                 dark: false,
                 worker: None,
             };
         };
-        let percent = raw_to_percent(found.brightness, found.max_brightness);
+        let initial = raw_to_percent(found.brightness, found.max_brightness);
         let dark = found.brightness == 0;
+        let percent = Arc::new(AtomicU8::new(initial));
+        let brightness_path = sysfs_dir.join(&found.name).join("brightness");
         Self {
             device: Some(found.name),
             max_brightness: found.max_brightness,
-            percent: AtomicU8::new(percent),
+            percent: Arc::clone(&percent),
             dark,
-            worker: BrightnessWorker::spawn(),
+            worker: BrightnessWorker::spawn(brightness_path, found.max_brightness, percent),
         }
     }
 
@@ -442,8 +467,7 @@ impl FakeBacklight {
     /// A present panel starting at `percent` with the given `max_brightness`.
     pub fn new(percent: u8, max_brightness: u64) -> Self {
         let max_brightness = max_brightness.max(1);
-        let raw = (u64::from(percent.min(100)) * max_brightness + 50) / 100;
-        let raw = raw.min(max_brightness);
+        let raw = percent_to_raw(clamp_percent(percent), max_brightness);
         let percent = raw_to_percent(raw, max_brightness);
         Self {
             state: Rc::new(FakeState {
@@ -616,6 +640,27 @@ mod tests {
     }
 
     #[test]
+    fn discovery_follows_symlinked_class_entries() {
+        use std::os::unix::fs::symlink;
+        let dir = tempdir().unwrap();
+        let devices = dir.path().join("devices");
+        let real = devices.join("intel_backlight");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("type"), "raw\n").unwrap();
+        fs::write(real.join("max_brightness"), "1000\n").unwrap();
+        fs::write(real.join("brightness"), "600\n").unwrap();
+        let sysfs = dir.path().join("class");
+        fs::create_dir_all(&sysfs).unwrap();
+        symlink(&real, sysfs.join("intel_backlight")).unwrap();
+
+        let found = discover(&sysfs).unwrap();
+        assert_eq!(found.name, "intel_backlight");
+        assert_eq!(found.max_brightness, 1000);
+        assert_eq!(found.brightness, 600);
+        assert_eq!(found.device_type, "raw");
+    }
+
+    #[test]
     fn discovery_skips_zero_max_and_unreadable_files() {
         let dir = tempdir().unwrap();
         let sysfs = dir.path();
@@ -638,6 +683,12 @@ mod tests {
         assert_eq!(percent_to_raw(5, 96000), 4800);
         assert_eq!(percent_to_raw(50, 3), 2);
         assert_eq!(percent_to_raw(5, 1), 1);
+        assert_eq!(percent_to_raw(60, 0), 0);
+        assert_eq!(percent_to_raw(100, u64::MAX), u64::MAX);
+        assert_eq!(percent_to_raw(0, u64::MAX), 1);
+        let expected_half =
+            ((u128::from(u64::MAX) * 50 + 50) / 100).min(u128::from(u64::MAX)) as u64;
+        assert_eq!(percent_to_raw(50, u64::MAX), expected_half);
         for percent in 0..=100u8 {
             assert!(percent_to_raw(percent, 10) >= 1);
             assert!(percent_to_raw(percent, 96000) >= 1);
@@ -652,6 +703,10 @@ mod tests {
         assert_eq!(raw_to_percent(48000, 96000), 50);
         assert_eq!(raw_to_percent(2500, 96000), 5);
         assert_eq!(raw_to_percent(999, 1000), 100);
+        assert_eq!(raw_to_percent(5000, 1000), 100);
+        assert_eq!(raw_to_percent(u64::MAX, u64::MAX), 100);
+        assert_eq!(raw_to_percent(0, 0), 5);
+        assert_eq!(raw_to_percent(u64::MAX, 0), 5);
     }
 
     #[test]
@@ -684,9 +739,17 @@ mod tests {
         assert_eq!(fake.raw(), 1000);
 
         let small = FakeBacklight::new(5, 10);
+        assert!(small.raw() >= 1);
         assert_eq!(small.set_percent(5), 5);
         assert!(small.raw() >= 1);
         assert_eq!(small.writes(), vec![1]);
+
+        let tiny = FakeBacklight::new(5, 7);
+        assert!(tiny.raw() >= 1, "a small panel never starts at raw 0");
+        assert!(tiny.percent() >= 5);
+        assert_eq!(tiny.set_percent(5), 5);
+        assert!(tiny.raw() >= 1);
+        assert_eq!(tiny.writes(), vec![1]);
 
         let large = FakeBacklight::new(60, 96000);
         assert_eq!(large.set_percent(60), 60);

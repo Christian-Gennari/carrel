@@ -13,21 +13,21 @@ Columns:
 
 ## 1. Global Shortcuts (`shell/src/keys.rs`)
 
-Active on every screen except First run (`shell/src/keys.rs:112`). Blocked while the Key sheet (`shell/src/keys.rs:109`), Rename sheet (`shell/src/keys.rs:119`), Command palette (`shell/src/keys.rs:125`), or a modal confirmation dialog (`shell/src/keys.rs:131`) is open.
+Active on every screen except First run (`shell/src/keys.rs:147`). Blocked while the Key sheet (`shell/src/keys.rs:144`), Rename sheet (`shell/src/keys.rs:154`), Command palette (`shell/src/keys.rs:160`), or a modal confirmation dialog (`shell/src/keys.rs:168`) is open.
 
 The hardware brightness keys (`MonBrightnessUp` / `MonBrightnessDown`) are handled before that list, on every screen and over the Key sheet, Rename sheet, Command palette, First run and modal confirmation dialogs (issue #115, D7).
 
 | Action / Key | Defined at | Expected effect | Persists | Status |
 |---|---|---|---|---|
-| `MonBrightnessUp` / `MonBrightnessDown` | `shell/src/keys.rs` (`Keys::handle_keycode`), `shell/src/backlight.rs` | Step the backlight by 5 % between 5 % and 100 % (clamped, never fully dark), save `brightness` in `settings.json`, refresh the open Settings Brightness row live; no-op when no backlight exists. Never leaks into editors, entries or palette queries. | `y` | `ok` |
-| `Ctrl+K` | `shell/src/keys.rs:133` | Open the Command palette over the current screen. | `na` | `ok` |
-| `Ctrl+/` | `shell/src/keys.rs:139` | Open the Keyboard shortcuts card over the current screen (keypad `/` too; `Ctrl+Shift+7` on Swedish/German; `?` stays a normal character in the editor). | `na` | `ok` |
-| `Ctrl+O` | `shell/src/keys.rs:144`, `shell/src/files.rs:199` | Open the Files screen from any non-first-run screen; on Files, return to the editor. | `na` | `ok` |
-| `Ctrl+H` | `shell/src/keys.rs:148` | Open History for the current document. | `na` | `ok` |
-| `Ctrl+Shift+S` | `shell/src/keys.rs:152` | Open Sync and start a sync immediately (`SyncPage::sync_now`). | `y` (remote sync) | `ok` |
-| `Ctrl+Shift+R` | `shell/src/keys.rs:156` | Open the Rename current file card over the page. | `y` (renames file on disk) | `ok` |
-| `Ctrl+E` | `shell/src/keys.rs:160` | Open Export (or return to the Configure rows when already on the Export Done screen). | `na` | `ok` |
-| `Ctrl+,` | `shell/src/keys.rs:169` | Open Settings. | `na` | `ok` |
+| `MonBrightnessUp` / `MonBrightnessDown` | `shell/src/keys.rs:117-135`, `shell/src/backlight.rs` | Step the backlight by 5 % between 5 % and 100 % (clamped, never fully dark), save `brightness` in `settings.json`, refresh the open Settings Brightness row live; no-op when no backlight exists. Never leaks into editors, entries or palette queries. | `y` | `ok` |
+| `Ctrl+K` | `shell/src/keys.rs:170` | Open the Command palette over the current screen. | `na` | `ok` |
+| `Ctrl+/` | `shell/src/keys.rs:176` | Open the Keyboard shortcuts card over the current screen (keypad `/` too; `Ctrl+Shift+7` on Swedish/German; `?` stays a normal character in the editor). | `na` | `ok` |
+| `Ctrl+O` | `shell/src/keys.rs:181`, `shell/src/files.rs:199` | Open the Files screen from any non-first-run screen; on Files, return to the editor. | `na` | `ok` |
+| `Ctrl+H` | `shell/src/keys.rs:185` | Open History for the current document. | `na` | `ok` |
+| `Ctrl+Shift+S` | `shell/src/keys.rs:189` | Open Sync and start a sync immediately (`SyncPage::sync_now`). | `y` (remote sync) | `ok` |
+| `Ctrl+Shift+R` | `shell/src/keys.rs:193` | Open the Rename current file card over the page. | `y` (renames file on disk) | `ok` |
+| `Ctrl+E` | `shell/src/keys.rs:197` | Open Export (or return to the Configure rows when already on the Export Done screen). | `na` | `ok` |
+| `Ctrl+,` | `shell/src/keys.rs:206` | Open Settings. | `na` | `ok` |
 
 ---
 
@@ -37,7 +37,7 @@ The hardware brightness keys (`MonBrightnessUp` / `MonBrightnessDown`) are handl
 |---|---|---|---|---|
 | Plain typing | `shell/src/editor.rs:500` | Insert text, update inline Markdown styling, dim bottom line & title during typing, journal & autosave to `/data/writing/`. | `y` | `ok` (`issue #49` for non-US layouts like Swedish `å ä ö`) |
 | Low-space quiet line | `shell/src/editor.rs` (`refresh_storage`) | One quiet line above the bottom line when the data partition has under 500 MB free (`<free> free. Free space in Trash.`) or a save fails with ENOSPC (`Storage is full. Your text is kept; free space in Trash.`); no pop-up, never steals focus, disappears once space returns. | `na` | `ok` |
-| `Ctrl+O` | `shell/src/keys.rs:144`, `shell/src/editor.rs:461` | Open the Files screen. | `na` | `ok` |
+| `Ctrl+O` | `shell/src/keys.rs:181`, `shell/src/editor.rs:461` | Open the Files screen. | `na` | `ok` |
 | `Ctrl+N` | `shell/src/editor.rs:465` | Create a new untitled `.md` document and open it (auto-named from its first line). | `y` | `ok` |
 | `Ctrl+=` / `Ctrl++` | `shell/src/editor.rs:471` | Increase editor body font size by 1 px (max 24 px) and save to `settings.json`. | `y` | `issue #50` |
 | `Ctrl+-` | `shell/src/editor.rs:475` | Decrease editor body font size by 1 px (min 16 px) and save to `settings.json`. | `y` | `issue #50` |
@@ -209,39 +209,39 @@ Entries displayed on the Key Sheet (`palette.rs:807-832`):
 
 | Action / Key | Defined at | Expected effect | Persists | Status |
 |---|---|---|---|---|
-| `Up` / `Down` | `shell/src/settings_page.rs:586-601` | Move between setting rows (steps over group headings and sample line). | `na` | `ok` |
-| `Home` / `End` | `shell/src/settings_page.rs:602-617` | Jump to first / last setting row. | `na` | `ok` |
-| `Left` / `Right` | `shell/src/settings_page.rs:618-622` | Change value of selected setting in place and save `.carrel/settings.json`. | `y` | `ok` (per-row status below) |
-| `Enter` / `KP_Enter` | `shell/src/settings_page.rs:623-626` | Open sub-screen on `Wi-Fi networks` / `Sync` / `Storage` (Trash), or restart & apply on ready `Update`. | `na` | `ok` |
-| `Esc` | `shell/src/settings_page.rs:582` | Return to the editor. | `na` | `ok` |
+| `Up` / `Down` | `shell/src/settings_page.rs:837-852` | Move between setting rows (steps over group headings and sample line). | `na` | `ok` |
+| `Home` / `End` | `shell/src/settings_page.rs:853-868` | Jump to first / last setting row. | `na` | `ok` |
+| `Left` / `Right` | `shell/src/settings_page.rs:869-873` | Change value of selected setting in place and save `.carrel/settings.json`. | `y` | `ok` (per-row status below) |
+| `Enter` / `KP_Enter` | `shell/src/settings_page.rs:874-877` | Open sub-screen on `Wi-Fi networks` / `Sync` / `Storage` (Trash), or restart & apply on ready `Update`. | `na` | `ok` |
+| `Esc` | `shell/src/settings_page.rs:825-836` | Return to the editor. | `na` | `ok` |
 
 ### 8.2 Every Settings Row
 
 | Group | Row Label | Defined at | Expected effect | Persists | Status |
 |---|---|---|---|---|---|
-| *(top, when ready)* | `Update ready (<ver>)` | `settings_page.rs:64,343` | `Enter` applies staged A/B update and reboots into the new slot. | `y` | `ok` |
-| Look | `Theme` | `settings_page.rs:226,874` | Cycle `Automatic` / `Light` / `Sepia` / `Mist` / `Writer's Study` / `Dark` / `High contrast`; live restyle. | `y` | `ok` (`issue #66` for Automatic timezone) |
-| Look | `Day theme` *(only under Automatic)* | `settings_page.rs:232,875` | Cycle `Light` / `Sepia` / `High contrast` used 07:00–19:00; live restyle. | `y` | `ok` |
-| Look | `Night theme` *(only under Automatic)* | `settings_page.rs:238,876` | Cycle `Mist` / `Writer's Study` / `Dark` used 19:00–07:00; live restyle. | `y` | `ok` |
-| Look | `Font` | `settings_page.rs:244,877` | Cycle `Serif` / `Sans` / `Mono`; live restyle & sample update. | `y` | `ok` |
-| Look | `Size` | `settings_page.rs:257,878` | Step editor body size 16–24 px; live restyle & sample update. | `y` | `ok` |
-| Writing | `Daily goal` | `settings_page.rs:266,879` | Step daily word goal 100–2000 by 100 words; updates bottom line & hairline. | `y` | `ok` |
-| Writing | `Goal progress` | `settings_page.rs:279,880` | Toggle `Numbers` vs `Hairline`; switches editor word count display vs 2 px bottom hairline. | `y` | `ok` |
-| Writing | `Focus mode` | `settings_page.rs:286,881` | Toggle `Off` / `On`; dims non-active paragraphs in editor. | `y` | `ok` |
-| Writing | `Typewriter mode` | `settings_page.rs:290,882` | Toggle `Off` / `On`; blocks `Backspace` and `Delete` in editor. | `y` | `ok` |
-| Writing | `Spellcheck` | `settings_page.rs:294,883` | Toggle `Off` / `On`; underlines words the `Language` dictionary does not know (`shell/src/speller.rs`), at once. | `y` | `ok` |
+| *(top, when ready)* | `Update ready (<ver>)` | `settings_page.rs:78-79` (`items`, `UpdateState::top_label`) | `Enter` applies staged A/B update and reboots into the new slot. | `y` | `ok` |
+| Look | `Theme` | `settings_page.rs:298` (`SettingRow::Theme`) | Cycle `Automatic` / `Light` / `Sepia` / `Mist` / `Writer's Study` / `Dark` / `High contrast`; live restyle. | `y` | `ok` (`issue #66` for Automatic timezone) |
+| Look | `Day theme` *(only under Automatic)* | `settings_page.rs:304` (`SettingRow::DayTheme`) | Cycle `Light` / `Sepia` / `High contrast` used 07:00–19:00; live restyle. | `y` | `ok` |
+| Look | `Night theme` *(only under Automatic)* | `settings_page.rs:310` (`SettingRow::NightTheme`) | Cycle `Mist` / `Writer's Study` / `Dark` used 19:00–07:00; live restyle. | `y` | `ok` |
+| Look | `Font` | `settings_page.rs:316` (`SettingRow::Font`) | Cycle `Serif` / `Sans` / `Mono`; live restyle & sample update. | `y` | `ok` |
+| Look | `Size` | `settings_page.rs:329` (`SettingRow::Size`) | Step editor body size 16–24 px; live restyle & sample update. | `y` | `ok` |
+| Writing | `Daily goal` | `settings_page.rs:338` (`SettingRow::DailyGoal`) | Step daily word goal 100–2000 by 100 words; updates bottom line & hairline. | `y` | `ok` |
+| Writing | `Goal progress` | `settings_page.rs:351` (`SettingRow::GoalProgress`) | Toggle `Numbers` vs `Hairline`; switches editor word count display vs 2 px bottom hairline. | `y` | `ok` |
+| Writing | `Focus mode` | `settings_page.rs:358` (`SettingRow::FocusMode`) | Toggle `Off` / `On`; dims non-active paragraphs in editor. | `y` | `ok` |
+| Writing | `Typewriter mode` | `settings_page.rs:362` (`SettingRow::Typewriter`) | Toggle `Off` / `On`; blocks `Backspace` and `Delete` in editor. | `y` | `ok` |
+| Writing | `Spellcheck` | `settings_page.rs:366` (`SettingRow::Spellcheck`) | Toggle `Off` / `On`; underlines words the `Language` dictionary does not know (`shell/src/speller.rs`), at once. | `y` | `ok` |
 | Writing | `Smart quotes` | `settings_page.rs` (`SettingRow::Quotes`) | Cycle `Automatic, <quotes>` / `“…”` / `”…”` / `„…“` / `«…»` / `„…”` / `Off`; the editor uses the new style for the next quote typed. | `y` | `ok` |
-| Writing | `Clock` | `settings_page.rs:298,884` | Toggle `Off` / `On`; shows/hides time on the editor bottom line. | `y` | `ok` (`issue #66` for non-UTC timezone) |
-| Connections | `Wi-Fi networks` | `settings_page.rs:341,885` | `Enter` opens the Wi-Fi screen. | `na` | `ok` |
-| Connections | `Sync` | `settings_page.rs:342,886` | `Enter` opens the Sync screen. | `na` | `ok` |
-| Connections | `Sync at shutdown` | `settings_page.rs:302,887` | Toggle `Off` / `On` and save JSON; intended to run a final sync before shutting down. | `y` (JSON only) | `issue #67` (never read at shutdown; no effect) |
-| Device | `Brightness` *(only when a backlight exists)* | `settings_page.rs` (`SettingRow::Brightness`) | Step the backlight 5 %–100 % in 5 % steps (clamped, never fully dark) through logind `SetBrightness`; display `{percent}%`; Enter does nothing; hint "Screen light. Your brightness keys change this from any screen." | `y` (`settings.json` `brightness`) | `ok` |
-| Device | `Keyboard layout` | `settings_page.rs:306,888` | Cycle XKB layout (`us`, `gb`, `de`, `fr`, `es`, `it`, `pt`, `br`, `pl`, `tr`, `se`, `no`, `dk`) and save JSON. | `y` (JSON only) | `issue #49` (never applied to compositor/session) |
-| Device | `Language` | `settings_page.rs:312,889` | Cycle UI language (`English`, `Deutsch`, `Français`, …), save JSON and switch the Spellcheck dictionary. | `y` (JSON only) | `issue #65` (UI text is hardcoded English; only Spellcheck follows it) |
-| Device | `Time zone` | `settings_page.rs:321,890` | Cycle IANA time zone (`Local time`, `UTC`, `Europe/Stockholm`, …) and save JSON. | `y` (JSON only) | `issue #66` (clock & Automatic theme ignore it) |
-| Device | `Storage` | `settings_page.rs` (`SettingRow::Storage`) | Read-only free/total space of the data partition in plain words (`12.4 GB free of 64 GB`); `Enter` opens Trash; low space shows one quiet line under the title when under 500 MB free. | `na` | `ok` |
-| Device | `Update` *(when not ready)* | `settings_page.rs:334,891` | Read-only status (`Up to date`, `Downloading…`, or error). An update that does not fit on `/data` is refused and the selected row's hint shows the reason with needed and available space. | `na` | `ok` |
-| Device | `About` | `settings_page.rs:335,892` | Read-only version row (`Carrel OS <version>`). | `na` | `ok` |
+| Writing | `Clock` | `settings_page.rs:376` (`SettingRow::Clock`) | Toggle `Off` / `On`; shows/hides time on the editor bottom line. | `y` | `ok` (`issue #66` for non-UTC timezone) |
+| Connections | `Wi-Fi networks` | `settings_page.rs:434` (`SettingRow::Wifi`) | `Enter` opens the Wi-Fi screen. | `na` | `ok` |
+| Connections | `Sync` | `settings_page.rs:435` (`SettingRow::SyncBackends`) | `Enter` opens the Sync screen. | `na` | `ok` |
+| Connections | `Sync at shutdown` | `settings_page.rs:380` (`SettingRow::SyncAtShutdown`) | Toggle `Off` / `On` and save JSON; intended to run a final sync before shutting down. | `y` (JSON only) | `issue #67` (never read at shutdown; no effect) |
+| Device | `Brightness` *(only when a backlight exists)* | `settings_page.rs:384` (`SettingRow::Brightness`) | Step the backlight 5 %–100 % in 5 % steps (clamped, never fully dark) through logind `SetBrightness`; display `{percent}%`; Enter does nothing; hint "Screen light. Your brightness keys change this from any screen." | `y` (`settings.json` `brightness`) | `ok` |
+| Device | `Keyboard layout` | `settings_page.rs:398` (`SettingRow::Keyboard`) | Cycle XKB layout (`us`, `gb`, `de`, `fr`, `es`, `it`, `pt`, `br`, `pl`, `tr`, `se`, `no`, `dk`) and save JSON. | `y` (JSON only) | `issue #49` (never applied to compositor/session) |
+| Device | `Language` | `settings_page.rs:404` (`SettingRow::Language`) | Cycle UI language (`English`, `Deutsch`, `Français`, …), save JSON and switch the Spellcheck dictionary. | `y` (JSON only) | `issue #65` (UI text is hardcoded English; only Spellcheck follows it) |
+| Device | `Time zone` | `settings_page.rs:413` (`SettingRow::TimeZone`) | Cycle IANA time zone (`Local time`, `UTC`, `Europe/Stockholm`, …) and save JSON. | `y` (JSON only) | `issue #66` (clock & Automatic theme ignore it) |
+| Device | `Storage` | `settings_page.rs:424-428` (`SettingRow::Storage`) | Read-only free/total space of the data partition in plain words (`12.4 GB free of 64 GB`); `Enter` opens Trash; low space shows one quiet line under the title when under 500 MB free. | `na` | `ok` |
+| Device | `Update` *(when not ready)* | `settings_page.rs:114` (`SettingRow::Update`) | Read-only status (`Up to date`, `Downloading…`, or error). An update that does not fit on `/data` is refused and the selected row's hint shows the reason with needed and available space. | `na` | `ok` |
+| Device | `About` | `settings_page.rs:116` (`SettingRow::About`) | Read-only version row (`Carrel OS <version>`). | `na` | `ok` |
 
 ---
 
@@ -372,10 +372,10 @@ Every hint bar rendered across screens and floating cards (`ui::hint_bar` caps d
 | Files (New folder inline) | `[Enter] Create` · `[Esc] Cancel` | `shell/src/files.rs:50` | Yes | `ok` |
 | History (with versions) | `[Enter] Restore` · `[↑ ↓] Versions` · `[PgUp PgDn] Scroll` · `[Esc] Back` | `shell/src/history.rs:26` | Yes | `ok` |
 | History (empty / loading / error) | `[Esc] Back` | `shell/src/history.rs:33` | Yes (fixed in this PR) | `ok` |
-| Settings (editable value row, including Brightness) | `[← →] Change` · `[↑ ↓] Move` · `[Esc] Back` | `shell/src/settings_page.rs:458` | Yes | `ok` |
-| Settings (`Wi-Fi networks` / `Sync` / `Storage`) | `[Enter] Open` · `[↑ ↓] Move` · `[Esc] Back` | `shell/src/settings_page.rs:450` | Yes | `ok` |
-| Settings (`Update` when ready) | `[Enter] Update` · `[↑ ↓] Move` · `[Esc] Back` | `shell/src/settings_page.rs:453` | Yes | `ok` |
-| Settings (`About` / non-ready `Update`) | `[↑ ↓] Move` · `[Esc] Back` | `shell/src/settings_page.rs:456` | Yes (fixed in this PR) | `ok` |
+| Settings (editable value row, including Brightness) | `[← →] Change` · `[↑ ↓] Move` · `[Esc] Back` | `shell/src/settings_page.rs:574-578` | Yes | `ok` |
+| Settings (`Wi-Fi networks` / `Sync` / `Storage`) | `[Enter] Open` · `[↑ ↓] Move` · `[Esc] Back` | `shell/src/settings_page.rs:549-555` | Yes | `ok` |
+| Settings (`Update` when ready) | `[Enter] Update` · `[↑ ↓] Move` · `[Esc] Back` | `shell/src/settings_page.rs:556-562` | Yes | `ok` |
+| Settings (`About` / non-ready `Update`) | `[↑ ↓] Move` · `[Esc] Back` | `shell/src/settings_page.rs:571-573` | Yes (fixed in this PR) | `ok` |
 | Sync (Overview) | `[Enter] Choose` · `[↑ ↓] Move` · `[Esc] Back` | `shell/src/sync.rs:24` | Yes | `ok` |
 | Sync (Self-hosted URL) | `[Enter] Pair` · `[Esc] Back` | `shell/src/sync.rs:25` | Yes | `ok` |
 | Sync (Pairing) | `[Esc] Cancel` | `shell/src/sync.rs:26` | Yes | `ok` |

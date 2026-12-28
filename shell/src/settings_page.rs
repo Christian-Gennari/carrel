@@ -13,7 +13,7 @@ use std::time::Duration;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 
-use crate::backlight::{clamp_percent, step_percent, Backlight};
+use crate::backlight::{clamp_percent, step_percent, Backlight, MAX_BRIGHTNESS_PERCENT};
 use crate::daemon::Client;
 use crate::i18n::{self, tr, trf, trn};
 use crate::locale;
@@ -207,7 +207,7 @@ impl UpdateState {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SettingsState {
     pub selected: usize,
     pub update: UpdateState,
@@ -221,6 +221,23 @@ pub struct SettingsState {
     pub storage: Option<StorageInfo>,
     /// True when the device has a usable backlight, so Device shows Brightness.
     pub has_backlight: bool,
+    /// The current hardware level when no brightness has been saved yet. This
+    /// is display state only: it never writes `settings.brightness`.
+    pub hardware_brightness: u8,
+}
+
+impl Default for SettingsState {
+    fn default() -> Self {
+        Self {
+            selected: 0,
+            update: UpdateState::default(),
+            update_known: false,
+            session_keyboard: None,
+            storage: None,
+            has_backlight: false,
+            hardware_brightness: MAX_BRIGHTNESS_PERCENT,
+        }
+    }
 }
 
 impl SettingsState {
@@ -366,14 +383,17 @@ impl SettingsState {
             }
             SettingRow::Brightness => {
                 if delta == 0 {
-                    false
-                } else {
-                    let current = settings.brightness.unwrap_or(100);
-                    let next = step_percent(current, delta);
-                    let changed = settings.brightness != Some(next);
-                    settings.brightness = Some(next);
-                    changed
+                    return false;
                 }
+                let current = settings
+                    .brightness
+                    .unwrap_or_else(|| clamp_percent(self.hardware_brightness));
+                let next = step_percent(current, delta);
+                if next == current {
+                    return false;
+                }
+                settings.brightness = Some(next);
+                true
             }
             SettingRow::Keyboard => {
                 let previous = settings.keyboard.clone();
@@ -445,7 +465,10 @@ impl SettingsState {
             SettingRow::SyncBackends => tr("value.open").to_owned(),
             SettingRow::SyncAtShutdown => on_off(settings.sync_at_shutdown),
             SettingRow::Brightness => {
-                format!("{}%", clamp_percent(settings.brightness.unwrap_or(100)))
+                let current = settings
+                    .brightness
+                    .unwrap_or_else(|| clamp_percent(self.hardware_brightness));
+                format!("{current}%")
             }
             SettingRow::Keyboard => locale::keyboard_label(&settings.keyboard).to_owned(),
             SettingRow::Language => settings.language.clone(),
@@ -647,6 +670,7 @@ impl SettingsPage {
         let state = SettingsState {
             session_keyboard,
             has_backlight: backlight.available(),
+            hardware_brightness: clamp_percent(backlight.percent()),
             ..SettingsState::default()
         };
 
@@ -891,8 +915,11 @@ impl SettingsPage {
             .settings
             .borrow()
             .brightness
-            .unwrap_or_else(|| self.backlight.percent());
+            .unwrap_or_else(|| clamp_percent(self.backlight.percent()));
         let next = step_percent(current, delta);
+        if next == current {
+            return;
+        }
         {
             let mut settings = self.settings.borrow_mut();
             settings.brightness = Some(next);
@@ -907,11 +934,6 @@ impl SettingsPage {
     }
 
     fn change(self: &Rc<Self>, delta: i32) {
-        let needs_current = self.settings.borrow().brightness.is_none();
-        if self.backlight.available() && needs_current {
-            let current = self.backlight.percent();
-            self.settings.borrow_mut().brightness = Some(clamp_percent(current));
-        }
         let row = {
             let settings = self.settings.borrow();
             self.state.borrow().row(&settings)
@@ -1017,13 +1039,10 @@ impl SettingsPage {
         // Render from the cached reading. A real statvfs reads on its worker
         // thread via probe_storage, never on every Up/Down/Left/Right key.
         self.update_status_line();
-        // With no saved value yet, show the hardware level the writer is on,
-        // without writing it back to settings.json until they change it.
-        let needs_current = self.settings.borrow().brightness.is_none();
-        if self.backlight.available() && needs_current {
-            let current = clamp_percent(self.backlight.percent());
-            self.settings.borrow_mut().brightness = Some(current);
-        }
+        // With no saved value yet, cache the hardware level for display only;
+        // `settings.brightness` stays None so unrelated changes never persist
+        // a brightness the writer did not set.
+        self.state.borrow_mut().hardware_brightness = clamp_percent(self.backlight.percent());
         while let Some(child) = self.list.first_child() {
             self.list.remove(&child);
         }
@@ -1821,6 +1840,34 @@ mod tests {
         assert!(!hints_for(&state, &settings)
             .iter()
             .any(|(key, _)| *key == "Enter"));
+    }
+
+    #[test]
+    fn brightness_none_uses_cached_hardware_level_without_persisting_unchanged() {
+        let mut settings = Settings::default();
+        let mut state = SettingsState {
+            has_backlight: true,
+            hardware_brightness: 40,
+            ..SettingsState::default()
+        };
+        select(&mut state, &settings, SettingRow::Brightness);
+        assert_eq!(state.value(SettingRow::Brightness, &settings), "40%");
+        assert!(state.change(&mut settings, -1));
+        assert_eq!(settings.brightness, Some(35));
+        assert_eq!(state.value(SettingRow::Brightness, &settings), "35%");
+
+        // At the top with nothing saved, Right changes nothing and does not
+        // persist Some(100).
+        let mut settings = Settings::default();
+        let mut state = SettingsState {
+            has_backlight: true,
+            hardware_brightness: 100,
+            ..SettingsState::default()
+        };
+        select(&mut state, &settings, SettingRow::Brightness);
+        assert_eq!(state.value(SettingRow::Brightness, &settings), "100%");
+        assert!(!state.change(&mut settings, 1));
+        assert_eq!(settings.brightness, None);
     }
 
     #[test]
