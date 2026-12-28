@@ -33,6 +33,7 @@ Active on every screen except First run (`shell/src/keys.rs:112`). Blocked while
 | Action / Key | Defined at | Expected effect | Persists | Status |
 |---|---|---|---|---|
 | Plain typing | `shell/src/editor.rs:500` | Insert text, update inline Markdown styling, dim bottom line & title during typing, journal & autosave to `/data/writing/`. | `y` | `ok` (`issue #49` for non-US layouts like Swedish `å ä ö`) |
+| Low-space quiet line | `shell/src/editor.rs` (`refresh_storage`) | One quiet line above the bottom line when the data partition has under 500 MB free (`<free> free. Free space in Trash.`) or a save fails with ENOSPC (`Storage is full. Your text is kept; free space in Trash.`); no pop-up, never steals focus, disappears once space returns. | `na` | `ok` |
 | `Ctrl+O` | `shell/src/keys.rs:144`, `shell/src/editor.rs:461` | Open the Files screen. | `na` | `ok` |
 | `Ctrl+N` | `shell/src/editor.rs:465` | Create a new untitled `.md` document and open it (auto-named from its first line). | `y` | `ok` |
 | `Ctrl+=` / `Ctrl++` | `shell/src/editor.rs:471` | Increase editor body font size by 1 px (max 24 px) and save to `settings.json`. | `y` | `issue #50` |
@@ -208,7 +209,7 @@ Entries displayed on the Key Sheet (`palette.rs:807-832`):
 | `Up` / `Down` | `shell/src/settings_page.rs:586-601` | Move between setting rows (steps over group headings and sample line). | `na` | `ok` |
 | `Home` / `End` | `shell/src/settings_page.rs:602-617` | Jump to first / last setting row. | `na` | `ok` |
 | `Left` / `Right` | `shell/src/settings_page.rs:618-622` | Change value of selected setting in place and save `.carrel/settings.json`. | `y` | `ok` (per-row status below) |
-| `Enter` / `KP_Enter` | `shell/src/settings_page.rs:623-626` | Open sub-screen on `Wi-Fi networks` / `Sync`, or restart & apply on ready `Update`. | `na` | `ok` |
+| `Enter` / `KP_Enter` | `shell/src/settings_page.rs:623-626` | Open sub-screen on `Wi-Fi networks` / `Sync` / `Storage` (Trash), or restart & apply on ready `Update`. | `na` | `ok` |
 | `Esc` | `shell/src/settings_page.rs:582` | Return to the editor. | `na` | `ok` |
 
 ### 8.2 Every Settings Row
@@ -234,7 +235,8 @@ Entries displayed on the Key Sheet (`palette.rs:807-832`):
 | Device | `Keyboard layout` | `settings_page.rs:306,888` | Cycle XKB layout (`us`, `gb`, `de`, `fr`, `es`, `it`, `pt`, `br`, `pl`, `tr`, `se`, `no`, `dk`) and save JSON. | `y` (JSON only) | `issue #49` (never applied to compositor/session) |
 | Device | `Language` | `settings_page.rs:312,889` | Cycle UI language (`English`, `Deutsch`, `Français`, …), save JSON and switch the Spellcheck dictionary. | `y` (JSON only) | `issue #65` (UI text is hardcoded English; only Spellcheck follows it) |
 | Device | `Time zone` | `settings_page.rs:321,890` | Cycle IANA time zone (`Local time`, `UTC`, `Europe/Stockholm`, …) and save JSON. | `y` (JSON only) | `issue #66` (clock & Automatic theme ignore it) |
-| Device | `Update` *(when not ready)* | `settings_page.rs:334,891` | Read-only status (`Up to date`, `Downloading…`, or error). | `na` | `ok` |
+| Device | `Storage` | `settings_page.rs` (`SettingRow::Storage`) | Read-only free/total space of the data partition in plain words (`12.4 GB free of 64 GB`); `Enter` opens Trash; low space shows one quiet line under the title when under 500 MB free. | `na` | `ok` |
+| Device | `Update` *(when not ready)* | `settings_page.rs:334,891` | Read-only status (`Up to date`, `Downloading…`, or error). An update that does not fit on `/data` is refused and the selected row's hint shows the reason with needed and available space. | `na` | `ok` |
 | Device | `About` | `settings_page.rs:335,892` | Read-only version row (`Carrel OS <version>`). | `na` | `ok` |
 
 ---
@@ -367,7 +369,7 @@ Every hint bar rendered across screens and floating cards (`ui::hint_bar` caps d
 | History (with versions) | `[Enter] Restore` · `[↑ ↓] Versions` · `[PgUp PgDn] Scroll` · `[Esc] Back` | `shell/src/history.rs:26` | Yes | `ok` |
 | History (empty / loading / error) | `[Esc] Back` | `shell/src/history.rs:33` | Yes (fixed in this PR) | `ok` |
 | Settings (editable value row) | `[← →] Change` · `[↑ ↓] Move` · `[Esc] Back` | `shell/src/settings_page.rs:458` | Yes | `ok` |
-| Settings (`Wi-Fi networks` / `Sync`) | `[Enter] Open` · `[↑ ↓] Move` · `[Esc] Back` | `shell/src/settings_page.rs:450` | Yes | `ok` |
+| Settings (`Wi-Fi networks` / `Sync` / `Storage`) | `[Enter] Open` · `[↑ ↓] Move` · `[Esc] Back` | `shell/src/settings_page.rs:450` | Yes | `ok` |
 | Settings (`Update` when ready) | `[Enter] Update` · `[↑ ↓] Move` · `[Esc] Back` | `shell/src/settings_page.rs:453` | Yes | `ok` |
 | Settings (`About` / non-ready `Update`) | `[↑ ↓] Move` · `[Esc] Back` | `shell/src/settings_page.rs:456` | Yes (fixed in this PR) | `ok` |
 | Sync (Overview) | `[Enter] Choose` · `[↑ ↓] Move` · `[Esc] Back` | `shell/src/sync.rs:24` | Yes | `ok` |

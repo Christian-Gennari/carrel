@@ -33,6 +33,7 @@ pub mod smart_quotes;
 pub mod spell;
 pub mod speller;
 pub mod stall;
+pub mod storage;
 pub mod store;
 pub mod sync;
 pub mod theme;

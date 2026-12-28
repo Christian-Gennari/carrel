@@ -9,7 +9,7 @@
 //! Xvfb :98 & DISPLAY=:98 GDK_BACKEND=x11 cargo test -p carrel-shell --lib gtk_scenarios
 //! ```
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -33,6 +33,7 @@ use crate::palette::{CommandPalette, KeySheet, RenameSheet};
 use crate::quotes::QuotePalette;
 use crate::settings::{Settings, Theme, ThemeChoice, DAY_END_HOUR, DAY_START_HOUR};
 use crate::settings_page::{SettingRow, SettingsPage};
+use crate::storage::{StorageInfo, StorageProbe};
 use crate::store::Store;
 use crate::sync::{Row, SyncPage};
 use crate::theme;
@@ -97,6 +98,8 @@ fn gtk_scenarios() {
     typing_does_not_wait_for_a_slow_stick();
     a_pulled_open_file_is_shown_and_never_overwritten();
     smart_quotes_follow_the_setting_and_undo_keeps_a_straight_one();
+    settings_storage_row_shows_space_and_opens_trash();
+    the_low_space_line_is_quiet_and_leaves_when_space_returns();
 }
 
 /// What GtkTextView does with each key its input method commits
@@ -2329,6 +2332,143 @@ fn the_caret_line_holds_its_height() {
 
 // --- end UI round 5 (Editor, issue #32) ---
 
+/// Issue #118: Settings > Device > Storage shows free and total space in
+/// plain words, flags low space with one quiet line, and Enter opens Trash.
+fn settings_storage_row_shows_space_and_opens_trash() {
+    let none = gdk::ModifierType::empty();
+    let shell = TestShell::new(&[("Alpha.md", "# Alpha\n")], "Alpha.md");
+    shell.daemon.set_update("none");
+    shell.settings_page.open_row(SettingRow::Storage);
+    settle();
+    assert_eq!(shell.visible(), "settings");
+    assert!(shell.has_label("Storage"));
+    assert!(
+        shell.has_label("12.4 GB free of 64 GB"),
+        "the Storage row shows free and total space"
+    );
+    assert!(shell.has_label("Space for drafts, history and trash. Enter opens Trash."));
+    assert_eq!(
+        text_on_screen(shell.window.upcast_ref(), "Free space in Trash."),
+        0,
+        "normal space shows no low-space line"
+    );
+
+    shell.storage.set(StorageInfo {
+        free: 471_859_200,     // 450 MB
+        total: 34_359_738_368, // 32 GB
+    });
+    shell.settings_page.refresh();
+    settle();
+    assert!(shell.has_label("450 MB free of 32 GB"));
+    let low = "450 MB free. Free space in Trash.";
+    assert_eq!(
+        text_on_screen(shell.window.upcast_ref(), low),
+        1,
+        "one quiet low-space line on Settings"
+    );
+    assert!(
+        !has_dialog_button("Cancel"),
+        "no modal pop-up for low space"
+    );
+    assert!(!has_dialog_button("Empty trash"));
+
+    shell.press("Enter", gdk::Key::Return, none);
+    settle();
+    assert_eq!(shell.visible(), "trash", "Enter on Storage opens Trash");
+    assert!(shell.has_label("Trash"));
+
+    // Trash returns to the editor on Esc; opening Settings again after space
+    // is freed shows the normal value and no low-space line.
+    shell.press("Esc", gdk::Key::Escape, none);
+    settle();
+    assert_eq!(shell.visible(), "editor");
+    shell.storage.set(StorageInfo {
+        free: 13_314_398_208,
+        total: 68_719_476_736,
+    });
+    shell.settings_page.open_row(SettingRow::Storage);
+    settle();
+    assert!(shell.has_label("12.4 GB free of 64 GB"));
+    assert_eq!(
+        text_on_screen(shell.window.upcast_ref(), "Free space in Trash."),
+        0
+    );
+}
+
+/// Issue #118: the editor shows the same single quiet line, never steals
+/// focus or interrupts typing, explains an ENOSPC save failure, and the line
+/// disappears once space returns.
+fn the_low_space_line_is_quiet_and_leaves_when_space_returns() {
+    let shell = TestShell::new(&[("Alpha.md", "# Alpha\n")], "Alpha.md");
+    shell.storage.set(StorageInfo {
+        free: 471_859_200,
+        total: 34_359_738_368,
+    });
+    shell.editor.refresh_storage();
+    settle();
+    let low = "450 MB free. Free space in Trash.";
+    assert_eq!(shell.editor.storage_note_text().as_deref(), Some(low));
+    assert_eq!(
+        text_on_screen(shell.window.upcast_ref(), low),
+        1,
+        "one quiet line on the editor"
+    );
+    assert!(!low.contains('!'));
+    assert!(
+        !has_dialog_button("Cancel"),
+        "no modal pop-up for low space"
+    );
+
+    // Typing continues untouched while the line is visible.
+    shell.type_text("A");
+    assert!(contents(&shell.editor.buffer()).ends_with('A'));
+    assert_eq!(shell.editor.storage_note_text().as_deref(), Some(low));
+
+    // Space freed: the quiet line disappears.
+    shell.storage.set(StorageInfo {
+        free: 13_314_398_208,
+        total: 68_719_476_736,
+    });
+    shell.editor.refresh_storage();
+    settle();
+    assert_eq!(shell.editor.storage_note_text(), None);
+    assert_eq!(
+        text_on_screen(shell.window.upcast_ref(), "Free space in Trash."),
+        0
+    );
+
+    // A full disk during autosave keeps the old file intact, leaves no temp
+    // file, and shows why the text is not saved yet.
+    let file = shell.root.join("Alpha.md");
+    let before = std::fs::read_to_string(&file).unwrap();
+    let fault = crate::store::fsutil::enospc(&file);
+    shell.type_text("B");
+    shell.editor.flush();
+    settle();
+    let full = "Storage is full. Your text is kept; free space in Trash.";
+    assert_eq!(shell.editor.storage_note_text().as_deref(), Some(full));
+    assert!(contents(&shell.editor.buffer()).ends_with("AB"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    assert!(!shell.root.join(".Alpha.md.tmp").exists());
+    assert!(!shell.root.join("Alpha.md.tmp").exists());
+    assert_eq!(
+        text_on_screen(shell.window.upcast_ref(), full),
+        1,
+        "one quiet line explains the full disk"
+    );
+    assert!(
+        !has_dialog_button("Cancel"),
+        "no modal pop-up for a full disk"
+    );
+
+    // Space returns: the next save succeeds and the line disappears.
+    drop(fault);
+    shell.editor.flush();
+    settle();
+    assert_eq!(shell.editor.storage_note_text(), None);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "# Alpha\nAB");
+}
+
 fn visible_entry(widget: &gtk::Widget) -> Option<gtk::Entry> {
     if !widget.is_visible() {
         return None;
@@ -2448,6 +2588,7 @@ struct TestShell {
     nav: Rc<Navigator>,
     first_run: Rc<FirstRunPage>,
     settings: Rc<RefCell<Settings>>,
+    storage: Rc<Cell<StorageInfo>>,
     daemon: Arc<FakeDaemon>,
     session_restarts: Rc<std::cell::Cell<usize>>,
     sequence: RefCell<Vec<String>>,
@@ -2496,13 +2637,22 @@ impl TestShell {
         let daemon = Arc::new(FakeDaemon::new());
         let client = Client::new(daemon.clone());
         let battery: Rc<dyn crate::battery::Battery> = Rc::new(SharedBattery::new());
+        let storage = Rc::new(Cell::new(StorageInfo {
+            free: 13_314_398_208,
+            total: 68_719_476_736,
+        }));
+        let storage_probe = {
+            let storage = Rc::clone(&storage);
+            StorageProbe::dynamic(move |_| Ok(storage.get()))
+        };
 
-        let editor = EditorPage::new(
+        let editor = EditorPage::new_with_storage(
             store.clone(),
             Rc::clone(&settings),
             stack.clone(),
             provider.clone(),
             battery,
+            storage_probe.clone(),
         );
         let nav = Navigator::new(stack.clone());
         nav.attach(&editor);
@@ -2550,7 +2700,7 @@ impl TestShell {
             })
         };
         let session_keyboard = Some(settings.borrow().keyboard.clone());
-        let settings_page = SettingsPage::new(
+        let settings_page = SettingsPage::new_with_storage(
             client.clone(),
             Rc::clone(&nav),
             Rc::clone(&settings),
@@ -2558,6 +2708,7 @@ impl TestShell {
             Rc::clone(&restyle),
             session_keyboard.clone(),
             Rc::clone(&restart_session),
+            storage_probe,
         );
         let export = ExportPage::new(
             client.clone(),
@@ -2679,6 +2830,7 @@ impl TestShell {
             nav,
             first_run,
             settings,
+            storage,
             daemon,
             session_restarts,
             sequence: RefCell::new(Vec::new()),
@@ -4041,12 +4193,13 @@ fn changing_keyboard_in_settings_flushes_document_and_restarts_session() {
     shell.type_text(" and unsaved words");
     assert_eq!(shell.session_restarts.get(), 0);
 
-    // Open Settings via Ctrl+, and jump to Keyboard layout (End, then 4× Up).
+    // Open Settings via Ctrl+, and jump to Keyboard layout (End, then 5× Up:
+    // About, Update, Storage, Time zone, Language, Keyboard).
     shell.press("Ctrl+,", gdk::Key::comma, gdk::ModifierType::CONTROL_MASK);
     settle();
     assert_eq!(shell.keys.visible(), "settings");
     shell.press("End", gdk::Key::End, gdk::ModifierType::empty());
-    for _ in 0..4 {
+    for _ in 0..5 {
         shell.press("Up", gdk::Key::Up, gdk::ModifierType::empty());
     }
 
@@ -4171,9 +4324,10 @@ fn changing_the_language_changes_the_screens_at_once() {
     shell.press("Ctrl+,", gdk::Key::comma, gdk::ModifierType::CONTROL_MASK);
     settle();
     assert!(shell.has_label("Settings"));
-    // Language is the fourth row from the end.
+    // Language is fifth from the end (About, Update, Storage, Time zone,
+    // Language).
     press("End", gdk::Key::End);
-    for _ in 0..3 {
+    for _ in 0..4 {
         press("Up", gdk::Key::Up);
     }
     press("Right", gdk::Key::Right);

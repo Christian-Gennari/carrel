@@ -18,8 +18,8 @@
 //! manifest only after journals, marker and directories are synced.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -687,27 +687,14 @@ impl Store {
                 Err(error) => return Err(error.into()),
             }
         };
-        let file_name = final_path
-            .file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let tmp = dir.join(format!(".{file_name}.tmp"));
         let marker = RestoredMarker {
             paths: paths.iter().map(|path| rel_string(path)).collect(),
         };
         let json = serde_json::to_vec_pretty(&marker).map_err(io::Error::other)?;
-        let result = (|| -> io::Result<()> {
-            let mut file = File::create(&tmp)?;
-            file.write_all(&json)?;
-            file.sync_data()?;
-            drop(file);
-            fs::rename(&tmp, &final_path)?;
-            fsutil::sync_dir(&dir)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        result.map(|()| final_path).map_err(StoreError::Io)
+        // atomic_write removes its temp file on every failure (ENOSPC
+        // included), so a full disk never leaves a partial marker behind.
+        fsutil::atomic_write(&final_path, &json).map_err(StoreError::Io)?;
+        Ok(final_path)
     }
 
     /// Detach the current trash directory for background emptying. Holds the
@@ -1165,6 +1152,85 @@ mod tests {
         let dir = tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn a_full_disk_delete_keeps_the_file_and_cleans_its_staging() {
+        let (_dir, store) = store();
+        store.create_file(Path::new("Notes.md")).unwrap();
+        fs::write(store.root().join("Notes.md"), "keep me").unwrap();
+
+        let fault = fsutil::enospc_after(&store.carrel_dir().join("trash"), 4);
+        let error = store.delete(Path::new("Notes.md")).unwrap_err();
+        assert!(matches!(error, StoreError::Io(_)), "{error}");
+        assert_eq!(
+            fs::read_to_string(store.root().join("Notes.md")).unwrap(),
+            "keep me",
+            "the original file stays where it is"
+        );
+        let leftovers: Vec<_> = fs::read_dir(store.carrel_dir().join("trash"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(leftovers.is_empty(), "staging is cleaned up: {leftovers:?}");
+        drop(fault);
+
+        store.delete(Path::new("Notes.md")).unwrap();
+        assert!(!store.root().join("Notes.md").exists());
+        assert_eq!(store.trash_entries().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_full_disk_restore_keeps_both_copies_and_cleans_the_marker_tmp() {
+        let (_dir, store) = store();
+        store.create_file(Path::new("Notes.md")).unwrap();
+        fs::write(store.root().join("Notes.md"), "trashed").unwrap();
+        store.delete(Path::new("Notes.md")).unwrap();
+        fs::write(store.root().join("Notes.md"), "current").unwrap();
+        let entry = store.trash_entries().unwrap().remove(0);
+
+        // The manifest write fails first: neither copy moves.
+        let fault = fsutil::enospc(&store.carrel_dir().join("trash"));
+        let error = store.restore_from_trash(&entry.id).unwrap_err();
+        assert!(matches!(error, StoreError::Io(_)), "{error}");
+        assert_eq!(
+            fs::read_to_string(store.root().join("Notes.md")).unwrap(),
+            "current"
+        );
+        assert_eq!(store.trash_entries().unwrap().len(), 1);
+        drop(fault);
+
+        // The restored marker fails after a partial temp write: the target is
+        // still not created, the trash keeps the copy and no temp file leaks.
+        let fault = fsutil::enospc_after(&store.carrel_dir().join("restored"), 3);
+        let error = store.restore_from_trash(&entry.id).unwrap_err();
+        assert!(matches!(error, StoreError::Io(_)), "{error}");
+        assert_eq!(
+            fs::read_to_string(store.root().join("Notes.md")).unwrap(),
+            "current"
+        );
+        assert!(!store.root().join("Notes 2.md").exists());
+        let restored_files: Vec<_> = fs::read_dir(store.carrel_dir().join("restored"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            restored_files.is_empty(),
+            "no marker or temp file is left: {restored_files:?}"
+        );
+        assert_eq!(store.trash_entries().unwrap().len(), 1);
+        drop(fault);
+
+        let restored = store.restore_from_trash(&entry.id).unwrap();
+        assert_eq!(restored, PathBuf::from("Notes 2.md"));
+        assert_eq!(
+            fs::read_to_string(store.root().join("Notes 2.md")).unwrap(),
+            "trashed"
+        );
+        assert_eq!(
+            fs::read_to_string(store.root().join("Notes.md")).unwrap(),
+            "current"
+        );
     }
 
     #[test]
@@ -1670,7 +1736,7 @@ mod tests {
             .into_iter()
             .map(|path| {
                 let mut text = String::new();
-                File::open(&path)
+                fs::File::open(&path)
                     .unwrap()
                     .read_to_string(&mut text)
                     .unwrap();

@@ -237,9 +237,30 @@ impl Journal {
         }
         slow_disk(&self.path);
         let before = self.file.metadata()?.len();
-        self.file.write_all(&bytes).inspect_err(|_| {
+        #[cfg(test)]
+        if let Some(fault) = super::fsutil::fault_for(&self.path) {
+            use super::fsutil::WriteFault;
+            match fault {
+                WriteFault::Enospc => return Err(super::fsutil::enospc_error()),
+                WriteFault::PartialEnospc(limit) => {
+                    let take = limit.min(bytes.len());
+                    let result = match self.file.write_all(&bytes[..take]) {
+                        Ok(()) => Err(super::fsutil::enospc_error()),
+                        Err(error) => Err(error),
+                    };
+                    let _ = self.file.set_len(before);
+                    return result;
+                }
+                WriteFault::SyncEnospc => {}
+            }
+        }
+        let result = self.file.write_all(&bytes);
+        if result.is_err() {
+            // Cut back to the last good record so a retry never follows a torn
+            // one and a full disk never corrupts the existing journal.
             let _ = self.file.set_len(before);
-        })
+        }
+        result
     }
 
     /// The journal file was renamed; the open descriptor followed it.
@@ -363,6 +384,32 @@ mod tests {
         let (_, decoded) = Journal::open(&path).unwrap();
         assert_eq!(decoded.records.len(), 2);
         assert_eq!(decoded.records[1].offset, 5);
+        assert_eq!(decoded.records[1].text, " world");
+    }
+
+    #[test]
+    fn a_failed_append_rolls_back_to_the_last_good_record() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("doc.log");
+        let (mut journal, _) = Journal::open(&path).unwrap();
+        journal.append(&Record::edit(1, 0, 0, 0, "hello")).unwrap();
+        journal.sync_data().unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let fault = super::super::fsutil::enospc_after(dir.path(), 5);
+        let error = journal
+            .append(&Record::edit(2, 1, 5, 0, " world"))
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+        assert_eq!(std::fs::read(&path).unwrap(), before, "no torn record");
+        let (_, decoded) = Journal::open(&path).unwrap();
+        assert_eq!(decoded.records.len(), 1);
+        drop(fault);
+
+        journal.append(&Record::edit(2, 1, 5, 0, " world")).unwrap();
+        journal.sync_data().unwrap();
+        let (_, decoded) = Journal::open(&path).unwrap();
+        assert_eq!(decoded.records.len(), 2);
         assert_eq!(decoded.records[1].text, " world");
     }
 

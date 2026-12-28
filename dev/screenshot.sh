@@ -174,6 +174,8 @@ shoot() {
     env CARREL_WRITING_DIR="$root" DISPLAY="$display" \
         CARREL_FAKE_DAEMON=1 CARREL_START_SCREEN="$start" CARREL_BATTERY="$battery" \
         CARREL_WINDOW_SIZE="$size" \
+        CARREL_SHOT_STORAGE_FREE_BYTES="${CARREL_SHOT_STORAGE_FREE_BYTES:-13314398208}" \
+        CARREL_SHOT_STORAGE_TOTAL_BYTES="${CARREL_SHOT_STORAGE_TOTAL_BYTES:-68719476736}" \
         "$@" ./target/release/carrel-shell \
         >"$shots/logs/app-$size-$name.log" 2>&1 &
     app_pid=$!
@@ -203,6 +205,11 @@ shoot_all() {
     CARREL_SHOT_GOAL=hairline shoot editor-$theme_a-hairline "$theme_a" true true editor ""
     CARREL_SHOT_GOAL=hairline shoot editor-$theme_b-hairline "$theme_b" true true editor ""
     CARREL_SHOT_KEYS="ctrl+n" shoot editor-$theme_a-empty "$theme_a" true true editor ""
+    # Low storage (issue #118): one quiet line above the bottom line, never a pop-up.
+    CARREL_SHOT_STORAGE_FREE_BYTES=471859200 CARREL_SHOT_STORAGE_TOTAL_BYTES=34359738368 \
+        shoot editor-storage-low-$theme_a "$theme_a" true true editor ""
+    CARREL_SHOT_STORAGE_FREE_BYTES=471859200 CARREL_SHOT_STORAGE_TOTAL_BYTES=34359738368 \
+        shoot editor-storage-low-$theme_b "$theme_b" true true editor ""
 
     # Files: the list, the rename bar (F2) and the delete confirmation (Del).
     shoot files-list-$theme_a "$theme_a" true true files ""
@@ -463,6 +470,18 @@ EOF
     CARREL_SETTINGS_SELECT=7 shoot settings-middle-$theme_b "$theme_b" true true settings ""
     CARREL_SETTINGS_SELECT=99 shoot settings-bottom-$theme_a "$theme_a" true true settings ""
     CARREL_SETTINGS_SELECT=99 shoot settings-bottom-$theme_b "$theme_b" true true settings ""
+    # Storage (issue #118): the Device row with normal space, then low space
+    # with the one quiet line and the Trash destination on Enter.
+    CARREL_FAKE_UPDATE=none CARREL_SETTINGS_SELECT=18 \
+        shoot settings-storage-$theme_a "$theme_a" true true settings ""
+    CARREL_FAKE_UPDATE=none CARREL_SETTINGS_SELECT=18 \
+        shoot settings-storage-$theme_b "$theme_b" true true settings ""
+    CARREL_FAKE_UPDATE=none CARREL_SETTINGS_SELECT=18 CARREL_SHOT_STORAGE_FREE_BYTES=471859200 \
+        CARREL_SHOT_STORAGE_TOTAL_BYTES=34359738368 \
+        shoot settings-storage-low-$theme_a "$theme_a" true true settings ""
+    CARREL_FAKE_UPDATE=none CARREL_SETTINGS_SELECT=18 CARREL_SHOT_STORAGE_FREE_BYTES=471859200 \
+        CARREL_SHOT_STORAGE_TOTAL_BYTES=34359738368 \
+        shoot settings-storage-low-$theme_b "$theme_b" true true settings ""
     # The Look sample follows a font and size change at once: Mono at 24 px.
     CARREL_SHOT_KEYS="Right,Right,Down,Right,Right,Right,Right,Right" \
         CARREL_SETTINGS_SELECT=2 shoot settings-look-mono-large-$theme_a "$theme_a" true true settings ""

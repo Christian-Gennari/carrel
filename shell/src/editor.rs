@@ -18,6 +18,7 @@ use crate::keys::{punctuation_shortcut, PunctuationShortcut};
 use crate::markdown::{self, CachedLine, Kind, LineCache};
 use crate::settings::{GoalDisplay, Settings};
 use crate::speller::Speller;
+use crate::storage::{self, StorageProbe};
 use crate::store::{display_name, naming, stats, DailyStats, Document, StatsWriter, Store};
 use crate::theme;
 use crate::time;
@@ -63,6 +64,10 @@ pub struct EditorPage {
     document_name: gtk::Label,
     start_hint: gtk::Label,
     note: gtk::Label,
+    /// One quiet low-space line above the bottom line (issue #118). Never a
+    /// pop-up, never focusable, never in the way of typing.
+    storage_note: gtk::Label,
+    storage_probe: StorageProbe,
     hairline: gtk::DrawingArea,
     hairline_fraction: Rc<Cell<f64>>,
     hairline_color: Rc<RefCell<(f64, f64, f64)>>,
@@ -146,6 +151,17 @@ impl EditorPage {
         stack: gtk::Stack,
         css: gtk::CssProvider,
         battery: Rc<dyn Battery>,
+    ) -> Rc<Self> {
+        Self::new_with_storage(store, settings, stack, css, battery, StorageProbe::real())
+    }
+
+    pub fn new_with_storage(
+        store: Store,
+        settings: Rc<RefCell<Settings>>,
+        stack: gtk::Stack,
+        css: gtk::CssProvider,
+        battery: Rc<dyn Battery>,
+        storage_probe: StorageProbe,
     ) -> Rc<Self> {
         let buffer = sourceview::Buffer::new(None);
         buffer.set_highlight_syntax(false);
@@ -266,6 +282,17 @@ impl EditorPage {
         note.add_css_class("battery-note");
         note.set_visible(false);
 
+        let storage_note = gtk::Label::new(None);
+        storage_note.set_halign(gtk::Align::Center);
+        storage_note.set_wrap(false);
+        storage_note.set_ellipsize(pango::EllipsizeMode::End);
+        storage_note.set_margin_bottom(6);
+        storage_note.add_css_class("battery-note");
+        storage_note.add_css_class("storage-note");
+        storage_note.set_can_target(false);
+        storage_note.set_focusable(false);
+        storage_note.set_visible(false);
+
         // The "Hairline" goal display: 2 px along the bottom window edge,
         // filled from left to right toward the daily goal in the accent.
         let palette = theme::palette(&settings.borrow());
@@ -298,6 +325,7 @@ impl EditorPage {
         widget.add_css_class("carrel-page");
         widget.append(&name_band);
         widget.append(&view_overlay);
+        widget.append(&storage_note);
         widget.append(&note);
         widget.append(&bottom);
         widget.append(&hairline);
@@ -323,6 +351,8 @@ impl EditorPage {
             document_name,
             start_hint,
             note,
+            storage_note,
+            storage_probe,
             hairline,
             hairline_fraction,
             hairline_color,
@@ -378,6 +408,7 @@ impl EditorPage {
         self.widget.connect_map(move |_| {
             if let Some(page) = weak.upgrade() {
                 page.refresh_status();
+                page.refresh_storage();
             }
         });
         let weak = Rc::downgrade(self);
@@ -535,6 +566,19 @@ impl EditorPage {
         glib::timeout_add_seconds_local(20, move || {
             if let Some(page) = weak.upgrade() {
                 page.refresh_status();
+                page.refresh_storage();
+                glib::ControlFlow::Continue
+            } else {
+                glib::ControlFlow::Break
+            }
+        });
+
+        // Low storage is checked with one fast statvfs every five seconds, so
+        // the quiet line appears and leaves without waiting for a key.
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_seconds_local(5, move || {
+            if let Some(page) = weak.upgrade() {
+                page.refresh_storage();
                 glib::ControlFlow::Continue
             } else {
                 glib::ControlFlow::Break
@@ -1479,6 +1523,8 @@ impl EditorPage {
         self.save_stats();
         crate::store::settle().map_err(|error| error.to_string())?;
         self.save_error.set(false);
+        self.refresh_status();
+        self.refresh_storage();
         Ok(())
     }
 
@@ -1666,6 +1712,13 @@ impl EditorPage {
         self.note.is_visible().then(|| self.note.text().to_string())
     }
 
+    #[cfg(test)]
+    pub(crate) fn storage_note_text(&self) -> Option<String> {
+        self.storage_note
+            .is_visible()
+            .then(|| self.storage_note.text().to_string())
+    }
+
     pub fn open_rel(&self, rel: &Path) -> Result<(), String> {
         self.close_document();
         let doc = self.store.open_document(rel).map_err(|error| {
@@ -1837,8 +1890,41 @@ impl EditorPage {
             *self.current.borrow_mut() = Some(rel);
             self.update_document_name();
         }
-        if failed && !self.save_error.replace(true) {
+        let changed = if failed {
+            !self.save_error.replace(true)
+        } else {
+            self.save_error.replace(false)
+        };
+        if changed {
             self.refresh_status();
+            self.refresh_storage();
+        }
+    }
+
+    /// Update the one quiet low-space line above the bottom line. It is never
+    /// a pop-up, never takes focus and never interrupts typing.
+    pub(crate) fn refresh_storage(&self) {
+        let out_of_space = self
+            .doc
+            .borrow()
+            .as_ref()
+            .is_some_and(Document::out_of_space);
+        let text = if out_of_space {
+            Some(tr("storage.full_line").to_owned())
+        } else {
+            self.storage_probe
+                .get(self.store.root())
+                .ok()
+                .and_then(storage::low_line)
+        };
+        match text {
+            Some(text) => {
+                if self.storage_note.text() != text {
+                    self.storage_note.set_text(&text);
+                }
+                self.storage_note.set_visible(true);
+            }
+            None => self.storage_note.set_visible(false),
         }
     }
 
@@ -2004,15 +2090,23 @@ impl EditorPage {
 
     pub fn flush(&self) {
         if let Some(doc) = self.doc.borrow().as_ref() {
-            if let Err(error) = doc.flush() {
-                eprintln!("carrel: flush failed: {error}");
-                self.save_error.set(true);
+            match doc.flush() {
+                Ok(()) => {
+                    self.save_error.set(false);
+                }
+                Err(error) => {
+                    eprintln!("carrel: flush failed: {error}");
+                    self.save_error.set(true);
+                }
             }
         }
         self.save_stats();
         if let Err(error) = crate::store::settle() {
             eprintln!("carrel: could not save: {error}");
+            self.save_error.set(true);
         }
+        self.refresh_status();
+        self.refresh_storage();
     }
 
     fn save_settings(&self) {
