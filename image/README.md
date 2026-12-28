@@ -528,6 +528,9 @@ Screenshots are written to `out/screenshot-*.png`.
 
 ## Known limitations
 
+- `/data` is unencrypted ext4, not LUKS2. See
+  [spec/01-architecture.md](../spec/01-architecture.md#data-at-rest-issue-120)
+  for the issue #120 decision and threat model.
 - Secure Boot: the initrd and the entry's `roothash=` are not authenticated
   by Debian's chain (see Secure Boot above). The real release key and the
   tier 1 hardware checks are part of WP10.

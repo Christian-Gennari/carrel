@@ -31,7 +31,7 @@
   - ESP (512 MB, systemd-boot, UKIs).
   - `root-a`, `root-b` (2 GB each, erofs or squashfs, read-only, dm-verity
     signed).
-  - `data` (rest of disk, ext4, mounted at `/data`). Optional LUKS2.
+  - `data` (rest of disk, ext4, mounted at `/data`, unencrypted).
 - `/etc` overlay and `/var` on `data`. User files at `/data/writing/`.
 - Updates: **systemd-sysupdate** downloads signed payloads into the inactive
   root slot. **systemd-boot boot counting** (`+3` tries) falls back to the
@@ -80,6 +80,36 @@
    suspend and before each sync. The History screen lists commits per file by
    time; restoring writes the old text as a new edit (never rewrites history).
 
+## Data at rest (issue #120)
+
+`/data` is not encrypted. It is plain ext4. Anyone with physical access to the
+laptop or its drive can read drafts (`/data/writing`), version history,
+settings, sync tokens, the library cache and saved Wi-Fi profiles.
+
+We decided not to offer LUKS2 encryption:
+
+- **Passphrase at boot.** This conflicts with Rule 5 (no login, under 10 s to
+  the cursor) and Rule 4 (any computer can read the files). It also adds
+  keyboard-layout risk before unlock for non-US layouts, complicates USB and
+  recovery workflows, and requires reinstalling existing devices because
+  `/data` cannot be converted in place.
+- **TPM2 auto-unlock.** This does not protect a stolen laptop: the thief has
+  the TPM, and auto-unlock opens the no-login editor. It cannot attest boot
+  integrity while the initrd and `roothash=` on the ESP remain unsigned. It is
+  also unavailable on tier 1 hardware with TPM 1.2 (X230, T430, E7450) and on
+  Intel Macs.
+- **Encrypting `/data/writing` only.** This still breaks Rules 4 and 5 and
+  leaves sync tokens, Google refresh tokens, library notes and highlights, and
+  Wi-Fi credentials in plaintext, which gives a false sense of protection.
+
+Keep the laptop physically secure, and use sync or USB export for backups. If
+encryption is revisited later, the only honest path is full `/data` LUKS2 with
+a boot passphrase, with Rules 4 and 5 explicitly revised, paired with a signed
+or measured UKI.
+
+We keep `systemd-cryptsetup` and `cryptsetup-bin` in the image because dm-verity
+uses them.
+
 ## carreld (Rust, tokio, zbus)
 
 - D-Bus API: `Commit()`, `History(path)`, `Restore(path, rev)`, `Sync()`,
@@ -116,7 +146,7 @@ Writing must always be able to leave the device, with or without a network.
   into footnotes (text from the cached library, or the link label).
 - **Sync** (Nostos or self-hosted) is the other export route: the files appear
   as Studio drafts or as plain `.md` files on the user's server.
-- **Raw access**: `/data/writing` is plain Markdown on ext4 (unless LUKS), so
+- **Raw access**: `/data/writing` is plain Markdown on ext4, so
   any Linux live USB can read it in an emergency. The recovery menu also has
   "Copy all writing to USB drive".
 - D-Bus: `ListDrives()`, `Export(selection, format, drive_id)`,
