@@ -3,7 +3,7 @@
 //! The shell never touches the network. All daemon work goes through [`Client`]
 //! on worker threads; the GTK main loop only receives callbacks and signals.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -38,6 +38,9 @@ use crate::wifi::WifiPage;
 
 /// Longer than the daemon's shutdown time limit; the machine is off first.
 const SHUTDOWN_NOTE_SECONDS: u64 = 30;
+
+type RestyleCallback = Rc<dyn Fn()>;
+type RestyleSlot = Rc<RefCell<Option<RestyleCallback>>>;
 
 pub fn run(application: &gtk::Application) {
     let root = store::root_from_env();
@@ -113,6 +116,7 @@ pub fn run(application: &gtk::Application) {
         stack.clone(),
         provider.clone(),
         battery_trait,
+        Rc::clone(&backlight),
     );
     let nav = Navigator::new(stack.clone());
     nav.attach(&editor);
@@ -126,6 +130,16 @@ pub fn run(application: &gtk::Application) {
         Rc::clone(&settings),
     );
     let quotes = QuotePalette::new(client.clone(), Rc::clone(&editor));
+    {
+        // The Quotes palette is a separate native popover above the window
+        // overlay; dismiss it before the screen blanks.
+        let weak = Rc::downgrade(&quotes);
+        editor.idle.set_on_blank(move || {
+            if let Some(quotes) = weak.upgrade() {
+                quotes.close_from_outside();
+            }
+        });
+    }
     let handoff = WifiHandoff::new();
     let sync = SyncPage::new(
         client.clone(),
@@ -135,16 +149,18 @@ pub fn run(application: &gtk::Application) {
     );
     let wifi = WifiPage::new(client.clone(), Rc::clone(&nav), handoff);
 
-    let showing = Rc::new(Cell::new(theme::active_theme(&settings.borrow())));
+    let theme_timer: Rc<std::cell::Cell<Option<glib::SourceId>>> =
+        Rc::new(std::cell::Cell::new(None));
+    let restyle_ref: RestyleSlot = Rc::new(RefCell::new(None));
     let restyle: Rc<dyn Fn()> = {
         let settings = Rc::clone(&settings);
         let provider = provider.clone();
         let editor = Rc::clone(&editor);
-        let showing = Rc::clone(&showing);
+        let theme_timer = Rc::clone(&theme_timer);
+        let restyle_ref = Rc::clone(&restyle_ref);
         Rc::new(move || {
             {
                 let settings = settings.borrow();
-                showing.set(theme::active_theme(&settings));
                 theme::apply(&provider, &settings);
                 if let Some(gtk_settings) = gtk::Settings::default() {
                     gtk_settings
@@ -152,24 +168,15 @@ pub fn run(application: &gtk::Application) {
                 }
             }
             editor.reapply_style();
+            if let Some(restyle) = restyle_ref.borrow().clone() {
+                arm_theme_timer(&settings, &theme_timer, &restyle);
+            }
         })
     };
-
-    // Automatic follows the chosen time zone, so the palette can change while
-    // the device is open. One check a minute is enough: the hour turns at most
-    // twice a day (spec/03-ui.md).
-    {
-        let settings = Rc::clone(&settings);
-        let restyle = Rc::clone(&restyle);
-        let showing = Rc::clone(&showing);
-        glib::timeout_add_seconds_local(60, move || {
-            let now = theme::active_theme(&settings.borrow());
-            if now != showing.get() {
-                restyle();
-            }
-            glib::ControlFlow::Continue
-        });
-    }
+    *restyle_ref.borrow_mut() = Some(Rc::clone(&restyle));
+    // Automatic schedules one one-shot timer for 07:00:00 or 19:00:00 in the
+    // chosen time zone (plus 1 s). Fixed themes schedule none (issue #117).
+    arm_theme_timer(&settings, &theme_timer, &restyle);
 
     let in_carrel_session = std::env::var("CARREL_SESSION").as_deref() == Ok("1");
     let session_keyboard = if in_carrel_session {
@@ -203,6 +210,7 @@ pub fn run(application: &gtk::Application) {
         session_keyboard.clone(),
         Rc::clone(&restart_session),
         Rc::clone(&backlight),
+        Rc::clone(&editor.idle),
     );
     let export = ExportPage::new(
         client.clone(),
@@ -269,6 +277,8 @@ pub fn run(application: &gtk::Application) {
     overlay.add_overlay(&palette.widget);
     overlay.add_overlay(&key_sheet.widget);
     overlay.add_overlay(&rename_sheet.widget);
+    overlay.add_overlay(editor.idle.overlay());
+    editor.idle.attach_pointer_activity(&window);
     window.set_child(Some(&overlay));
 
     // Battery changes go to the bottom line and to the 10 % / 5 % notes;
@@ -277,10 +287,12 @@ pub fn run(application: &gtk::Application) {
         let battery = Rc::clone(&battery);
         let editor = Rc::clone(&editor);
         let sync = Rc::clone(&sync);
+        let restyle_event = Rc::clone(&restyle);
         client.subscribe(move |event| match event {
             DaemonEvent::Battery(status) => {
                 battery.set(status);
                 editor.on_battery();
+                editor.idle.on_battery_event();
             }
             DaemonEvent::Sync(info) => {
                 crate::stall::note(&format!("sync {}", info.state));
@@ -290,10 +302,19 @@ pub fn run(application: &gtk::Application) {
                 }
                 if info.state != "syncing" {
                     editor.look_at_disk();
+                    // A sync may have corrected the clock; re-evaluate the
+                    // Automatic theme and re-arm its one-shot boundary timer.
+                    restyle_event();
                 }
                 sync.on_sync(info);
             }
             DaemonEvent::Flush => editor.flush(),
+            DaemonEvent::Wake => {
+                editor.idle.on_wake();
+                // Monotonic GLib timers pause during suspend and wall-clock
+                // steps move the Automatic boundary; re-read and re-arm.
+                restyle_event();
+            }
             DaemonEvent::Pair {
                 state,
                 code,
@@ -312,6 +333,7 @@ pub fn run(application: &gtk::Application) {
                 if let Ok(status) = result {
                     battery.set(status);
                     editor.on_battery();
+                    editor.idle.on_battery_event();
                 }
             },
         );
@@ -408,6 +430,33 @@ pub fn run(application: &gtk::Application) {
             delay += 160;
         }
     }
+}
+
+/// Schedule the single Automatic theme change timer. Fixed themes have no
+/// timer at all; Automatic wakes twice a day at 07:00:00 and 19:00:00.
+fn arm_theme_timer(
+    settings: &Rc<RefCell<Settings>>,
+    timer: &Rc<std::cell::Cell<Option<glib::SourceId>>>,
+    restyle: &Rc<dyn Fn()>,
+) {
+    if let Some(id) = timer.take() {
+        id.remove();
+    }
+    let (automatic, time_zone) = {
+        let settings = settings.borrow();
+        (settings.theme.is_automatic(), settings.time_zone.clone())
+    };
+    if !automatic {
+        return;
+    }
+    let delay = theme::duration_until_next_theme_change(&time_zone);
+    let timer_slot = Rc::clone(timer);
+    let restyle = Rc::clone(restyle);
+    let id = glib::timeout_add_local_once(delay, move || {
+        timer_slot.set(None);
+        restyle();
+    });
+    timer.set(Some(id));
 }
 
 /// Close the window unless the open document cannot be saved. On a full disk

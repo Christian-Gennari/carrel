@@ -114,6 +114,14 @@ impl Keys {
         keycode: u32,
         state: gdk::ModifierType,
     ) -> glib::Propagation {
+        // Any key wakes the screen before brightness keys, overlays, dialogs,
+        // first run or screen dispatch (issue #117). A key that wakes from
+        // screen-off is consumed so it cannot type, delete or trigger an
+        // action. A dimmed screen wakes and the key passes through normally.
+        if self.editor.idle.on_activity() {
+            return glib::Propagation::Stop;
+        }
+
         // Brightness keys work on every screen and over every overlay, modal
         // dialog and first run (issue #115, D7). Without a backlight they are
         // a quiet no-op; otherwise they never leak into an editor, entry or

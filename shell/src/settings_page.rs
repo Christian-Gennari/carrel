@@ -16,6 +16,7 @@ use gtk::{gdk, glib};
 use crate::backlight::{clamp_percent, step_percent, Backlight, MAX_BRIGHTNESS_PERCENT};
 use crate::daemon::Client;
 use crate::i18n::{self, tr, trf, trn};
+use crate::idle::IdleController;
 use crate::locale;
 use crate::nav::Navigator;
 use crate::settings::{
@@ -596,6 +597,7 @@ pub struct SettingsPage {
     settings: Rc<RefCell<Settings>>,
     root: PathBuf,
     backlight: Rc<dyn Backlight>,
+    idle: Rc<IdleController>,
     storage_probe: StorageProbe,
     storage_in_flight: Cell<bool>,
     storage_again: Cell<bool>,
@@ -622,6 +624,7 @@ impl SettingsPage {
         session_keyboard: Option<String>,
         on_restart_session: Rc<dyn Fn()>,
         backlight: Rc<dyn Backlight>,
+        idle: Rc<IdleController>,
     ) -> Rc<Self> {
         Self::new_with_storage(
             client,
@@ -633,6 +636,7 @@ impl SettingsPage {
             on_restart_session,
             StorageProbe::real(),
             backlight,
+            idle,
         )
     }
 
@@ -647,6 +651,7 @@ impl SettingsPage {
         on_restart_session: Rc<dyn Fn()>,
         storage_probe: StorageProbe,
         backlight: Rc<dyn Backlight>,
+        idle: Rc<IdleController>,
     ) -> Rc<Self> {
         let screen = ui::Screen::new(tr("settings.title"));
         screen.set_hints(&[
@@ -684,6 +689,7 @@ impl SettingsPage {
             settings,
             root,
             backlight,
+            idle,
             storage_probe,
             storage_in_flight: Cell::new(false),
             storage_again: Cell::new(false),
@@ -927,6 +933,7 @@ impl SettingsPage {
             }
         }
         self.backlight.set_percent(next);
+        self.idle.on_brightness_changed(next);
         if self.widget.is_mapped() {
             self.refresh();
         }
@@ -937,6 +944,15 @@ impl SettingsPage {
             let settings = self.settings.borrow();
             self.state.borrow().row(&settings)
         };
+        // While the idle screen is dimmed or off, `backlight.percent()` is the
+        // dimmed level. Step from the writer's restored level, not 15 %.
+        {
+            let restored = self
+                .idle
+                .restore_percent()
+                .unwrap_or_else(|| clamp_percent(self.backlight.percent()));
+            self.state.borrow_mut().hardware_brightness = restored;
+        }
         let changed = {
             let mut settings = self.settings.borrow_mut();
             self.state.borrow_mut().change(&mut settings, delta)
@@ -945,6 +961,7 @@ impl SettingsPage {
             if row == SettingRow::Brightness {
                 if let Some(percent) = self.settings.borrow().brightness {
                     self.backlight.set_percent(percent);
+                    self.idle.on_brightness_changed(percent);
                 }
             } else {
                 i18n::set_language(&self.settings.borrow().language);
@@ -1038,10 +1055,15 @@ impl SettingsPage {
         // Render from the cached reading. A real statvfs reads on its worker
         // thread via probe_storage, never on every Up/Down/Left/Right key.
         self.update_status_line();
-        // With no saved value yet, cache the hardware level for display only;
+        // With no saved value yet, cache the writer's level for display only;
         // `settings.brightness` stays None so unrelated changes never persist
-        // a brightness the writer did not set.
-        self.state.borrow_mut().hardware_brightness = clamp_percent(self.backlight.percent());
+        // a brightness the writer did not set. While idle-dimmed or blanked,
+        // keep the pre-dim level instead of the temporary dimmed value.
+        let visible_brightness = self
+            .idle
+            .restore_percent()
+            .unwrap_or_else(|| clamp_percent(self.backlight.percent()));
+        self.state.borrow_mut().hardware_brightness = visible_brightness;
         while let Some(child) = self.list.first_child() {
             self.list.remove(&child);
         }

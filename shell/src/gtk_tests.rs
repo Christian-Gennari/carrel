@@ -20,13 +20,14 @@ use gtk::{gdk, glib};
 
 use crate::backlight::{apply_startup_brightness, Backlight, FakeBacklight};
 use crate::battery::SharedBattery;
-use crate::daemon::{Client, DaemonEvent, Drive, FakeDaemon};
+use crate::daemon::{BatteryStatus, Client, DaemonEvent, Drive, FakeDaemon};
 use crate::editor::{place_block, EditorPage};
 use crate::export::{ExportFormat, ExportPage, ExportPrefs};
 use crate::files::FilesPage;
 use crate::first_run::FirstRunPage;
 use crate::handoff::WifiHandoff;
 use crate::history::HistoryPage;
+use crate::idle::{IdleConfig, IdlePhase};
 use crate::keys::Keys;
 use crate::locale;
 use crate::nav::Navigator;
@@ -98,6 +99,7 @@ fn gtk_scenarios() {
     the_power_actions_follow_the_language();
     typing_does_not_wait_for_a_slow_stick();
     a_pulled_open_file_is_shown_and_never_overwritten();
+    a_synced_first_line_names_an_open_untitled_file();
     smart_quotes_follow_the_setting_and_undo_keeps_a_straight_one();
     settings_storage_row_shows_space_and_opens_trash();
     the_low_space_line_is_quiet_and_leaves_when_space_returns();
@@ -111,6 +113,13 @@ fn gtk_scenarios() {
     brightness_startup_restores_saved_clamps_zero_and_keeps_hardware_level();
     brightness_auto_detected_level_is_not_persisted_by_unrelated_changes();
     brightness_keys_at_limits_are_noops_and_modifiers_still_step();
+    idle_dims_and_wakes_with_key_passthrough_on_battery();
+    idle_off_flushes_blanks_veils_and_consumes_the_wake_key();
+    idle_never_acts_plugged_in_or_without_a_battery_and_charger_wakes();
+    idle_brightness_keys_restore_then_step_or_are_consumed_off();
+    idle_dimmed_settings_brightness_step_starts_from_restored_level();
+    idle_suspend_resume_wakes_from_off();
+    idle_removed_timers_only_run_when_needed();
 }
 
 /// What GtkTextView does with each key its input method commits
@@ -333,6 +342,23 @@ fn a_pulled_open_file_is_shown_and_never_overwritten() {
     );
 }
 
+/// Issue #117: the one-second timer that used to retry Untitled naming is
+/// gone. A first line written by a sync into an open Untitled.md still names
+/// the file once the new text is shown.
+fn a_synced_first_line_names_an_open_untitled_file() {
+    let shell = TestShell::new(&[("Notes.md", "")], "Notes.md");
+    shell.daemon.set_update("none");
+    shell.editor.create_new_file().expect("new file");
+    settle();
+    assert_eq!(
+        shell.editor.current_rel().as_deref(),
+        Some(Path::new("Untitled.md"))
+    );
+    std::fs::write(shell.root.join("Untitled.md"), "Early morning notes\n").expect("write");
+    shell.editor.look_at_disk();
+    pump(|| shell.editor.current_rel().as_deref() == Some(Path::new("Early morning notes.md")));
+}
+
 /// A USB stick can take hundreds of milliseconds for one write (issue #94).
 /// The journal writes, the idle save, the naming of a new file and a settings
 /// key all happen while the writer types, and none holds up the main loop.
@@ -549,6 +575,7 @@ fn the_palette_follows_the_text_and_the_keys() {
         gtk::Stack::new(),
         gtk::CssProvider::new(),
         Rc::new(SharedBattery::new()),
+        Rc::new(FakeBacklight::absent()),
     );
     editor.create_new_file().expect("new file");
     // The popover needs a window to stand on.
@@ -2872,6 +2899,7 @@ struct TestShell {
     daemon: Arc<FakeDaemon>,
     session_restarts: Rc<std::cell::Cell<usize>>,
     fake_backlight: FakeBacklight,
+    battery: Rc<SharedBattery>,
     sequence: RefCell<Vec<String>>,
     // Dropped last: the writing folder outlives the pages that use it.
     _temp: tempfile::TempDir,
@@ -2938,7 +2966,9 @@ impl TestShell {
             .build();
         let daemon = Arc::new(FakeDaemon::new());
         let client = Client::new(daemon.clone());
-        let battery: Rc<dyn crate::battery::Battery> = Rc::new(SharedBattery::new());
+        let shared_battery = Rc::new(SharedBattery::new());
+        let battery: Rc<dyn crate::battery::Battery> =
+            Rc::clone(&shared_battery) as Rc<dyn crate::battery::Battery>;
         let storage = Rc::new(Cell::new(StorageInfo {
             free: 13_314_398_208,
             total: 68_719_476_736,
@@ -2959,6 +2989,7 @@ impl TestShell {
             stack.clone(),
             provider.clone(),
             battery,
+            Rc::clone(&backlight_trait),
             storage_probe.clone(),
         );
         let nav = Navigator::new(stack.clone());
@@ -3017,6 +3048,7 @@ impl TestShell {
             Rc::clone(&restart_session),
             storage_probe,
             Rc::clone(&backlight_trait),
+            Rc::clone(&editor.idle),
         );
         let export = ExportPage::new(
             client.clone(),
@@ -3077,20 +3109,31 @@ impl TestShell {
         overlay.add_overlay(&palette.widget);
         overlay.add_overlay(&key_sheet.widget);
         overlay.add_overlay(&rename_sheet.widget);
+        overlay.add_overlay(editor.idle.overlay());
+        editor.idle.attach_pointer_activity(&window);
         window.set_child(Some(&overlay));
 
         // The same signal wiring `app::run` installs: Sync draws the daemon's
-        // progress and pairing signals (issue #29 moved the flows onto them).
+        // progress and pairing signals (issue #29 moved the flows onto them),
+        // and battery/resume events update the editor and the idle controller.
         {
             let sync = Rc::clone(&sync);
+            let editor = Rc::clone(&editor);
+            let battery = Rc::clone(&shared_battery);
             client.subscribe(move |event| match event {
+                DaemonEvent::Battery(status) => {
+                    battery.set(status);
+                    editor.on_battery();
+                    editor.idle.on_battery_event();
+                }
                 DaemonEvent::Sync(info) => sync.on_sync(info),
                 DaemonEvent::Pair {
                     state,
                     code,
                     message,
                 } => sync.on_pair_status(&state, &code, message),
-                DaemonEvent::Battery(_) | DaemonEvent::Flush => {}
+                DaemonEvent::Flush => editor.flush(),
+                DaemonEvent::Wake => editor.idle.on_wake(),
             });
         }
         if open.is_empty() {
@@ -3143,6 +3186,7 @@ impl TestShell {
             daemon,
             session_restarts,
             fake_backlight: backlight,
+            battery: shared_battery,
             sequence: RefCell::new(Vec::new()),
             _temp: temp,
         }
@@ -3164,6 +3208,28 @@ impl TestShell {
     ) {
         self.sequence.borrow_mut().push(label.to_owned());
         self.keys.handle_keycode(key, keycode, modifiers);
+    }
+
+    /// Deliver a daemon battery event through the same subscription `app::run`
+    /// installs, waiting for it to reach the main loop.
+    fn emit_battery(&self, percent: u8, charging: bool, present: bool) {
+        self.daemon.emit(DaemonEvent::Battery(BatteryStatus {
+            present,
+            percent,
+            charging,
+        }));
+        pump(|| {
+            self.battery.status().present == present
+                && self.battery.status().percent == percent
+                && self.battery.status().charging == charging
+        });
+    }
+
+    fn set_idle_config(&self, dim_ms: u64, off_ms: u64) {
+        self.editor.idle.set_config(IdleConfig {
+            dim_after: Duration::from_millis(dim_ms),
+            off_after: Duration::from_millis(off_ms),
+        });
     }
 
     /// Type text as GTK delivers it: the key goes through the dispatcher
@@ -4020,6 +4086,7 @@ fn time_zone_setting_updates_clock_and_automatic_theme() {
         fresh_stack,
         fresh_provider,
         fresh_battery,
+        Rc::new(FakeBacklight::absent()),
     );
     let before_reloaded = time::clock_text(night_zone).expect("reloaded clock");
     fresh_editor.reapply_style();
@@ -5080,4 +5147,362 @@ fn changing_the_language_changes_the_screens_at_once() {
         shell.key_sheet.widget.upcast_ref(),
         "Keyboard shortcuts"
     ));
+}
+
+/// Issue #117: on battery the screen dims to 15 % after the configured idle
+/// delay without changing settings.brightness; a waking key from Dimmed
+/// restores brightness and passes through to type normally.
+fn idle_dims_and_wakes_with_key_passthrough_on_battery() {
+    let none = gdk::ModifierType::empty();
+    let shell = TestShell::with_backlight(
+        &[("Alpha.md", "Hello")],
+        "Alpha.md",
+        FakeBacklight::new(60, 1000),
+    );
+    shell.daemon.set_update("none");
+    shell.emit_battery(55, false, true);
+    shell.set_idle_config(80, 5_000);
+    assert_eq!(shell.editor.idle.phase(), IdlePhase::Active);
+    pump(|| shell.editor.idle.phase() == IdlePhase::Dimmed);
+    assert_eq!(shell.fake_backlight.percent(), 15);
+    assert_eq!(shell.fake_backlight.raw(), 150);
+    assert_eq!(shell.editor.idle.restore_percent(), Some(60));
+    assert_eq!(shell.settings.borrow().brightness, None);
+    if let Ok(json) = std::fs::read_to_string(crate::settings::settings_path(&shell.root)) {
+        assert!(!json.contains("brightness"), "{json}");
+    }
+    let before = contents(&shell.editor.buffer());
+    let prop = shell.keys.handle(gdk::Key::a, none);
+    assert_eq!(
+        prop,
+        glib::Propagation::Proceed,
+        "a dimmed key must type normally"
+    );
+    if prop == glib::Propagation::Proceed {
+        shell.editor.buffer().insert_at_cursor("a");
+    }
+    assert_eq!(shell.editor.idle.phase(), IdlePhase::Active);
+    assert_eq!(shell.fake_backlight.percent(), 60);
+    assert_eq!(contents(&shell.editor.buffer()), format!("{before}a"));
+    assert_eq!(shell.settings.borrow().brightness, None);
+
+    // A saved brightness is restored exactly and never rewritten by sleep/wake.
+    let saved = TestShell::with_backlight_and_settings(
+        &[("Alpha.md", "Hello")],
+        "Alpha.md",
+        FakeBacklight::new(30, 1000),
+        Settings {
+            first_run_complete: true,
+            brightness: Some(70),
+            ..Settings::default()
+        },
+    );
+    saved.daemon.set_update("none");
+    saved.emit_battery(55, false, true);
+    saved.set_idle_config(80, 5_000);
+    pump(|| saved.editor.idle.phase() == IdlePhase::Dimmed);
+    assert_eq!(saved.fake_backlight.percent(), 15);
+    assert_eq!(saved.settings.borrow().brightness, Some(70));
+    let prop = saved.keys.handle(gdk::Key::b, none);
+    assert_eq!(prop, glib::Propagation::Proceed);
+    assert_eq!(saved.editor.idle.phase(), IdlePhase::Active);
+    assert_eq!(saved.fake_backlight.percent(), 70);
+    assert_eq!(saved.settings.borrow().brightness, Some(70));
+}
+
+/// Issue #117: after the off delay the open document is flushed, the panel
+/// gets raw 0 (blanked) plus the black veil, and the first waking key is
+/// consumed: neither Backspace nor a letter alters the text.
+fn idle_off_flushes_blanks_veils_and_consumes_the_wake_key() {
+    let none = gdk::ModifierType::empty();
+    let shell = TestShell::with_backlight(
+        &[("Alpha.md", "Hello")],
+        "Alpha.md",
+        FakeBacklight::new(60, 1000),
+    );
+    shell.daemon.set_update("none");
+    shell.emit_battery(55, false, true);
+    shell.set_idle_config(60, 180);
+    let buffer = shell.editor.buffer();
+    shell.press("x", gdk::Key::x, none);
+    buffer.insert_at_cursor("x");
+    assert_eq!(contents(&buffer), "Hellox");
+    pump(|| shell.editor.idle.phase() == IdlePhase::Off);
+    // Flush happened before blank/veil: the Markdown file already has the edit.
+    assert_eq!(
+        std::fs::read_to_string(shell.root.join("Alpha.md")).unwrap(),
+        "Hellox"
+    );
+    assert_eq!(shell.fake_backlight.raw(), 0);
+    assert!(shell.fake_backlight.blanked());
+    assert!(shell.editor.idle.veil_visible());
+    assert_eq!(shell.settings.borrow().brightness, None);
+    assert_eq!(shell.editor.idle.restore_percent(), Some(60));
+
+    // Backspace from Off only wakes the screen.
+    let prop = shell.keys.handle(gdk::Key::BackSpace, none);
+    assert_eq!(prop, glib::Propagation::Stop);
+    if prop == glib::Propagation::Proceed {
+        return;
+    }
+    assert_eq!(contents(&buffer), "Hellox");
+    assert_eq!(shell.editor.idle.phase(), IdlePhase::Active);
+    assert_eq!(shell.fake_backlight.percent(), 60);
+    assert!(!shell.fake_backlight.blanked());
+    assert!(!shell.editor.idle.veil_visible());
+
+    // Let it turn off again, then a letter from Off only wakes the screen too.
+    pump(|| shell.editor.idle.phase() == IdlePhase::Off);
+    assert!(shell.editor.idle.veil_visible());
+    let prop = shell.keys.handle(gdk::Key::a, none);
+    assert_eq!(prop, glib::Propagation::Stop);
+    if prop == glib::Propagation::Proceed {
+        return;
+    }
+    assert_eq!(
+        contents(&buffer),
+        "Hellox",
+        "the waking key must not insert stray text"
+    );
+    assert_eq!(shell.editor.idle.phase(), IdlePhase::Active);
+    assert_eq!(shell.fake_backlight.percent(), 60);
+    assert!(!shell.editor.idle.veil_visible());
+}
+
+/// Issue #117: plugged in and no-battery machines never dim; plugging the
+/// charger into an Off or Dimmed laptop wakes it immediately.
+fn idle_never_acts_plugged_in_or_without_a_battery_and_charger_wakes() {
+    for (percent, charging, present) in [(55, true, true), (0, false, false)] {
+        let shell = TestShell::with_backlight(
+            &[("Alpha.md", "Hello")],
+            "Alpha.md",
+            FakeBacklight::new(50, 1000),
+        );
+        shell.daemon.set_update("none");
+        shell.emit_battery(percent, charging, present);
+        shell.set_idle_config(50, 100);
+        wait_for(Duration::from_millis(220));
+        assert_eq!(
+            shell.editor.idle.phase(),
+            IdlePhase::Active,
+            "battery {percent} charging {charging} present {present} must never idle off"
+        );
+        assert_eq!(shell.fake_backlight.percent(), 50);
+        assert_eq!(shell.fake_backlight.raw(), 500);
+        assert!(shell.fake_backlight.writes().is_empty());
+        assert!(!shell.editor.idle.veil_visible());
+    }
+
+    // Charging wakes from Off immediately and restores the exact level.
+    let off = TestShell::with_backlight(
+        &[("Alpha.md", "Hello")],
+        "Alpha.md",
+        FakeBacklight::new(60, 1000),
+    );
+    off.daemon.set_update("none");
+    off.emit_battery(55, false, true);
+    off.set_idle_config(50, 100);
+    pump(|| off.editor.idle.phase() == IdlePhase::Off);
+    assert!(off.editor.idle.veil_visible());
+    assert_eq!(off.fake_backlight.raw(), 0);
+    off.emit_battery(55, true, true);
+    pump(|| off.editor.idle.phase() == IdlePhase::Active);
+    assert_eq!(off.fake_backlight.percent(), 60);
+    assert!(!off.fake_backlight.blanked());
+    assert!(!off.editor.idle.veil_visible());
+
+    // Charging wakes from Dimmed immediately too.
+    let dim = TestShell::with_backlight(
+        &[("Alpha.md", "Hello")],
+        "Alpha.md",
+        FakeBacklight::new(60, 1000),
+    );
+    dim.daemon.set_update("none");
+    dim.emit_battery(55, false, true);
+    dim.set_idle_config(50, 5_000);
+    pump(|| dim.editor.idle.phase() == IdlePhase::Dimmed);
+    assert_eq!(dim.fake_backlight.percent(), 15);
+    dim.emit_battery(55, true, true);
+    pump(|| dim.editor.idle.phase() == IdlePhase::Active);
+    assert_eq!(dim.fake_backlight.percent(), 60);
+    assert!(!dim.editor.idle.veil_visible());
+}
+
+/// Issue #117: a hardware brightness key while Dimmed wakes to the original
+/// level first and then steps from that level; while Off it only wakes and is
+/// consumed (never stepping from dark).
+fn idle_brightness_keys_restore_then_step_or_are_consumed_off() {
+    let none = gdk::ModifierType::empty();
+    let dim = TestShell::with_backlight(
+        &[("Alpha.md", "Hello")],
+        "Alpha.md",
+        FakeBacklight::new(60, 1000),
+    );
+    dim.daemon.set_update("none");
+    dim.emit_battery(55, false, true);
+    dim.set_idle_config(60, 5_000);
+    pump(|| dim.editor.idle.phase() == IdlePhase::Dimmed);
+    assert_eq!(dim.fake_backlight.percent(), 15);
+    assert_eq!(dim.settings.borrow().brightness, None);
+    dim.press("MonBrightnessUp", gdk::Key::MonBrightnessUp, none);
+    assert_eq!(dim.editor.idle.phase(), IdlePhase::Active);
+    assert_eq!(
+        dim.settings.borrow().brightness,
+        Some(65),
+        "stepping must start from the restored 60 %, not the dimmed 15 %"
+    );
+    assert_eq!(dim.fake_backlight.percent(), 65);
+    assert_eq!(dim.fake_backlight.writes().last().copied(), Some(650));
+
+    let off = TestShell::with_backlight_and_settings(
+        &[("Alpha.md", "Hello")],
+        "Alpha.md",
+        FakeBacklight::new(60, 1000),
+        Settings {
+            first_run_complete: true,
+            brightness: Some(60),
+            ..Settings::default()
+        },
+    );
+    off.daemon.set_update("none");
+    off.emit_battery(55, false, true);
+    off.set_idle_config(60, 120);
+    pump(|| off.editor.idle.phase() == IdlePhase::Off);
+    assert_eq!(off.fake_backlight.raw(), 0);
+    let prop = off.keys.handle(gdk::Key::MonBrightnessUp, none);
+    assert_eq!(
+        prop,
+        glib::Propagation::Stop,
+        "a brightness key from Off wakes only and is consumed"
+    );
+    assert_eq!(off.editor.idle.phase(), IdlePhase::Active);
+    assert_eq!(off.settings.borrow().brightness, Some(60));
+    assert_eq!(off.fake_backlight.percent(), 60);
+    assert_eq!(
+        off.fake_backlight.writes().last().copied(),
+        Some(600),
+        "the wake restored 60 %, not 65 % or 5 %"
+    );
+}
+
+/// Issue #117 review fix: a Settings refresh while the screen is dimmed used
+/// to cache the dimmed 15 % level, so a later Right/Left saved the wrong
+/// brightness. The step must start from the restored writer level.
+fn idle_dimmed_settings_brightness_step_starts_from_restored_level() {
+    let none = gdk::ModifierType::empty();
+    let shell = TestShell::with_backlight(
+        &[("Alpha.md", "Hello")],
+        "Alpha.md",
+        FakeBacklight::new(60, 1000),
+    );
+    shell.daemon.set_update("none");
+    shell.settings_page.open_row(SettingRow::Brightness);
+    settle();
+    assert_eq!(shell.visible(), "settings");
+    shell.emit_battery(55, false, true);
+    shell.set_idle_config(1_000, 5_000);
+    pump(|| shell.editor.idle.phase() == IdlePhase::Dimmed);
+    assert_eq!(shell.fake_backlight.percent(), 15);
+    // A storage probe or update refresh can call refresh() while dimmed.
+    shell.settings_page.refresh();
+    settle();
+    assert!(
+        shell.has_label("60%"),
+        "the row still shows the writer level"
+    );
+    // Right wakes from Dim and then steps from the restored 60 % to 65 %.
+    shell.press("Right", gdk::Key::Right, none);
+    settle();
+    assert_eq!(shell.editor.idle.phase(), IdlePhase::Active);
+    assert_eq!(shell.fake_backlight.percent(), 65);
+    assert_eq!(shell.settings.borrow().brightness, Some(65));
+    assert_eq!(Settings::load(&shell.root).brightness, Some(65));
+}
+
+/// Issue #117: resuming from suspend (`DaemonEvent::Wake`) wakes from screen
+/// off, restores brightness and restarts the idle timer.
+fn idle_suspend_resume_wakes_from_off() {
+    let shell = TestShell::with_backlight(
+        &[("Alpha.md", "Hello")],
+        "Alpha.md",
+        FakeBacklight::new(60, 1000),
+    );
+    shell.daemon.set_update("none");
+    shell.emit_battery(55, false, true);
+    shell.set_idle_config(50, 100);
+    pump(|| shell.editor.idle.phase() == IdlePhase::Off);
+    assert!(shell.editor.idle.veil_visible());
+    assert_eq!(shell.fake_backlight.raw(), 0);
+    shell.daemon.emit(DaemonEvent::Wake);
+    pump(|| shell.editor.idle.phase() == IdlePhase::Active && !shell.editor.idle.veil_visible());
+    assert_eq!(shell.fake_backlight.percent(), 60);
+    assert!(!shell.fake_backlight.blanked());
+    assert_eq!(shell.settings.borrow().brightness, None);
+}
+
+/// Issue #117 wakeup fixes: the editor has no clock timer with the default
+/// clock off, enables one only while the clock is on and mapped, and Export's
+/// 2 s drive poll runs only while Export is mapped on Configure.
+fn idle_removed_timers_only_run_when_needed() {
+    let shell = TestShell::new(&[("Alpha.md", "Hello")], "Alpha.md");
+    shell.daemon.set_update("none");
+    assert!(!shell.editor.clock_timer_active());
+    assert!(!shell.export.drive_poll_active());
+
+    shell.settings.borrow_mut().clock = true;
+    shell.editor.reapply_style();
+    settle();
+    assert!(
+        shell.editor.clock_timer_active(),
+        "the clock arms one shot for the next minute only when enabled"
+    );
+    shell.settings.borrow_mut().clock = false;
+    shell.editor.reapply_style();
+    settle();
+    assert!(
+        !shell.editor.clock_timer_active(),
+        "turning the clock off cancels its timer"
+    );
+
+    shell.press("Ctrl+E", gdk::Key::e, gdk::ModifierType::CONTROL_MASK);
+    settle();
+    assert_eq!(shell.visible(), "export");
+    assert!(
+        shell.export.drive_poll_active(),
+        "Export polls drives only while mapped on Configure"
+    );
+    shell.press("Esc", gdk::Key::Escape, gdk::ModifierType::empty());
+    settle();
+    assert_eq!(shell.visible(), "editor");
+    assert!(
+        !shell.export.drive_poll_active(),
+        "leaving Export cancels the drive poll"
+    );
+
+    // Naming is one-shot after an edit in an untitled file, not a 1 s timer.
+    assert!(!shell.editor.naming_timer_active());
+    shell.press("Ctrl+N", gdk::Key::n, gdk::ModifierType::CONTROL_MASK);
+    settle();
+    assert_eq!(
+        shell.editor.current_rel().as_deref(),
+        Some(Path::new("Untitled.md"))
+    );
+    assert!(!shell.editor.naming_timer_active());
+    shell.editor.buffer().insert_at_cursor("Title");
+    assert!(
+        shell.editor.naming_timer_active(),
+        "an edit schedules one naming timeout"
+    );
+    shell.press(
+        "Ctrl+Shift+R",
+        gdk::Key::r,
+        gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK,
+    );
+    settle();
+    assert!(
+        !shell.editor.naming_timer_active(),
+        "the open rename card cancels the naming timeout"
+    );
+    shell.press("Esc", gdk::Key::Escape, gdk::ModifierType::empty());
+    settle();
 }

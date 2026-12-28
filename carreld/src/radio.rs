@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use tokio::sync::Notify;
 
 /// The Wi-Fi screen keeps the radio on for this long after the last call.
 pub const WIFI_WINDOW: Duration = Duration::from_secs(120);
@@ -149,6 +150,7 @@ impl RadioState {
 pub struct RadioManager {
     device: Arc<dyn Rfkill>,
     state: Mutex<RadioState>,
+    notify: Arc<Notify>,
 }
 
 impl RadioManager {
@@ -159,6 +161,7 @@ impl RadioManager {
                 holders: 0,
                 window_until: None,
             }),
+            notify: Arc::new(Notify::new()),
         }
     }
 
@@ -189,7 +192,46 @@ impl RadioManager {
                 .context("unblock the Wi-Fi radio")?;
         }
         state.window_until = Some(now + duration);
+        drop(state);
+        self.notify.notify_one();
         Ok(())
+    }
+
+    /// The exact instant the current Wi-Fi window expires, if one is open.
+    pub fn window_deadline(&self) -> Option<Instant> {
+        self.state
+            .lock()
+            .expect("radio state poisoned")
+            .window_until
+    }
+
+    /// Wakes [`RadioManager::watch_windows`] when a window opens or extends.
+    pub fn window_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.notify)
+    }
+
+    /// Event-driven window expiry (issue #117): sleep until the exact window
+    /// deadline while one is open, and block on the notify with zero wakeups
+    /// while the radio is blocked.
+    pub async fn watch_windows(self: Arc<Self>) {
+        let notify = self.window_notify();
+        loop {
+            match self.window_deadline() {
+                Some(deadline) => {
+                    let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
+                    tokio::pin!(sleep);
+                    tokio::select! {
+                        _ = &mut sleep => {
+                            self.expire_window();
+                        }
+                        _ = notify.notified() => {}
+                    }
+                }
+                None => {
+                    notify.notified().await;
+                }
+            }
+        }
     }
 
     /// Close the Wi-Fi window when it has expired and no one holds the radio.
@@ -217,7 +259,10 @@ impl RadioManager {
         let mut state = self.state.lock().expect("radio state poisoned");
         state.window_until = None;
         state.holders = 0;
-        self.device.block_wifi().context("block the Wi-Fi radio")
+        let result = self.device.block_wifi().context("block the Wi-Fi radio");
+        drop(state);
+        self.notify.notify_one();
+        result
     }
 
     /// True while a sync/pairing holds the radio or the Wi-Fi window is open.
@@ -470,5 +515,49 @@ mod tests {
         rfkill.block_wifi().unwrap();
         rfkill.unblock_wifi().unwrap();
         assert!(rfkill.is_blocked().unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_window_watcher_wakes_on_extension_and_expires_at_the_deadline() {
+        let fake = FakeRfkill::new();
+        let manager = Arc::new(RadioManager::new(fake.clone()));
+        let watcher = tokio::spawn(Arc::clone(&manager).watch_windows());
+        manager.open_window(Duration::from_secs(5)).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Extend to a deadline earlier than the old one: the watcher must
+        // wake on the notification and use the new deadline.
+        manager.open_window(Duration::from_millis(800)).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(manager.is_on(), "extension keeps the window open");
+        assert!(!fake.is_blocked(), "the radio stays on before the deadline");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !fake.is_blocked() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the extended window expires at its new deadline");
+        assert!(!manager.is_on());
+        watcher.abort();
+    }
+
+    #[tokio::test]
+    async fn the_window_watcher_wakes_when_a_window_opens_after_idle() {
+        let fake = FakeRfkill::new();
+        let manager = Arc::new(RadioManager::new(fake.clone()));
+        let watcher = tokio::spawn(Arc::clone(&manager).watch_windows());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!manager.is_on());
+        manager.open_window(Duration::from_millis(200)).unwrap();
+        assert!(manager.is_on());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !fake.is_blocked() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a window opened after idle expires");
+        assert!(!manager.is_on());
+        watcher.abort();
     }
 }
