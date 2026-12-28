@@ -9,7 +9,7 @@
 //! Xvfb :98 & DISPLAY=:98 GDK_BACKEND=x11 cargo test -p carrel-shell --lib gtk_scenarios
 //! ```
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -33,6 +33,7 @@ use crate::palette::{CommandPalette, KeySheet, RenameSheet};
 use crate::quotes::QuotePalette;
 use crate::settings::{Settings, Theme, ThemeChoice, DAY_END_HOUR, DAY_START_HOUR};
 use crate::settings_page::{SettingRow, SettingsPage};
+use crate::storage::{StorageInfo, StorageProbe};
 use crate::store::Store;
 use crate::sync::{Row, SyncPage};
 use crate::theme;
@@ -97,6 +98,12 @@ fn gtk_scenarios() {
     typing_does_not_wait_for_a_slow_stick();
     a_pulled_open_file_is_shown_and_never_overwritten();
     smart_quotes_follow_the_setting_and_undo_keeps_a_straight_one();
+    settings_storage_row_shows_space_and_opens_trash();
+    the_low_space_line_is_quiet_and_leaves_when_space_returns();
+    full_disk_keeps_unsaved_text_and_refuses_to_drop_it();
+    a_full_disk_auto_rename_restores_the_untitled_path();
+    renaming_to_a_broken_path_reports_both_errors_and_sets_not_saved();
+    keep_theirs_failure_reopens_the_closed_document();
 }
 
 /// What GtkTextView does with each key its input method commits
@@ -2329,6 +2336,411 @@ fn the_caret_line_holds_its_height() {
 
 // --- end UI round 5 (Editor, issue #32) ---
 
+/// Issue #118: Settings > Device > Storage shows free and total space in
+/// plain words, flags low space with one quiet line, and Enter opens Trash.
+fn settings_storage_row_shows_space_and_opens_trash() {
+    let none = gdk::ModifierType::empty();
+    let shell = TestShell::new(&[("Alpha.md", "# Alpha\n")], "Alpha.md");
+    shell.daemon.set_update("none");
+    shell.settings_page.open_row(SettingRow::Storage);
+    settle();
+    assert_eq!(shell.visible(), "settings");
+    assert!(shell.has_label("Storage"));
+    assert!(
+        shell.has_label("12.4 GB free of 64 GB"),
+        "the Storage row shows free and total space"
+    );
+    assert!(shell.has_label("Space for drafts, history and trash. Enter opens Trash."));
+    assert_eq!(
+        text_on_screen(shell.window.upcast_ref(), "Free space in Trash."),
+        0,
+        "normal space shows no low-space line"
+    );
+    assert!(
+        shell.settings_page.storage_timer_active(),
+        "the Settings timer runs only while mapped"
+    );
+
+    // Rendering keys must use the cached reading, not probe on every key.
+    let before_refresh = shell.storage_probes.get();
+    for _ in 0..5 {
+        shell.settings_page.refresh();
+    }
+    assert_eq!(
+        shell.storage_probes.get(),
+        before_refresh,
+        "refresh renders from the cached StorageInfo"
+    );
+    shell.settings_page.probe_storage();
+    assert_eq!(shell.storage_probes.get(), before_refresh + 1);
+
+    shell.storage.set(StorageInfo {
+        free: 471_859_200,     // 450 MB
+        total: 34_359_738_368, // 32 GB
+    });
+    shell.settings_page.probe_storage();
+    settle();
+    assert!(shell.has_label("450 MB free of 32 GB"));
+    let low = "450 MB free. Free space in Trash.";
+    assert_eq!(
+        text_on_screen(shell.window.upcast_ref(), low),
+        1,
+        "one quiet low-space line on Settings"
+    );
+    assert!(
+        !has_dialog_button("Cancel"),
+        "no modal pop-up for low space"
+    );
+    assert!(!has_dialog_button("Empty trash"));
+
+    shell.press("Enter", gdk::Key::Return, none);
+    settle();
+    assert_eq!(shell.visible(), "trash", "Enter on Storage opens Trash");
+    assert!(shell.has_label("Trash"));
+
+    // Trash returns to the editor on Esc; opening Settings again after space
+    // is freed shows the normal value and no low-space line.
+    shell.press("Esc", gdk::Key::Escape, none);
+    settle();
+    assert_eq!(shell.visible(), "editor");
+    assert!(
+        !shell.settings_page.storage_timer_active(),
+        "unmapping Settings cancels its timer source"
+    );
+    shell.storage.set(StorageInfo {
+        free: 13_314_398_208,
+        total: 68_719_476_736,
+    });
+    shell.settings_page.open_row(SettingRow::Storage);
+    settle();
+    assert!(shell.has_label("12.4 GB free of 64 GB"));
+    assert_eq!(
+        text_on_screen(shell.window.upcast_ref(), "Free space in Trash."),
+        0
+    );
+    assert!(shell.settings_page.storage_timer_active());
+}
+
+/// Issue #118: the editor shows the same single quiet line, never steals
+/// focus or interrupts typing, explains an ENOSPC save failure, and the line
+/// disappears once space returns.
+fn the_low_space_line_is_quiet_and_leaves_when_space_returns() {
+    let shell = TestShell::new(&[("Alpha.md", "# Alpha\n")], "Alpha.md");
+    shell.storage.set(StorageInfo {
+        free: 471_859_200,
+        total: 34_359_738_368,
+    });
+    shell.editor.refresh_storage();
+    settle();
+    let low = "450 MB free. Free space in Trash.";
+    assert_eq!(shell.editor.storage_note_text().as_deref(), Some(low));
+    assert_eq!(
+        text_on_screen(shell.window.upcast_ref(), low),
+        1,
+        "one quiet line on the editor"
+    );
+    assert!(!low.contains('!'));
+    assert!(
+        !has_dialog_button("Cancel"),
+        "no modal pop-up for low space"
+    );
+
+    // Typing continues untouched while the line is visible.
+    shell.type_text("A");
+    assert!(contents(&shell.editor.buffer()).ends_with('A'));
+    assert_eq!(shell.editor.storage_note_text().as_deref(), Some(low));
+
+    // Space freed: the quiet line disappears.
+    shell.storage.set(StorageInfo {
+        free: 13_314_398_208,
+        total: 68_719_476_736,
+    });
+    shell.editor.refresh_storage();
+    settle();
+    assert_eq!(shell.editor.storage_note_text(), None);
+    assert_eq!(
+        text_on_screen(shell.window.upcast_ref(), "Free space in Trash."),
+        0
+    );
+
+    // A full disk during autosave keeps the old file intact, leaves no temp
+    // file, and shows why the text is not saved yet.
+    let file = shell.root.join("Alpha.md");
+    let before = std::fs::read_to_string(&file).unwrap();
+    let fault = crate::store::fsutil::enospc(&file);
+    shell.type_text("B");
+    shell.editor.flush();
+    settle();
+    let full = "Storage is full. Your text is kept; free space in Trash.";
+    assert_eq!(shell.editor.storage_note_text().as_deref(), Some(full));
+    assert!(contents(&shell.editor.buffer()).ends_with("AB"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    assert!(!shell.root.join(".Alpha.md.tmp").exists());
+    assert!(!shell.root.join("Alpha.md.tmp").exists());
+    assert_eq!(
+        text_on_screen(shell.window.upcast_ref(), full),
+        1,
+        "one quiet line explains the full disk"
+    );
+    assert!(
+        !has_dialog_button("Cancel"),
+        "no modal pop-up for a full disk"
+    );
+
+    // Space returns: the next save succeeds and the line disappears.
+    drop(fault);
+    shell.editor.flush();
+    settle();
+    assert_eq!(shell.editor.storage_note_text(), None);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "# Alpha\nAB");
+}
+
+/// Issue #118 blocker: with the journal full (ENOSPC), switching documents,
+/// creating a new file, an affected file operation and window close all refuse
+/// to drop unsaved text; they succeed once space returns.
+fn full_disk_keeps_unsaved_text_and_refuses_to_drop_it() {
+    let none = gdk::ModifierType::empty();
+    let shell = TestShell::new(
+        &[("Alpha.md", "# Alpha\n"), ("Other.md", "Other\n")],
+        "Alpha.md",
+    );
+    let journals = shell.root.join(".carrel").join("journal");
+    let fault = crate::store::fsutil::enospc(&journals);
+    shell.type_text("A");
+    let unsaved = "# Alpha\nA";
+    assert_eq!(contents(&shell.editor.buffer()), unsaved);
+
+    // Switching documents fails, keeps Alpha open, and says why.
+    let error = shell
+        .editor
+        .open_rel(Path::new("Other.md"))
+        .expect_err("switch must refuse to drop unsaved text");
+    assert!(error.contains("Cannot save the open file"), "{error}");
+    assert_eq!(
+        shell.editor.current_rel().as_deref(),
+        Some(Path::new("Alpha.md"))
+    );
+    assert_eq!(contents(&shell.editor.buffer()), unsaved);
+    assert_eq!(
+        shell.editor.storage_note_text().as_deref(),
+        Some("Storage is full. Your text is kept; free space in Trash.")
+    );
+    assert!(shell.editor.bottom_line_text().contains("not saved"));
+    assert_eq!(
+        std::fs::read_to_string(shell.root.join("Alpha.md")).unwrap(),
+        "# Alpha\n"
+    );
+
+    // Creating a new file fails before creating an orphan empty file.
+    let error = shell
+        .editor
+        .create_new_file_in(Path::new(""))
+        .expect_err("create must refuse to drop unsaved text");
+    assert!(error.contains("Cannot save the open file"), "{error}");
+    assert!(!shell.root.join("Untitled.md").exists());
+    assert_eq!(
+        shell.editor.current_rel().as_deref(),
+        Some(Path::new("Alpha.md"))
+    );
+    assert_eq!(contents(&shell.editor.buffer()), unsaved);
+
+    // Affected close fails; an unrelated path still returns None so other
+    // files can be deleted or Trash emptied to free space.
+    let error = shell
+        .editor
+        .close_if_affected(Path::new("Alpha.md"))
+        .expect_err("affected operation must refuse");
+    assert!(error.contains("Cannot save the open file"), "{error}");
+    assert_eq!(
+        shell.editor.current_rel().as_deref(),
+        Some(Path::new("Alpha.md"))
+    );
+    assert_eq!(contents(&shell.editor.buffer()), unsaved);
+    assert_eq!(
+        shell
+            .editor
+            .close_if_affected(Path::new("Other.md"))
+            .unwrap(),
+        None
+    );
+
+    // Closing the window stops instead of dropping the text.
+    assert_eq!(
+        crate::app::handle_close_request(&shell.editor),
+        glib::Propagation::Stop
+    );
+    assert_eq!(
+        shell.editor.current_rel().as_deref(),
+        Some(Path::new("Alpha.md"))
+    );
+    assert_eq!(contents(&shell.editor.buffer()), unsaved);
+    let note = shell.editor.note_text().unwrap_or_default();
+    assert!(
+        !note.is_empty() && note.contains("No space left"),
+        "the close refusal flashed the error: {note:?}"
+    );
+
+    // Files screen's delete of the open affected document is refused too.
+    shell.press("Ctrl+O", gdk::Key::o, gdk::ModifierType::CONTROL_MASK);
+    settle();
+    shell.press("Delete", gdk::Key::Delete, none);
+    wait_for_dialog_button("Delete");
+    shell.press("Right", gdk::Key::Right, none);
+    shell.press("Enter", gdk::Key::Return, none);
+    settle();
+    assert!(
+        shell.root.join("Alpha.md").is_file(),
+        "the affected delete must not happen"
+    );
+    shell.press("Esc", gdk::Key::Escape, none);
+    settle();
+    assert_eq!(shell.visible(), "editor");
+    assert_eq!(contents(&shell.editor.buffer()), unsaved);
+    assert_eq!(
+        shell.editor.current_rel().as_deref(),
+        Some(Path::new("Alpha.md"))
+    );
+
+    // Space returns: switching saves Alpha and opens Other.
+    drop(fault);
+    shell
+        .editor
+        .open_rel(Path::new("Other.md"))
+        .expect("switch succeeds after space returns");
+    assert_eq!(
+        shell.editor.current_rel().as_deref(),
+        Some(Path::new("Other.md"))
+    );
+    assert_eq!(
+        std::fs::read_to_string(shell.root.join("Alpha.md")).unwrap(),
+        unsaved
+    );
+    assert_eq!(shell.editor.storage_note_text(), None);
+
+    // Creating a new file succeeds and closing the window proceeds.
+    shell
+        .editor
+        .create_new_file_in(Path::new(""))
+        .expect("create succeeds after space returns");
+    assert_eq!(
+        shell.editor.current_rel().as_deref(),
+        Some(Path::new("Untitled.md"))
+    );
+    assert_eq!(
+        crate::app::handle_close_request(&shell.editor),
+        glib::Propagation::Proceed
+    );
+    assert_eq!(
+        std::fs::read_to_string(shell.root.join("Untitled.md")).unwrap(),
+        ""
+    );
+    // An affected close succeeds once the document is clean and space returns.
+    shell
+        .editor
+        .open_rel(Path::new("Alpha.md"))
+        .expect("reopen Alpha");
+    assert_eq!(
+        shell
+            .editor
+            .close_if_affected(Path::new("Alpha.md"))
+            .unwrap(),
+        Some(PathBuf::from("Alpha.md"))
+    );
+}
+
+/// Issue #118 round 2: a failed auto-rename restores the untitled path and
+/// the untitled flag so the next naming attempt stays consistent.
+fn a_full_disk_auto_rename_restores_the_untitled_path() {
+    let shell = TestShell::new(&[("Alpha.md", "# Alpha\n")], "Alpha.md");
+    shell.press("Ctrl+N", gdk::Key::n, gdk::ModifierType::CONTROL_MASK);
+    settle();
+    shell.type_text("Title");
+    let fault = crate::store::fsutil::enospc(&shell.root.join("Untitled.md"));
+    // The 1 s timer names the file after 1.5 s; the move save fails, the next
+    // timer tick restores the path and the untitled flag.
+    wait_for(Duration::from_millis(4000));
+    assert_eq!(
+        shell.editor.current_rel().as_deref(),
+        Some(Path::new("Untitled.md"))
+    );
+    assert!(shell.editor.is_untitled());
+    assert!(!shell.root.join("Title.md").exists());
+    assert_eq!(contents(&shell.editor.buffer()), "Title");
+    assert!(shell.root.join("Untitled.md").is_file());
+
+    drop(fault);
+    shell.editor.maybe_name_untitled(true);
+    settle();
+    assert_eq!(
+        shell.editor.current_rel().as_deref(),
+        Some(Path::new("Title.md"))
+    );
+    assert!(!shell.editor.is_untitled());
+    assert_eq!(
+        std::fs::read_to_string(shell.root.join("Title.md")).unwrap(),
+        "Title"
+    );
+}
+
+/// Issue #118 round 2: when rename and the reopen recovery both fail, the
+/// error names both failures and the bottom line says the file is not saved.
+fn renaming_to_a_broken_path_reports_both_errors_and_sets_not_saved() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let shell = TestShell::new(&[("Alpha.md", "text")], "Alpha.md");
+    let alpha = shell.root.join("Alpha.md");
+    let root_permissions = std::fs::metadata(&shell.root).unwrap().permissions();
+    std::fs::set_permissions(&alpha, std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::set_permissions(&shell.root, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let result = shell.editor.rename_current("Beta");
+    std::fs::set_permissions(&shell.root, root_permissions).unwrap();
+    std::fs::set_permissions(&alpha, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let error = result.expect_err("rename must fail when the directory is read-only");
+    assert!(error.contains("Cannot rename"), "{error}");
+    assert!(error.contains("Cannot reopen"), "{error}");
+    assert!(!shell.editor.has_document());
+    assert!(
+        shell.editor.bottom_line_text().contains("not saved"),
+        "bottom line: {:?}",
+        shell.editor.bottom_line_text()
+    );
+}
+
+/// Issue #118 round 2: a failed "Keep theirs" reopens the document that was
+/// closed for the operation instead of falling back to a different file.
+fn keep_theirs_failure_reopens_the_closed_document() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    const COPY: &str = "Notes (conflict 2026-11-13 0912 from Studio).md";
+    const COPY_TEXT: &str = "# Notes, from the studio\n";
+    let none = gdk::ModifierType::empty();
+    let shell = TestShell::new(&[("Notes.md", "# Notes\n"), (COPY, COPY_TEXT)], "Notes.md");
+    shell.press("Ctrl+O", gdk::Key::o, gdk::ModifierType::CONTROL_MASK);
+    settle();
+    shell.type_search("conflict");
+    shell.press("Enter", gdk::Key::Return, none);
+    settle();
+    wait_for_dialog_button("Keep theirs");
+    shell.press("Left", gdk::Key::Left, none);
+    let root_permissions = std::fs::metadata(&shell.root).unwrap().permissions();
+    std::fs::set_permissions(&shell.root, std::fs::Permissions::from_mode(0o500)).unwrap();
+    shell.press("Enter", gdk::Key::Return, none);
+    settle();
+    std::fs::set_permissions(&shell.root, root_permissions).unwrap();
+    assert!(shell.root.join("Notes.md").is_file());
+    assert!(shell.root.join(COPY).is_file());
+    assert_eq!(
+        shell.editor.current_rel().as_deref(),
+        Some(Path::new("Notes.md")),
+        "the closed original document is reopened"
+    );
+    assert_eq!(contents(&shell.editor.buffer()), "# Notes\n");
+}
+
 fn visible_entry(widget: &gtk::Widget) -> Option<gtk::Entry> {
     if !widget.is_visible() {
         return None;
@@ -2448,6 +2860,8 @@ struct TestShell {
     nav: Rc<Navigator>,
     first_run: Rc<FirstRunPage>,
     settings: Rc<RefCell<Settings>>,
+    storage: Rc<Cell<StorageInfo>>,
+    storage_probes: Rc<Cell<usize>>,
     daemon: Arc<FakeDaemon>,
     session_restarts: Rc<std::cell::Cell<usize>>,
     sequence: RefCell<Vec<String>>,
@@ -2496,13 +2910,27 @@ impl TestShell {
         let daemon = Arc::new(FakeDaemon::new());
         let client = Client::new(daemon.clone());
         let battery: Rc<dyn crate::battery::Battery> = Rc::new(SharedBattery::new());
+        let storage = Rc::new(Cell::new(StorageInfo {
+            free: 13_314_398_208,
+            total: 68_719_476_736,
+        }));
+        let storage_probes = Rc::new(Cell::new(0));
+        let storage_probe = {
+            let storage = Rc::clone(&storage);
+            let storage_probes = Rc::clone(&storage_probes);
+            StorageProbe::dynamic(move |_| {
+                storage_probes.set(storage_probes.get() + 1);
+                Ok(storage.get())
+            })
+        };
 
-        let editor = EditorPage::new(
+        let editor = EditorPage::new_with_storage(
             store.clone(),
             Rc::clone(&settings),
             stack.clone(),
             provider.clone(),
             battery,
+            storage_probe.clone(),
         );
         let nav = Navigator::new(stack.clone());
         nav.attach(&editor);
@@ -2550,7 +2978,7 @@ impl TestShell {
             })
         };
         let session_keyboard = Some(settings.borrow().keyboard.clone());
-        let settings_page = SettingsPage::new(
+        let settings_page = SettingsPage::new_with_storage(
             client.clone(),
             Rc::clone(&nav),
             Rc::clone(&settings),
@@ -2558,6 +2986,7 @@ impl TestShell {
             Rc::clone(&restyle),
             session_keyboard.clone(),
             Rc::clone(&restart_session),
+            storage_probe,
         );
         let export = ExportPage::new(
             client.clone(),
@@ -2679,6 +3108,8 @@ impl TestShell {
             nav,
             first_run,
             settings,
+            storage,
+            storage_probes,
             daemon,
             session_restarts,
             sequence: RefCell::new(Vec::new()),
@@ -4041,12 +4472,13 @@ fn changing_keyboard_in_settings_flushes_document_and_restarts_session() {
     shell.type_text(" and unsaved words");
     assert_eq!(shell.session_restarts.get(), 0);
 
-    // Open Settings via Ctrl+, and jump to Keyboard layout (End, then 4× Up).
+    // Open Settings via Ctrl+, and jump to Keyboard layout (End, then 5× Up:
+    // About, Update, Storage, Time zone, Language, Keyboard).
     shell.press("Ctrl+,", gdk::Key::comma, gdk::ModifierType::CONTROL_MASK);
     settle();
     assert_eq!(shell.keys.visible(), "settings");
     shell.press("End", gdk::Key::End, gdk::ModifierType::empty());
-    for _ in 0..4 {
+    for _ in 0..5 {
         shell.press("Up", gdk::Key::Up, gdk::ModifierType::empty());
     }
 
@@ -4171,9 +4603,10 @@ fn changing_the_language_changes_the_screens_at_once() {
     shell.press("Ctrl+,", gdk::Key::comma, gdk::ModifierType::CONTROL_MASK);
     settle();
     assert!(shell.has_label("Settings"));
-    // Language is the fourth row from the end.
+    // Language is fifth from the end (About, Update, Storage, Time zone,
+    // Language).
     press("End", gdk::Key::End);
-    for _ in 0..3 {
+    for _ in 0..4 {
         press("Up", gdk::Key::Up);
     }
     press("Right", gdk::Key::Right);

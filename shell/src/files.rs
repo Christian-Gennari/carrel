@@ -1062,7 +1062,13 @@ impl FilesPage {
                     return;
                 }
 
-                let reopen = self.editor.close_if_affected(&source);
+                let reopen = match self.editor.close_if_affected(&source) {
+                    Ok(reopen) => reopen,
+                    Err(error) => {
+                        self.flash_error(error);
+                        return;
+                    }
+                };
                 match self.store.rename(&source, &target) {
                     Ok(()) => {
                         self.finish_entry();
@@ -1132,20 +1138,29 @@ impl FilesPage {
 
     fn delete_rel(self: &Rc<Self>, rel: &Path) {
         let neighbor = self.neighbor_after(rel);
-        let affected = self.editor.close_if_affected(rel).is_some();
+        let affected = match self.editor.close_if_affected(rel) {
+            Ok(affected) => affected,
+            Err(error) => {
+                self.flash_error(error);
+                return;
+            }
+        };
         match self.store.delete(rel) {
             Ok(()) => {
                 self.refresh();
                 if let Some(neighbor) = neighbor {
                     self.select_rel(&neighbor);
                 }
-                if affected {
+                if affected.is_some() {
                     if let Err(error) = self.editor.open_last_or_new() {
                         eprintln!("carrel: cannot open another file: {error}");
                     }
                 }
             }
             Err(error) => {
+                if let Some(old) = &affected {
+                    let _ = self.editor.open_rel(old);
+                }
                 self.flash_error(trf("files.cannot_delete", &[("error", &error.to_string())]))
             }
         }
@@ -1221,7 +1236,13 @@ impl FilesPage {
         if target == source {
             return true;
         }
-        let reopen = self.editor.close_if_affected(source);
+        let reopen = match self.editor.close_if_affected(source) {
+            Ok(reopen) => reopen,
+            Err(error) => {
+                self.flash_error(error);
+                return false;
+            }
+        };
         match self.store.rename(source, &target) {
             Ok(()) => {
                 *self.move_source.borrow_mut() = None;
@@ -1297,26 +1318,51 @@ impl FilesPage {
         match choice {
             // Keep mine: the local document stays, the other side's copy goes.
             0 => {
-                let affected = self.editor.close_if_affected(copy).is_some();
+                let affected = match self.editor.close_if_affected(copy) {
+                    Ok(affected) => affected,
+                    Err(error) => {
+                        self.flash_error(error);
+                        return;
+                    }
+                };
                 match self.store.delete(copy) {
                     Ok(()) => {
                         self.refresh();
-                        if affected {
+                        if affected.is_some() {
                             if let Err(error) = self.editor.open_last_or_new() {
                                 eprintln!("carrel: cannot open another file: {error}");
                             }
                         }
                     }
-                    Err(error) => self.flash_error(trf(
-                        "files.cannot_delete_copy",
-                        &[("error", &error.to_string())],
-                    )),
+                    Err(error) => {
+                        if let Some(old) = &affected {
+                            let _ = self.editor.open_rel(old);
+                        }
+                        self.flash_error(trf(
+                            "files.cannot_delete_copy",
+                            &[("error", &error.to_string())],
+                        ))
+                    }
                 }
             }
             // Keep theirs: the other side's copy becomes the document.
             1 => {
-                let affected = self.editor.close_if_affected(copy).is_some()
-                    || self.editor.close_if_affected(original).is_some();
+                let copy_affected = match self.editor.close_if_affected(copy) {
+                    Ok(affected) => affected,
+                    Err(error) => {
+                        self.flash_error(error);
+                        return;
+                    }
+                };
+                let original_affected = match self.editor.close_if_affected(original) {
+                    Ok(affected) => affected,
+                    Err(error) => {
+                        self.flash_error(error);
+                        return;
+                    }
+                };
+                let closed = copy_affected.or(original_affected);
+                let affected = closed.is_some();
                 let original_path = self.store.root().join(original);
                 let result = if original_path.exists() {
                     self.store
@@ -1336,8 +1382,10 @@ impl FilesPage {
                         }
                     }
                     Err(error) => {
-                        if affected {
-                            let _ = self.editor.open_last_or_new();
+                        if let Some(path) = &closed {
+                            if self.store.root().join(path).is_file() {
+                                let _ = self.editor.open_rel(path);
+                            }
                         }
                         self.flash_error(trf(
                             "files.cannot_keep_theirs",
@@ -1364,20 +1412,26 @@ impl FilesPage {
                         return;
                     }
                 };
-                let affected = self.editor.close_if_affected(copy).is_some();
+                let affected = match self.editor.close_if_affected(copy) {
+                    Ok(affected) => affected,
+                    Err(error) => {
+                        self.flash_error(error);
+                        return;
+                    }
+                };
                 match self.store.rename(copy, &target) {
                     Ok(()) => {
                         self.refresh();
                         self.select_rel(&target);
-                        if affected {
+                        if affected.is_some() {
                             if let Err(error) = self.editor.open_rel(&target) {
                                 eprintln!("carrel: cannot reopen {}: {error}", target.display());
                             }
                         }
                     }
                     Err(error) => {
-                        if affected {
-                            let _ = self.editor.open_last_or_new();
+                        if let Some(old) = &affected {
+                            let _ = self.editor.open_rel(old);
                         }
                         self.flash_error(trf(
                             "files.cannot_keep_both",

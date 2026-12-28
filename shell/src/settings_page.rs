@@ -20,6 +20,7 @@ use crate::nav::Navigator;
 use crate::settings::{
     FontChoice, Settings, Theme, DAILY_GOAL_STEP, MAX_DAILY_GOAL, MIN_DAILY_GOAL,
 };
+use crate::storage::{self, StorageInfo, StorageProbe};
 use crate::ui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +43,7 @@ pub enum SettingRow {
     Keyboard,
     Language,
     TimeZone,
+    Storage,
     Update,
     About,
 }
@@ -100,7 +102,7 @@ pub fn items(settings: &Settings, update_ready: bool) -> Vec<SettingsItem> {
     items.extend([Wifi, SyncBackends, SyncAtShutdown].map(SettingsItem::Row));
 
     items.push(SettingsItem::Group(GROUPS[3]));
-    items.extend([Keyboard, Language, TimeZone].map(SettingsItem::Row));
+    items.extend([Keyboard, Language, TimeZone, Storage].map(SettingsItem::Row));
     if !update_ready {
         items.push(SettingsItem::Row(Update));
     }
@@ -124,6 +126,7 @@ pub enum SettingsEffect {
     None,
     OpenWifi,
     OpenSync,
+    OpenTrash,
     ApplyUpdate,
     RestartSession,
 }
@@ -185,6 +188,16 @@ impl UpdateState {
             _ => tr("update.ready").to_owned(),
         }
     }
+
+    /// The daemon's reason when the update check failed (for example not
+    /// enough free space), shown as the selected row's hint.
+    pub fn error_detail(&self) -> Option<String> {
+        if self.applying {
+            return None;
+        }
+        let detail = self.wire.strip_prefix("error ")?.trim();
+        (!detail.is_empty()).then(|| i18n::daemon_message(detail))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -197,6 +210,8 @@ pub struct SettingsState {
     /// The keyboard layout the running compositor started with, when running
     /// under `carrel-session.service`.
     pub session_keyboard: Option<String>,
+    /// Free and total space of the data partition, for the Storage row.
+    pub storage: Option<StorageInfo>,
 }
 
 impl SettingsState {
@@ -221,6 +236,16 @@ impl SettingsState {
     pub fn select(&mut self, settings: &Settings, index: usize) {
         let len = rows(settings, self.update.has_top_row()).len();
         self.selected = index.min(len.saturating_sub(1));
+    }
+
+    pub fn set_storage(&mut self, info: Option<StorageInfo>) {
+        self.storage = info;
+    }
+
+    /// The one quiet low-space line for the Settings status slot, if space is
+    /// low. No pop-up, no exclamation mark.
+    pub fn storage_low_line(&self) -> Option<String> {
+        self.storage.and_then(storage::low_line)
     }
 
     /// Take the daemon's update status. When the top row appears or leaves
@@ -354,10 +379,11 @@ impl SettingsState {
                 );
                 settings.time_zone != previous
             }
-            // Enter opens the two sub-screens and applies an update. Nothing
+            // Enter opens the sub-screens and applies an update. Nothing
             // else changes on Enter: Left/Right is how a value moves.
             SettingRow::Wifi
             | SettingRow::SyncBackends
+            | SettingRow::Storage
             | SettingRow::Update
             | SettingRow::About => false,
         }
@@ -367,6 +393,7 @@ impl SettingsState {
         match self.row(settings) {
             SettingRow::Wifi => SettingsEffect::OpenWifi,
             SettingRow::SyncBackends => SettingsEffect::OpenSync,
+            SettingRow::Storage => SettingsEffect::OpenTrash,
             SettingRow::Update if self.update.ready() => SettingsEffect::ApplyUpdate,
             SettingRow::Keyboard if self.keyboard_restart_needed(settings) => {
                 SettingsEffect::RestartSession
@@ -400,6 +427,10 @@ impl SettingsState {
             SettingRow::Keyboard => locale::keyboard_label(&settings.keyboard).to_owned(),
             SettingRow::Language => settings.language.clone(),
             SettingRow::TimeZone => locale::time_zone_label(&settings.time_zone).to_owned(),
+            SettingRow::Storage => match self.storage {
+                Some(info) => info.value(),
+                None => tr("value.storage_unknown").to_owned(),
+            },
             SettingRow::Update => self.update.label(),
             SettingRow::About => format!("Carrel OS {}", env!("CARGO_PKG_VERSION")),
         }
@@ -436,8 +467,12 @@ impl SettingsState {
             SettingRow::Keyboard => tr("note.keyboard").to_owned(),
             SettingRow::Language => tr("note.language").to_owned(),
             SettingRow::TimeZone => tr("note.time_zone").to_owned(),
+            SettingRow::Storage => tr("note.storage").to_owned(),
             SettingRow::Update if self.update.applying => tr("note.update_applying").to_owned(),
             SettingRow::Update if self.update.ready() => tr("note.update_ready").to_owned(),
+            SettingRow::Update if self.update.error_detail().is_some() => {
+                self.update.error_detail().unwrap_or_default()
+            }
             SettingRow::Update => tr("note.update").to_owned(),
             SettingRow::About => tr("note.about").to_owned(),
         }
@@ -464,7 +499,7 @@ fn cycle_theme(list: &[Theme], current: Theme, delta: i32) -> Theme {
 /// does something, and Esc is always last, on every screen.
 fn hints_for(state: &SettingsState, settings: &Settings) -> Vec<(&'static str, &'static str)> {
     match state.row(settings) {
-        SettingRow::Wifi | SettingRow::SyncBackends => {
+        SettingRow::Wifi | SettingRow::SyncBackends | SettingRow::Storage => {
             vec![
                 ("Enter", "hint.open"),
                 ("↑ ↓", "hint.move"),
@@ -515,6 +550,15 @@ pub struct SettingsPage {
     initial_select: Cell<Option<usize>>,
     settings: Rc<RefCell<Settings>>,
     root: PathBuf,
+    storage_probe: StorageProbe,
+    storage_in_flight: Cell<bool>,
+    storage_again: Cell<bool>,
+    /// The gentle 20 s storage probe timer, alive only while Settings is
+    /// mapped so a closed screen causes no wakeups.
+    storage_timer: RefCell<Option<glib::SourceId>>,
+    /// A short update or action error is flashing in the status slot; the
+    /// low-space line waits until it clears.
+    status_is_error: Cell<bool>,
     client: Client,
     nav: Rc<Navigator>,
     on_change: Rc<dyn Fn()>,
@@ -530,6 +574,29 @@ impl SettingsPage {
         on_change: Rc<dyn Fn()>,
         session_keyboard: Option<String>,
         on_restart_session: Rc<dyn Fn()>,
+    ) -> Rc<Self> {
+        Self::new_with_storage(
+            client,
+            nav,
+            settings,
+            root,
+            on_change,
+            session_keyboard,
+            on_restart_session,
+            StorageProbe::real(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_storage(
+        client: Client,
+        nav: Rc<Navigator>,
+        settings: Rc<RefCell<Settings>>,
+        root: PathBuf,
+        on_change: Rc<dyn Fn()>,
+        session_keyboard: Option<String>,
+        on_restart_session: Rc<dyn Fn()>,
+        storage_probe: StorageProbe,
     ) -> Rc<Self> {
         let screen = ui::Screen::new(tr("settings.title"));
         screen.set_hints(&[
@@ -564,6 +631,11 @@ impl SettingsPage {
             initial_select: Cell::new(initial_select),
             settings,
             root,
+            storage_probe,
+            storage_in_flight: Cell::new(false),
+            storage_again: Cell::new(false),
+            storage_timer: RefCell::new(None),
+            status_is_error: Cell::new(false),
             client,
             nav,
             on_change,
@@ -595,11 +667,76 @@ impl SettingsPage {
         let weak = Rc::downgrade(self);
         self.widget.connect_map(move |_| {
             if let Some(page) = weak.upgrade() {
+                page.start_storage_timer();
+                page.probe_storage();
                 page.load_update();
                 page.refresh();
                 page.screen.focus_page();
             }
         });
+        let weak = Rc::downgrade(self);
+        self.widget.connect_unmap(move |_| {
+            if let Some(page) = weak.upgrade() {
+                page.stop_storage_timer();
+            }
+        });
+    }
+
+    fn start_storage_timer(self: &Rc<Self>) {
+        if self.storage_timer.borrow().is_some() {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_seconds_local(20, move || {
+            if let Some(page) = weak.upgrade() {
+                if page.widget.is_mapped() {
+                    page.probe_storage();
+                }
+                glib::ControlFlow::Continue
+            } else {
+                glib::ControlFlow::Break
+            }
+        });
+        *self.storage_timer.borrow_mut() = Some(id);
+    }
+
+    fn stop_storage_timer(&self) {
+        if let Some(id) = self.storage_timer.borrow_mut().take() {
+            id.remove();
+        }
+    }
+
+    /// Ask for a storage reading, coalesced so at most one background probe
+    /// runs at a time. Fixed and test probes answer immediately.
+    pub(crate) fn probe_storage(self: &Rc<Self>) {
+        if self.storage_in_flight.replace(true) {
+            self.storage_again.set(true);
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        self.storage_probe.fetch(&self.root, move |result| {
+            let Some(page) = weak.upgrade() else {
+                return;
+            };
+            page.storage_in_flight.set(false);
+            let info = result.ok();
+            let changed = page.state.borrow().storage != info;
+            if changed {
+                page.state.borrow_mut().set_storage(info);
+                page.update_status_line();
+                if page.widget.is_mapped() {
+                    page.refresh();
+                }
+            }
+            if page.storage_again.replace(false) {
+                page.probe_storage();
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn storage_timer_active(&self) -> bool {
+        self.storage_timer.borrow().is_some()
     }
 
     fn load_update(self: &Rc<Self>) {
@@ -729,6 +866,7 @@ impl SettingsPage {
             SettingsEffect::None => self.refresh(),
             SettingsEffect::OpenWifi => self.nav.show("wifi"),
             SettingsEffect::OpenSync => self.nav.show("sync"),
+            SettingsEffect::OpenTrash => self.nav.show("trash"),
             SettingsEffect::ApplyUpdate => self.apply_update(),
             SettingsEffect::RestartSession => (self.on_restart_session)(),
         }
@@ -768,19 +906,38 @@ impl SettingsPage {
     fn flash_error(self: &Rc<Self>, message: &str) {
         let generation = self.status_generation.get().wrapping_add(1);
         self.status_generation.set(generation);
+        self.status_is_error.set(true);
         self.screen.set_status_error(message);
         let weak = Rc::downgrade(self);
         glib::timeout_add_local_once(Duration::from_secs(5), move || {
             if let Some(page) = weak.upgrade() {
                 if page.status_generation.get() == generation {
-                    page.screen.set_status("");
+                    page.status_is_error.set(false);
+                    page.update_status_line();
                 }
             }
         });
     }
 
+    /// Show the one quiet low-space line in the screen's status slot, unless
+    /// a short error is flashing there.
+    fn update_status_line(&self) {
+        if self.status_is_error.get() {
+            return;
+        }
+        let line = self.state.borrow().storage_low_line().unwrap_or_default();
+        if line.is_empty() {
+            self.screen.set_status("");
+        } else {
+            self.screen.set_status(&line);
+        }
+    }
+
     pub(crate) fn refresh(self: &Rc<Self>) {
         self.screen.set_title(tr("settings.title"));
+        // Render from the cached reading. A real statvfs reads on its worker
+        // thread via probe_storage, never on every Up/Down/Left/Right key.
+        self.update_status_line();
         while let Some(child) = self.list.first_child() {
             self.list.remove(&child);
         }
@@ -951,6 +1108,7 @@ fn setting_name(row: SettingRow) -> &'static str {
         SettingRow::Keyboard => tr("setting.keyboard"),
         SettingRow::Language => tr("setting.language"),
         SettingRow::TimeZone => tr("setting.time_zone"),
+        SettingRow::Storage => tr("setting.storage"),
         SettingRow::Update => tr("setting.update"),
         SettingRow::About => tr("setting.about"),
     }
@@ -997,6 +1155,7 @@ mod tests {
                 "Keyboard layout",
                 "Language",
                 "Time zone",
+                "Storage",
                 "Update",
                 "About",
             ]
@@ -1011,7 +1170,7 @@ mod tests {
             .iter()
             .map(|row| setting_name(*row))
             .collect();
-        assert_eq!(names.len(), 18);
+        assert_eq!(names.len(), 19);
         assert!(!names.contains(&"Day theme"));
         assert!(!names.contains(&"Night theme"));
     }
@@ -1063,7 +1222,11 @@ mod tests {
     #[test]
     fn values_read_like_the_spec() {
         let settings = Settings::default();
-        let state = SettingsState::default();
+        let mut state = SettingsState::default();
+        state.set_storage(Some(StorageInfo {
+            free: 13_314_398_208,
+            total: 68_719_476_736,
+        }));
         assert_eq!(state.value(SettingRow::Theme, &settings), "Automatic");
         assert_eq!(state.value(SettingRow::DayTheme, &settings), "Light");
         assert_eq!(state.value(SettingRow::NightTheme, &settings), "Dark");
@@ -1077,6 +1240,10 @@ mod tests {
         assert_eq!(state.value(SettingRow::Wifi, &settings), "Open");
         assert_eq!(state.value(SettingRow::SyncBackends, &settings), "Open");
         assert_eq!(state.value(SettingRow::Update, &settings), "Up to date");
+        assert_eq!(
+            state.value(SettingRow::Storage, &settings),
+            "12.4 GB free of 64 GB"
+        );
     }
 
     #[test]
@@ -1153,7 +1320,7 @@ mod tests {
     fn the_day_and_night_rows_appear_only_while_automatic_is_chosen() {
         let mut settings = Settings::default();
         let mut state = SettingsState::default();
-        assert_eq!(rows(&settings, false).len(), 20);
+        assert_eq!(rows(&settings, false).len(), 21);
         state.move_by(&settings, 1);
         assert_eq!(state.row(&settings), SettingRow::DayTheme);
         state.move_by(&settings, 1);
@@ -1164,7 +1331,7 @@ mod tests {
         select(&mut state, &settings, SettingRow::Theme);
         state.change(&mut settings, 1);
         assert_eq!(settings.theme, ThemeChoice::Light);
-        assert_eq!(rows(&settings, false).len(), 18);
+        assert_eq!(rows(&settings, false).len(), 19);
         state.move_by(&settings, 1);
         assert_eq!(state.row(&settings), SettingRow::Font);
     }
@@ -1331,6 +1498,8 @@ mod tests {
         assert_eq!(state.activate(&settings), SettingsEffect::OpenWifi);
         select(&mut state, &settings, SettingRow::SyncBackends);
         assert_eq!(state.activate(&settings), SettingsEffect::OpenSync);
+        select(&mut state, &settings, SettingRow::Storage);
+        assert_eq!(state.activate(&settings), SettingsEffect::OpenTrash);
 
         // Enter on a value row is not a change; Left/Right is.
         select(&mut state, &settings, SettingRow::Font);
@@ -1349,7 +1518,10 @@ mod tests {
         for index in 0..rows(&settings, false).len() {
             state.select(&settings, index);
             let row = state.row(&settings);
-            let opens = matches!(row, SettingRow::Wifi | SettingRow::SyncBackends);
+            let opens = matches!(
+                row,
+                SettingRow::Wifi | SettingRow::SyncBackends | SettingRow::Storage
+            );
             let hints = hints_for(&state, &settings);
             assert_eq!(
                 hints.iter().any(|(key, _)| *key == "Enter"),
@@ -1377,6 +1549,7 @@ mod tests {
                 row,
                 SettingRow::Wifi
                     | SettingRow::SyncBackends
+                    | SettingRow::Storage
                     | SettingRow::Update
                     | SettingRow::About
             );
@@ -1401,6 +1574,56 @@ mod tests {
         assert_eq!(state.row(&settings), SettingRow::Font);
         state.set_update(UpdateState::from_wire("none"));
         assert_eq!(state.row(&settings), SettingRow::Font);
+    }
+
+    #[test]
+    fn the_storage_row_is_quiet_and_shows_the_low_space_line() {
+        let mut settings = Settings::default();
+        let mut state = SettingsState::default();
+        state.set_storage(Some(StorageInfo {
+            free: 450 * 1024 * 1024,
+            total: 32 * 1024 * 1024 * 1024,
+        }));
+        select(&mut state, &settings, SettingRow::Storage);
+        assert_eq!(
+            state.value(SettingRow::Storage, &settings),
+            "450 MB free of 32 GB"
+        );
+        assert_eq!(
+            state.storage_low_line().as_deref(),
+            Some("450 MB free. Free space in Trash.")
+        );
+        assert_eq!(state.activate(&settings), SettingsEffect::OpenTrash);
+        assert!(!state.change(&mut settings, 1));
+        let hints = hints_for(&state, &settings);
+        assert!(hints
+            .iter()
+            .any(|(key, word)| *key == "Enter" && *word == "hint.open"));
+        assert!(!hints.iter().any(|(key, _)| *key == "← →"));
+
+        state.set_storage(Some(StorageInfo {
+            free: 2 * 1024 * 1024 * 1024,
+            total: 32 * 1024 * 1024 * 1024,
+        }));
+        assert_eq!(state.storage_low_line(), None);
+        state.set_storage(None);
+        assert_eq!(state.value(SettingRow::Storage, &settings), "Unknown");
+    }
+
+    #[test]
+    fn an_update_error_explains_itself_as_the_selected_hint() {
+        let settings = Settings::default();
+        let mut state = SettingsState::default();
+        state.set_update(UpdateState::from_wire(
+            "error not enough free space for the update: need 2 GB, only 400 MB available",
+        ));
+        select(&mut state, &settings, SettingRow::Update);
+        assert_eq!(
+            state.value(SettingRow::Update, &settings),
+            "Could not check for updates"
+        );
+        assert!(state.hint_for(&settings).contains("not enough free space"));
+        assert!(!state.hint_for(&settings).contains('!'));
     }
 
     #[test]

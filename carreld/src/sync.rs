@@ -363,7 +363,14 @@ impl Run<'_> {
 
     async fn apply_remote(&mut self, entry: &FileEntry) -> Result<()> {
         let remote = fetch_content(&self.client, entry).await?;
-        self.write_local(&entry.path, &remote.content)?;
+        self.apply_pulled(entry, &remote.content)
+    }
+
+    /// Write a pulled file and record its revision only after the write
+    /// succeeded. A full disk leaves the old local file, the old state row and
+    /// the sync cursor untouched so the next sync repeats this change.
+    fn apply_pulled(&mut self, entry: &FileEntry, content: &str) -> Result<()> {
+        self.write_local(&entry.path, content)?;
         self.state.upsert(&state_from_entry(entry))?;
         self.report.pulled += 1;
         self.tick()?;
@@ -848,25 +855,11 @@ fn walk(
 fn write_atomic(root: &Path, relative: &str, content: &str) -> Result<()> {
     validate_path(relative)?;
     let target = root.join(relative);
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("create directory {}", parent.display()))?;
-    }
-    let temporary = target.with_extension("md.tmp");
-    {
-        use std::io::Write;
-        let mut file = fs::File::create(&temporary)
-            .with_context(|| format!("create {}", temporary.display()))?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-    }
-    fs::rename(&temporary, &target).with_context(|| format!("rename to {}", target.display()))?;
-    if let Some(parent) = target.parent() {
-        if let Ok(directory) = fs::File::open(parent) {
-            let _ = directory.sync_all();
-        }
-    }
-    Ok(())
+    // Atomic write: temp file -> fsync -> rename -> fsync directory. Every
+    // failure (ENOSPC included) removes the temp file and leaves any existing
+    // local file exactly as it was.
+    crate::disk::write_atomic(&target, content.as_bytes())
+        .with_context(|| format!("write {}", target.display()))
 }
 
 fn remove_file(root: &Path, relative: &str) -> Result<()> {
@@ -929,6 +922,127 @@ mod tests {
         remove_file(dir.path(), "a/b/c.md").unwrap();
         assert!(!dir.path().join("a").exists());
         assert!(dir.path().exists());
+    }
+
+    #[test]
+    fn a_full_disk_pull_write_keeps_the_file_and_leaves_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let writing = dir.path().join("writing");
+        let state_dir = dir.path().join("state");
+        fs::create_dir_all(&writing).unwrap();
+        fs::write(writing.join("Notes.md"), "local text\n").unwrap();
+        let mut state = SyncState::from_dir(&state_dir).unwrap();
+        state.set_cursor("5").unwrap();
+        // A known remote revision: the cursor must not move past it when its
+        // content cannot be written.
+        let remote_id = Uuid::now_v7();
+        state
+            .upsert(&FileState {
+                file_id: remote_id,
+                path: "Notes.md".into(),
+                rev: 1,
+                hash: content_hash(b"local text\n"),
+                deleted: false,
+                modified_at: 1,
+            })
+            .unwrap();
+        let client =
+            HttpClient::new("https://example.test", crate::tls::TlsMode::AcceptAny).unwrap();
+        let options = SyncOptions::default();
+        let (names, restored) = load_restored_markers(&writing);
+        let run = Run {
+            client,
+            state,
+            dir: writing.clone(),
+            source: "test".into(),
+            options: &options,
+            report: SyncReport::default(),
+            ops: 0,
+            now: 2,
+            restored_markers: names,
+            restored,
+        };
+
+        // Partial temp write, then ENOSPC: the old file stays intact, the temp
+        // file is removed and the cursor stays where it was.
+        let fault = crate::disk::enospc_after(&writing.join("Notes.md"), 3);
+        let error = run
+            .write_local("Notes.md", "remote replacement text\n")
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("No space left on device") || message.contains("os error 28"),
+            "{message}"
+        );
+        assert_eq!(
+            fs::read_to_string(writing.join("Notes.md")).unwrap(),
+            "local text\n"
+        );
+        assert!(!writing.join(".Notes.md.tmp").exists());
+        assert_eq!(fs::read_dir(&writing).unwrap().count(), 1);
+        assert_eq!(run.state.cursor().unwrap(), "5");
+        drop(fault);
+
+        run.write_local("Notes.md", "remote replacement text\n")
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(writing.join("Notes.md")).unwrap(),
+            "remote replacement text\n"
+        );
+        assert_eq!(run.state.cursor().unwrap(), "5");
+    }
+
+    #[test]
+    fn a_pull_that_cannot_write_a_file_does_not_advance_file_state_or_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let writing = dir.path().join("writing");
+        let state_dir = dir.path().join("state");
+        fs::create_dir_all(&writing).unwrap();
+        fs::write(writing.join("Notes.md"), "old local text\n").unwrap();
+        let mut state = SyncState::from_dir(&state_dir).unwrap();
+        state.set_cursor("8").unwrap();
+        let client =
+            HttpClient::new("https://example.test", crate::tls::TlsMode::AcceptAny).unwrap();
+        let options = SyncOptions::default();
+        let (names, restored) = load_restored_markers(&writing);
+        let mut run = Run {
+            client,
+            state,
+            dir: writing.clone(),
+            source: "test".into(),
+            options: &options,
+            report: SyncReport::default(),
+            ops: 0,
+            now: 2,
+            restored_markers: names,
+            restored,
+        };
+        let entry = FileEntry {
+            file_id: Uuid::now_v7(),
+            path: "Notes.md".into(),
+            hash: content_hash(b"remote new text\n"),
+            rev: 3,
+            deleted: false,
+            modified_at: 3,
+        };
+        let fault = crate::disk::enospc_after(&writing.join("Notes.md"), 4);
+        assert!(run.apply_pulled(&entry, "remote new text\n").is_err());
+        assert_eq!(
+            fs::read_to_string(writing.join("Notes.md")).unwrap(),
+            "old local text\n"
+        );
+        assert_eq!(run.state.cursor().unwrap(), "8");
+        assert!(run.state.file_by_id(entry.file_id).unwrap().is_none());
+        assert_eq!(run.report.pulled, 0);
+        drop(fault);
+
+        run.apply_pulled(&entry, "remote new text\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(writing.join("Notes.md")).unwrap(),
+            "remote new text\n"
+        );
+        assert_eq!(run.state.file_by_id(entry.file_id).unwrap().unwrap().rev, 3);
+        assert_eq!(run.state.cursor().unwrap(), "8");
     }
 
     #[tokio::test]

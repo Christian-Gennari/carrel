@@ -132,6 +132,84 @@ impl Drop for SlowDisk {
     }
 }
 
+/// Test-only disk-full injection, scoped to one path prefix so tests can run
+/// side by side. It exercises the same cleanup and rollback paths as a real
+/// `ENOSPC`.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteFault {
+    /// Fail before anything is written.
+    Enospc,
+    /// Write this many bytes of the file, then fail.
+    PartialEnospc(usize),
+    /// Write the whole file, then fail before the rename.
+    SyncEnospc,
+}
+
+#[cfg(test)]
+static WRITE_FAULTS: Mutex<Vec<(u64, PathBuf, WriteFault)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+static NEXT_FAULT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(test)]
+pub(crate) struct FaultGuard {
+    id: u64,
+}
+
+#[cfg(test)]
+impl Drop for FaultGuard {
+    fn drop(&mut self) {
+        WRITE_FAULTS
+            .lock()
+            .expect("write faults")
+            .retain(|(id, _, _)| *id != self.id);
+    }
+}
+
+#[cfg(test)]
+fn add_fault(under: &Path, fault: WriteFault) -> FaultGuard {
+    let id = NEXT_FAULT_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    WRITE_FAULTS
+        .lock()
+        .expect("write faults")
+        .push((id, under.to_path_buf(), fault));
+    FaultGuard { id }
+}
+
+/// Every write below `under` fails as a full disk until the guard drops.
+#[cfg(test)]
+pub(crate) fn enospc(under: &Path) -> FaultGuard {
+    add_fault(under, WriteFault::Enospc)
+}
+
+/// Writes below `under` keep `bytes` bytes and then fail with ENOSPC.
+#[cfg(test)]
+pub(crate) fn enospc_after(under: &Path, bytes: usize) -> FaultGuard {
+    add_fault(under, WriteFault::PartialEnospc(bytes))
+}
+
+/// The temp file is written, then sync/rename fails with ENOSPC.
+#[cfg(test)]
+pub(crate) fn enospc_on_sync(under: &Path) -> FaultGuard {
+    add_fault(under, WriteFault::SyncEnospc)
+}
+
+#[cfg(test)]
+pub(crate) fn fault_for(path: &Path) -> Option<WriteFault> {
+    WRITE_FAULTS
+        .lock()
+        .expect("write faults")
+        .iter()
+        .find(|(_, under, _)| path.starts_with(under))
+        .map(|(_, _, fault)| *fault)
+}
+
+#[cfg(test)]
+pub(crate) fn enospc_error() -> io::Error {
+    io::Error::from_raw_os_error(libc::ENOSPC)
+}
+
 /// Called before every disk write of the store; does nothing outside tests.
 pub(crate) fn slow_disk(_path: &Path) {
     #[cfg(test)]
@@ -148,8 +226,19 @@ pub(crate) fn slow_disk(_path: &Path) {
 }
 
 /// Write `bytes` to `path` atomically:
-/// `name.ext.tmp` → fsync → rename → fsync the directory.
+/// `name.ext.tmp` → fsync → rename → fsync the directory. The directory sync
+/// happens after the rename, and the temp file is removed on every failure.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write_with(path, bytes, false)
+}
+
+/// Like [`atomic_write`], but the temp file is hidden: `.{name}.tmp`.
+/// Used for markers whose directory is scanned for visible temporary files.
+pub fn atomic_write_hidden(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write_with(path, bytes, true)
+}
+
+fn atomic_write_with(path: &Path, bytes: &[u8], hidden: bool) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "file has no parent directory")
     })?;
@@ -158,20 +247,44 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let file_name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file has no name"))?;
-    let mut tmp_name = file_name.to_os_string();
-    tmp_name.push(".tmp");
+    let tmp_name = if hidden {
+        let mut name = std::ffi::OsString::from(".");
+        name.push(file_name);
+        name.push(".tmp");
+        name
+    } else {
+        let mut name = file_name.to_os_string();
+        name.push(".tmp");
+        name
+    };
     let tmp = path.with_file_name(tmp_name);
 
     slow_disk(path);
+    #[cfg(test)]
+    let fault = fault_for(path);
+    #[cfg(test)]
+    if matches!(fault, Some(WriteFault::Enospc)) {
+        return Err(enospc_error());
+    }
     let existing_permissions = fs::metadata(path).ok().map(|meta| meta.permissions());
     let result = (|| -> io::Result<()> {
         let mut file = File::create(&tmp)?;
         if let Some(permissions) = existing_permissions {
             let _ = file.set_permissions(permissions);
         }
+        #[cfg(test)]
+        if let Some(WriteFault::PartialEnospc(limit)) = fault {
+            let take = limit.min(bytes.len());
+            file.write_all(&bytes[..take])?;
+            return Err(enospc_error());
+        }
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
+        #[cfg(test)]
+        if matches!(fault, Some(WriteFault::SyncEnospc)) {
+            return Err(enospc_error());
+        }
         fs::rename(&tmp, path)?;
         sync_dir(parent)
     })();
@@ -235,6 +348,51 @@ mod tests {
         write_now(&path, b"four").unwrap();
         let _ = settle();
         assert_eq!(fs::read(&path).unwrap(), b"four");
+    }
+
+    #[test]
+    fn a_failed_atomic_write_keeps_the_old_file_and_removes_the_tmp() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        atomic_write(&path, b"old text").unwrap();
+
+        for _fault in [
+            enospc_after(dir.path(), 3),
+            enospc_on_sync(dir.path()),
+            enospc(dir.path()),
+        ] {
+            let error = atomic_write(&path, b"new text that is longer").unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+            assert_eq!(fs::read_to_string(&path).unwrap(), "old text");
+            assert!(!dir.path().join("note.md.tmp").exists());
+            let entries: Vec<_> = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+                .collect();
+            assert_eq!(entries, vec!["note.md"], "no temp file is left behind");
+        }
+
+        atomic_write(&path, b"new text").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new text");
+    }
+
+    #[test]
+    fn hidden_atomic_write_leaves_no_temp_on_failure_or_success() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("marker.json");
+        let fault = enospc_on_sync(dir.path());
+        assert!(atomic_write_hidden(&path, b"marker").is_err());
+        assert!(!path.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        drop(fault);
+
+        atomic_write_hidden(&path, b"marker").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"marker");
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["marker.json"]);
     }
 
     #[test]

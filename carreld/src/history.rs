@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context, Result};
-use git2::{Oid, Repository, Sort, Tree};
+use git2::{ObjectType, Oid, Repository, Sort, Tree};
 use serde::{Deserialize, Serialize};
 
 /// How many versions `history()` returns for one file.
@@ -24,6 +24,10 @@ pub const HISTORY_LIMIT: usize = 500;
 
 /// Ignore files larger than this when snapshotting. Writing is Markdown.
 const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Spare space besides the Markdown bytes before a history commit starts,
+/// leaving room for Git objects, refs and the next draft save.
+const HISTORY_SPACE_MARGIN: u64 = 1024 * 1024;
 
 /// One restorable version of a file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, zbus::zvariant::Type)]
@@ -58,6 +62,10 @@ pub struct History {
     clean_fingerprint: std::sync::Mutex<Option<TreeFingerprint>>,
     #[cfg(test)]
     file_reads: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    free_space_override: std::sync::Mutex<Option<u64>>,
+    #[cfg(test)]
+    fail_next_commit: std::sync::atomic::AtomicBool,
 }
 
 impl History {
@@ -96,6 +104,10 @@ impl History {
             clean_fingerprint: std::sync::Mutex::new(None),
             #[cfg(test)]
             file_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            free_space_override: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            fail_next_commit: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -107,6 +119,80 @@ impl History {
     #[cfg(test)]
     pub fn file_read_count(&self) -> usize {
         self.file_reads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_free_space(&self, bytes: Option<u64>) {
+        *self
+            .free_space_override
+            .lock()
+            .expect("history free space mutex") = bytes;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_commit(&self) {
+        self.fail_next_commit
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn ensure_space(&self, bytes: u64) -> Result<()> {
+        let needed = bytes.saturating_add(HISTORY_SPACE_MARGIN);
+        #[cfg(test)]
+        let available = {
+            let forced = *self
+                .free_space_override
+                .lock()
+                .expect("history free space mutex");
+            match forced {
+                Some(bytes) => Some(bytes),
+                None => crate::disk::free_bytes(&self.writing_dir).ok(),
+            }
+        };
+        #[cfg(not(test))]
+        let available = crate::disk::free_bytes(&self.writing_dir).ok();
+        if let Some(available) = available {
+            if available < needed {
+                bail!(
+                    "not enough free space to save history: need {}, only {} available",
+                    crate::disk::format_bytes(needed),
+                    crate::disk::format_bytes(available)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether anything differs from the parent tree, and the total bytes of
+    /// new or changed files. Unchanged files need no new Git objects, so they
+    /// must not count against the free-space check.
+    fn compare_with_parent(
+        &self,
+        files: &BTreeMap<String, Vec<u8>>,
+        parent: Option<&Tree>,
+    ) -> Result<(bool, u64)> {
+        let Some(tree) = parent else {
+            let bytes = files
+                .values()
+                .map(|content| content.len() as u64)
+                .fold(0u64, u64::saturating_add);
+            return Ok((!files.is_empty(), bytes));
+        };
+        let mut changed = false;
+        let mut bytes = 0u64;
+        for (path, content) in files {
+            let same = match tree.get_path(Path::new(path)) {
+                Ok(entry) => {
+                    entry.kind() == Some(ObjectType::Blob)
+                        && entry.id() == Oid::hash_object(ObjectType::Blob, content)?
+                }
+                Err(_) => false,
+            };
+            if !same {
+                changed = true;
+                bytes = bytes.saturating_add(content.len() as u64);
+            }
+        }
+        Ok((changed, bytes))
     }
 
     fn set_clean_fingerprint(&self, fingerprint: Option<TreeFingerprint>) {
@@ -198,33 +284,54 @@ impl History {
             Some(commit) => Some(commit.tree()?),
             None => None,
         };
+        let (changed, changed_bytes) = self.compare_with_parent(files, parent_tree.as_ref())?;
+        if !changed {
+            return Ok(None);
+        }
+        self.ensure_space(changed_bytes)?;
         let files: Vec<(&str, &[u8])> = files
             .iter()
             .map(|(path, content)| (path.as_str(), content.as_slice()))
             .collect();
-        let tree = build_tree(&self.repo, &files, parent_tree.as_ref())?;
-        let parent_tree_id = parent_tree.as_ref().map(|tree| tree.id());
-        if parent_tree_id == Some(tree) {
-            return Ok(None);
-        }
+        let result = (|| -> Result<Option<String>> {
+            let tree = build_tree(&self.repo, &files, parent_tree.as_ref())?;
+            let parent_tree_id = parent_tree.as_ref().map(|tree| tree.id());
+            if parent_tree_id == Some(tree) {
+                return Ok(None);
+            }
 
-        let signature = git2::Signature::new(
-            "carreld",
-            "carreld@carrel.local",
-            &git2::Time::new(now_unix(), 0),
-        )?;
-        let tree = self.repo.find_tree(tree)?;
-        let parents: Vec<&git2::Commit<'_>> = parent.iter().collect();
-        let message = format!("{reason}\n\nSnapshot of {} file(s).", files.len());
-        let commit = self.repo.commit(
-            Some("refs/heads/main"),
-            &signature,
-            &signature,
-            message.trim_end(),
-            &tree,
-            &parents,
-        )?;
-        Ok(Some(commit.to_string()))
+            #[cfg(test)]
+            if self
+                .fail_next_commit
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                bail!("simulated full disk while writing history (os error 28)");
+            }
+
+            let signature = git2::Signature::new(
+                "carreld",
+                "carreld@carrel.local",
+                &git2::Time::new(now_unix(), 0),
+            )?;
+            let tree = self.repo.find_tree(tree)?;
+            let parents: Vec<&git2::Commit<'_>> = parent.iter().collect();
+            let message = format!("{reason}\n\nSnapshot of {} file(s).", files.len());
+            let commit = self.repo.commit(
+                Some("refs/heads/main"),
+                &signature,
+                &signature,
+                message.trim_end(),
+                &tree,
+                &parents,
+            )?;
+            Ok(Some(commit.to_string()))
+        })();
+        if result.is_err() {
+            // A failed commit (for example ENOSPC) must leave the repository
+            // readable and no lock or temp file behind for the next attempt.
+            cleanup_git_temps(self.repo.path());
+        }
+        result
     }
 
     /// Versions of one file, newest first, with word counts and deltas.
@@ -531,7 +638,19 @@ fn build_tree(repo: &Repository, files: &[(&str, &[u8])], parent: Option<&Tree>)
     for (path, content) in files {
         match path.split_once('/') {
             None => {
-                let blob = repo.blob(content)?;
+                let existing = match parent.and_then(|tree| tree.get_name(path)) {
+                    Some(entry)
+                        if entry.kind() == Some(ObjectType::Blob)
+                            && entry.id() == Oid::hash_object(ObjectType::Blob, content)? =>
+                    {
+                        Some(entry.id())
+                    }
+                    _ => None,
+                };
+                let blob = match existing {
+                    Some(blob) => blob,
+                    None => repo.blob(content)?,
+                };
                 builder.insert(path, blob, 0o100644)?;
             }
             Some((directory, rest)) => {
@@ -554,6 +673,38 @@ fn build_tree(repo: &Repository, files: &[(&str, &[u8])], parent: Option<&Tree>)
         builder.insert(directory, subtree, 0o040000)?;
     }
     Ok(builder.write()?)
+}
+
+/// Remove lock files and libgit2 temporary object files left by a failed
+/// commit. The daemon holds the only History writer, so any lock in this bare
+/// repository after a failed commit is stale.
+fn cleanup_git_temps(git_dir: &Path) {
+    for path in [
+        git_dir.join("HEAD.lock"),
+        git_dir.join("packed-refs.lock"),
+        git_dir.join("index.lock"),
+    ] {
+        let _ = fs::remove_file(path);
+    }
+    remove_matching(&git_dir.join("refs"), |name| name.ends_with(".lock"));
+    remove_matching(&git_dir.join("objects"), |name| name.starts_with("tmp_"));
+}
+
+fn remove_matching(dir: &Path, matches: impl Fn(&str) -> bool + Copy) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            remove_matching(&path, matches);
+        } else if entry.file_name().to_str().is_some_and(&matches) {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -856,5 +1007,115 @@ mod tests {
             .unwrap()
             .is_none());
         assert_eq!(history.file_read_count(), 3);
+    }
+
+    #[test]
+    fn a_full_disk_commit_fails_cleanly_and_recovers_when_space_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open(dir.path()).unwrap();
+        write(dir.path(), "draft.md", "first text");
+        let first = history.commit("test").unwrap().unwrap();
+
+        write(dir.path(), "draft.md", "second text");
+        history.set_free_space(Some(0));
+        let error = history.commit("full").unwrap_err().to_string();
+        assert!(error.contains("not enough free space"), "{error}");
+        assert_eq!(history.head().unwrap().as_deref(), Some(first.as_str()));
+        assert_eq!(history.history("draft.md").unwrap().len(), 1);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("draft.md")).unwrap(),
+            "second text",
+            "a failed history commit never touches the work tree"
+        );
+        assert!(!History::git_dir(dir.path())
+            .join("refs/heads/main.lock")
+            .exists());
+
+        history.set_free_space(None);
+        history.commit("after space").unwrap().expect("commit");
+        assert_eq!(history.history("draft.md").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn unchanged_and_small_edits_do_not_count_unchanged_files_against_free_space() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open(dir.path()).unwrap();
+        let big = "x".repeat(300_000);
+        for index in 0..4 {
+            write(dir.path(), &format!("big{index}.md"), &big);
+        }
+        write(dir.path(), "draft.md", "one");
+        let first = history.commit("test").unwrap().unwrap();
+
+        // Nothing changed: no commit and no space check, even at zero free.
+        history.set_free_space(Some(0));
+        assert_eq!(history.commit("test").unwrap(), None);
+        assert_eq!(history.history("draft.md").unwrap().len(), 1);
+
+        // 1.2 MB of unchanged files are still on disk, but only the changed
+        // draft (7 bytes plus the 1 MB margin) needs to fit.
+        history.set_free_space(Some(1024 * 1024 + 1024));
+        write(dir.path(), "draft.md", "one two");
+        let second = history.commit("test").unwrap().expect("small edit fits");
+        assert_ne!(first, second);
+        assert_eq!(history.history("draft.md").unwrap().len(), 2);
+
+        // The same margin is not enough for another changed file.
+        history.set_free_space(Some(1024 * 1024));
+        write(dir.path(), "draft.md", "one two three");
+        let error = history.commit("test").unwrap_err().to_string();
+        assert!(error.contains("not enough free space"), "{error}");
+        assert_eq!(history.history("draft.md").unwrap().len(), 2);
+
+        history.set_free_space(None);
+        history.commit("test").unwrap().expect("commit");
+        assert_eq!(history.history("draft.md").unwrap().len(), 3);
+
+        // Deleting a file is not an additive tree change, so it must not
+        // trigger a space check either.
+        fs::remove_file(dir.path().join("big0.md")).unwrap();
+        history.set_free_space(Some(0));
+        assert_eq!(history.commit("delete").unwrap(), None);
+        assert!(!dir.path().join("big0.md").exists());
+    }
+
+    #[test]
+    fn a_failed_commit_removes_stale_locks_and_temp_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open(dir.path()).unwrap();
+        write(dir.path(), "draft.md", "old text");
+        let first = history.commit("test").unwrap().unwrap();
+        assert!(first.len() >= 7);
+
+        let git_dir = History::git_dir(dir.path());
+        let lock = git_dir.join("refs/heads/main.lock");
+        let head_lock = git_dir.join("HEAD.lock");
+        let temp_dir = git_dir.join("objects/ab");
+        fs::create_dir_all(&temp_dir).unwrap();
+        let temp_object = temp_dir.join("tmp_obj_leftover");
+        fs::write(&lock, b"stale").unwrap();
+        fs::write(&head_lock, b"stale").unwrap();
+        fs::write(&temp_object, b"partial").unwrap();
+
+        write(dir.path(), "draft.md", "new text");
+        history.fail_next_commit();
+        let error = history.commit("test").unwrap_err().to_string();
+        assert!(error.contains("simulated full disk"), "{error}");
+        assert!(!lock.exists(), "ref lock must be cleaned up");
+        assert!(!head_lock.exists(), "HEAD lock must be cleaned up");
+        assert!(!temp_object.exists(), "temp object must be cleaned up");
+        assert_eq!(history.head().unwrap().as_deref(), Some(first.as_str()));
+        assert_eq!(history.history("draft.md").unwrap().len(), 1);
+        assert_eq!(
+            history.restore("draft.md", &first).unwrap(),
+            "old text",
+            "history stays readable after a failed commit"
+        );
+
+        history
+            .commit("test")
+            .unwrap()
+            .expect("the next commit works");
+        assert_eq!(history.history("draft.md").unwrap().len(), 2);
     }
 }

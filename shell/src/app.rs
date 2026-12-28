@@ -378,11 +378,7 @@ pub fn run(application: &gtk::Application) {
     }
 
     let closing_editor = Rc::clone(&editor);
-    window.connect_close_request(move |_| {
-        closing_editor.maybe_name_untitled(true);
-        closing_editor.flush();
-        glib::Propagation::Proceed
-    });
+    window.connect_close_request(move |_| handle_close_request(&closing_editor));
 
     window.present();
 
@@ -408,6 +404,18 @@ pub fn run(application: &gtk::Application) {
             delay += 160;
         }
     }
+}
+
+/// Close the window unless the open document cannot be saved. On a full disk
+/// the text stays open and the window refuses to close.
+pub(crate) fn handle_close_request(editor: &Rc<EditorPage>) -> glib::Propagation {
+    editor.maybe_name_untitled(true);
+    if let Err(error) = editor.flush_now() {
+        editor.flash_note(&error, 8);
+        editor.refresh_storage();
+        return glib::Propagation::Stop;
+    }
+    glib::Propagation::Proceed
 }
 
 fn present_root_error(application: &gtk::Application, root: &Path, error: &std::io::Error) {

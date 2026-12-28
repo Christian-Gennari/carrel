@@ -92,6 +92,8 @@ struct DocState {
     move_to: Option<(Location, PathBuf)>,
     /// A save, journal write or rename that failed.
     failed: bool,
+    /// The last failure was a full disk (`ENOSPC`): the editor says why.
+    out_of_space: bool,
     rename_failed: bool,
     /// A rename was asked for and has not finished.
     renaming: bool,
@@ -187,6 +189,7 @@ pub fn open(
         pending: Vec::new(),
         move_to: None,
         failed: false,
+        out_of_space: false,
         rename_failed: false,
         renaming: false,
         dirty: applied_edits,
@@ -274,6 +277,17 @@ impl Document {
     /// True once a write, save or rename failed, until a save succeeds.
     pub fn failed(&self) -> bool {
         self.inner.state.lock().expect("document state").failed
+    }
+
+    /// True when the last failed write was a full disk (`ENOSPC`). The text
+    /// stays in memory and in the pending journal queue; nothing on disk is
+    /// truncated.
+    pub fn out_of_space(&self) -> bool {
+        self.inner
+            .state
+            .lock()
+            .expect("document state")
+            .out_of_space
     }
 
     /// Record one edit and return its journal sequence number.
@@ -414,6 +428,9 @@ fn drain(inner: &DocInner, journal: &mut Journal) -> io::Result<()> {
     if let Err(error) = journal.append_all(&batch) {
         let mut state = inner.state.lock().expect("document state");
         state.failed = true;
+        if crate::storage::is_out_of_space(&error) {
+            state.out_of_space = true;
+        }
         let newer = std::mem::replace(&mut state.pending, batch);
         state.pending.extend(newer);
         return Err(error);
@@ -449,16 +466,24 @@ fn move_document(inner: &DocInner) -> StoreResult<()> {
     };
     let _done = RenameDone(inner);
     // Save first, so the rename leaves as little as possible in the journal.
-    save_snapshot(inner, false, true)?;
+    if let Err(error) = save_snapshot(inner, false, true) {
+        // The save failure must reach the editor so it can restore the real
+        // path; save_snapshot already set failed/out_of_space.
+        inner.state.lock().expect("document state").rename_failed = true;
+        return Err(error);
+    }
     let from = inner.location.lock().expect("location").clone();
     let renamed =
         rename_files(inner, &from, &to, journal_to).and_then(|()| match to.path.parent() {
             Some(parent) => sync_dir(parent),
             None => Ok(()),
         });
-    if renamed.is_err() {
+    if let Err(error) = &renamed {
         let mut state = inner.state.lock().expect("document state");
         state.failed = true;
+        if crate::storage::is_out_of_space(error) {
+            state.out_of_space = true;
+        }
         state.rename_failed = true;
     }
     renamed.map_err(StoreError::Io)
@@ -510,8 +535,14 @@ fn now_ms() -> u64 {
 /// any disk access. Caller must hold `inner.save_lock`.
 fn save_snapshot(inner: &DocInner, require_idle: bool, always_sync: bool) -> StoreResult<()> {
     let result = write_snapshot(inner, require_idle, always_sync);
-    if result.is_err() {
-        inner.state.lock().expect("document state").failed = true;
+    if let Err(error) = &result {
+        let mut state = inner.state.lock().expect("document state");
+        state.failed = true;
+        if let StoreError::Io(error) = error {
+            if crate::storage::is_out_of_space(error) {
+                state.out_of_space = true;
+            }
+        }
     }
     result
 }
@@ -545,13 +576,26 @@ fn write_snapshot(inner: &DocInner, require_idle: bool, always_sync: bool) -> St
     };
     let Some((checkpoint_seq, snapshot_text)) = snapshot else {
         if always_sync {
-            drain(inner, &mut inner.journal.lock().expect("journal mutex"))?;
+            {
+                let mut journal = inner.journal.lock().expect("journal mutex");
+                journal.repair_if_poisoned()?;
+                drain(inner, &mut journal)?;
+            }
             sync_journal(inner)?;
+            let mut state = inner.state.lock().expect("document state");
+            if state.pending.is_empty() {
+                state.failed = false;
+                state.out_of_space = false;
+            }
         }
         return Ok(());
     };
 
-    drain(inner, &mut inner.journal.lock().expect("journal mutex"))?;
+    {
+        let mut journal = inner.journal.lock().expect("journal mutex");
+        journal.repair_if_poisoned()?;
+        drain(inner, &mut journal)?;
+    }
     sync_journal(inner)?;
 
     #[cfg(test)]
@@ -576,26 +620,25 @@ fn write_snapshot(inner: &DocInner, require_idle: bool, always_sync: bool) -> St
     // checkpoint) so crash recovery skips <= checkpoint_seq and replays only
     // the newer edits. Edits arriving after this check stay queued until the
     // journal lock is free, so they land after the cut.
-    let clean = {
-        let mut journal = inner.journal.lock().expect("journal mutex");
-        let clean = {
-            let mut state = inner.state.lock().expect("document state");
-            state.failed = false;
-            let clean = state.seq == checkpoint_seq.saturating_add(1);
-            if clean {
-                state.dirty = false;
-                state.dirty_since = None;
-                state.last_edit = None;
-            }
-            clean
-        };
-        if clean {
-            journal.truncate_to(0)?;
-        }
-        clean
-    };
-    if clean {
+    let mut journal = inner.journal.lock().expect("journal mutex");
+    let should_clear =
+        inner.state.lock().expect("document state").seq == checkpoint_seq.saturating_add(1);
+    if should_clear {
+        journal.truncate_to(0)?;
         sync_journal(inner)?;
+    }
+    let mut state = inner.state.lock().expect("document state");
+    if should_clear && state.seq == checkpoint_seq.saturating_add(1) {
+        state.dirty = false;
+        state.dirty_since = None;
+        state.last_edit = None;
+    }
+    // A concurrent edit whose journal append failed must keep its failure
+    // flags; clear them only when nothing is pending and the sequence is
+    // exactly this snapshot.
+    if state.pending.is_empty() && state.seq == checkpoint_seq.saturating_add(1) {
+        state.failed = false;
+        state.out_of_space = false;
     }
     Ok(())
 }
@@ -743,6 +786,9 @@ fn writer_loop(inner: Arc<DocInner>) {
                     // Don't spin; try again one interval later.
                     let mut state = inner.state.lock().expect("document state");
                     state.failed = true;
+                    if crate::storage::is_out_of_space(&error) {
+                        state.out_of_space = true;
+                    }
                     if state.dirty {
                         state.dirty_since = Some(Instant::now());
                     }
@@ -955,7 +1001,7 @@ mod tests {
                 .map(|meta| meta.len() == 0)
                 .unwrap_or(false)
         }));
-        assert!(!doc.is_dirty());
+        assert!(wait_until(|| !doc.is_dirty()));
     }
 
     #[test]
@@ -1189,6 +1235,268 @@ mod tests {
             "pulled and typed"
         );
         assert!(copies(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_full_disk_save_keeps_the_file_intact_removes_the_tmp_and_recovers() {
+        let (dir, store, journal) = setup();
+        let doc = store.open_document(Path::new("note.md")).unwrap();
+        doc.apply(0, 0, "old").unwrap();
+        doc.flush().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("note.md")).unwrap(),
+            "old"
+        );
+
+        // Only the final file write fails: the journal still drains, the temp
+        // file is removed and the old file is untouched.
+        let fault = crate::store::fsutil::enospc_after(&dir.path().join("note.md"), 2);
+        doc.apply(3, 0, " new").unwrap();
+        let error = doc.flush().unwrap_err();
+        assert!(
+            matches!(&error, StoreError::Io(error) if crate::storage::is_out_of_space(error)),
+            "{error}"
+        );
+        assert!(dir.path().join("note.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("note.md")).unwrap(),
+            "old"
+        );
+        assert!(
+            !dir.path().join("note.md.tmp").exists(),
+            "no temp file leaks"
+        );
+        assert_eq!(doc.text(), "old new", "the text stays in memory");
+        assert!(doc.is_dirty());
+        assert!(doc.failed());
+        assert!(doc.out_of_space());
+        drop(fault);
+
+        doc.flush().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("note.md")).unwrap(),
+            "old new"
+        );
+        assert!(!doc.is_dirty());
+        assert!(!doc.failed());
+        assert!(!doc.out_of_space());
+        assert_eq!(std::fs::metadata(&journal).unwrap().len(), 0);
+        assert!(!dir.path().join("note.md.tmp").exists());
+    }
+
+    #[test]
+    fn a_full_disk_journal_failure_keeps_every_edit_and_rolls_back_the_torn_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = SavePolicy {
+            sync_interval: Duration::from_millis(20),
+            idle_save: Duration::from_secs(60),
+        };
+        let store = Store::open_with_policy(dir.path(), policy).unwrap();
+        store.create_file(Path::new("note.md")).unwrap();
+        let journal_path = store.journal_path(Path::new("note.md"));
+        let doc = store.open_document(Path::new("note.md")).unwrap();
+        doc.apply(0, 0, "one").unwrap();
+        assert!(wait_until(|| {
+            let bytes = std::fs::read(&journal_path).unwrap_or_default();
+            crate::store::journal::decode(&bytes).records.len() == 1
+        }));
+        let good_journal = std::fs::read(&journal_path).unwrap();
+
+        // The journal write gets two bytes out, then ENOSPC: the partial
+        // record must be cut back and the pending edit kept in memory.
+        let fault = crate::store::fsutil::enospc_after(dir.path(), 2);
+        doc.apply(3, 0, " two").unwrap();
+        assert!(wait_until(|| doc.failed() && doc.out_of_space()));
+        assert_eq!(doc.text(), "one two");
+        assert!(doc.is_dirty());
+        let (journal_bytes, decoded) = {
+            let _guard = doc.inner.journal.lock().expect("journal mutex");
+            let bytes = std::fs::read(&journal_path).unwrap();
+            let decoded = crate::store::journal::decode(&bytes);
+            (bytes, decoded)
+        };
+        assert_eq!(
+            journal_bytes, good_journal,
+            "the existing journal stays byte-for-byte intact"
+        );
+        assert_eq!(decoded.records.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("note.md")).unwrap(),
+            "",
+            "the file on disk is not truncated or corrupted"
+        );
+        drop(fault);
+
+        doc.flush().unwrap();
+        assert_eq!(doc.text(), "one two");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("note.md")).unwrap(),
+            "one two"
+        );
+        assert!(!doc.is_dirty());
+        assert!(!doc.failed());
+        assert!(!doc.out_of_space());
+        assert_eq!(std::fs::metadata(&journal_path).unwrap().len(), 0);
+        assert!(!dir.path().join("note.md.tmp").exists());
+    }
+
+    #[test]
+    fn a_concurrent_failed_edit_keeps_the_save_failure_flags() {
+        let (_dir, store, _journal) = setup();
+        let doc = Arc::new(store.open_document(Path::new("note.md")).unwrap());
+        doc.apply(0, 0, "saved snapshot").unwrap();
+        let inner = Arc::clone(&doc.inner);
+        *doc.inner.before_atomic_write.lock().unwrap() = Some(Arc::new(move || {
+            let mut state = inner.state.lock().expect("document state");
+            state.failed = true;
+            state.out_of_space = true;
+            let seq = state.seq;
+            state.pending.push(Record::edit(seq, 999, 0, 0, "late"));
+            state.seq = state.seq.saturating_add(1);
+            state.dirty = true;
+        }));
+        doc.save_now().unwrap();
+        *doc.inner.before_atomic_write.lock().unwrap() = None;
+        assert!(doc.is_dirty());
+        assert!(doc.failed(), "a concurrent failed edit keeps failed");
+        assert!(
+            doc.out_of_space(),
+            "a concurrent failed edit keeps out_of_space"
+        );
+        // Clean up the injected pending record for a quiet drop.
+        {
+            let mut state = doc.inner.state.lock().expect("document state");
+            state.pending.clear();
+            state.dirty = false;
+            state.failed = false;
+            state.out_of_space = false;
+        }
+    }
+
+    #[test]
+    fn a_clean_flush_clears_stuck_failure_flags() {
+        let (_dir, store, _journal) = setup();
+        let doc = store.open_document(Path::new("note.md")).unwrap();
+        {
+            let mut state = doc.inner.state.lock().expect("document state");
+            state.failed = true;
+            state.out_of_space = true;
+            state.dirty = false;
+        }
+        assert!(doc.failed());
+        assert!(doc.out_of_space());
+        doc.flush().unwrap();
+        assert!(!doc.failed());
+        assert!(!doc.out_of_space());
+    }
+
+    #[test]
+    fn a_poisoned_journal_is_repaired_by_flush_and_persists_all_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = SavePolicy {
+            sync_interval: Duration::from_millis(20),
+            idle_save: Duration::from_secs(60),
+        };
+        let store = Store::open_with_policy(dir.path(), policy).unwrap();
+        store.create_file(Path::new("note.md")).unwrap();
+        let journal_path = store.journal_path(Path::new("note.md"));
+        let doc = store.open_document(Path::new("note.md")).unwrap();
+        doc.apply(0, 0, "old").unwrap();
+        doc.flush().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("note.md")).unwrap(),
+            "old"
+        );
+
+        let fault = crate::store::fsutil::enospc_after(&journal_path, 3);
+        doc.inner
+            .journal
+            .lock()
+            .expect("journal mutex")
+            .fail_next_rollback();
+        doc.apply(3, 0, " new").unwrap();
+        assert!(wait_until(|| {
+            let journal = doc.inner.journal.lock().expect("journal mutex");
+            journal.is_poisoned() && doc.failed() && doc.out_of_space()
+        }));
+
+        // While the disk is still full, repair runs first, then the append
+        // fails and poisons the journal again. The save fails cleanly.
+        doc.inner
+            .journal
+            .lock()
+            .expect("journal mutex")
+            .fail_next_rollback();
+        let error = doc.flush().unwrap_err();
+        assert!(
+            matches!(&error, StoreError::Io(error) if crate::storage::is_out_of_space(error)),
+            "{error}"
+        );
+        assert!(doc.inner.journal.lock().unwrap().is_poisoned());
+        assert_eq!(doc.text(), "old new");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("note.md")).unwrap(),
+            "old"
+        );
+        assert!(doc.is_dirty());
+        assert!(doc.failed());
+        assert!(doc.out_of_space());
+        drop(fault);
+
+        // Once space returns, flush repairs the journal and saves everything.
+        doc.flush().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("note.md")).unwrap(),
+            "old new"
+        );
+        assert!(!doc.is_dirty());
+        assert!(!doc.failed());
+        assert!(!doc.out_of_space());
+        assert!(!doc.inner.journal.lock().unwrap().is_poisoned());
+        assert_eq!(std::fs::metadata(&journal_path).unwrap().len(), 0);
+
+        doc.apply(7, 0, "!").unwrap();
+        doc.flush().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("note.md")).unwrap(),
+            "old new!"
+        );
+    }
+
+    #[test]
+    fn a_failed_save_during_rename_reports_the_error_and_keeps_the_original_path() {
+        let (dir, store, _journal) = setup();
+        let doc = store.open_document(Path::new("note.md")).unwrap();
+        doc.apply(0, 0, "first").unwrap();
+        doc.flush().unwrap();
+        let fault = crate::store::fsutil::enospc_after(&dir.path().join("note.md"), 2);
+        doc.apply(5, 0, " second").unwrap();
+        let target = PathBuf::from("Named.md");
+        doc.rename_later(
+            target.clone(),
+            dir.path().join(&target),
+            store.journal_path(&target),
+        );
+        assert!(doc.flush().is_err());
+        assert!(
+            doc.take_rename_error(),
+            "a failed rename save must report rename_failed"
+        );
+        assert_eq!(doc.rel_path(), PathBuf::from("note.md"));
+        assert_eq!(doc.text(), "first second");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("note.md")).unwrap(),
+            "first"
+        );
+        assert!(!dir.path().join(&target).exists());
+        drop(fault);
+
+        doc.flush().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("note.md")).unwrap(),
+            "first second"
+        );
+        assert!(!dir.path().join(&target).exists());
     }
 
     #[test]

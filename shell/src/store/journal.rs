@@ -185,6 +185,11 @@ pub fn decode(bytes: &[u8]) -> Decoded {
 pub struct Journal {
     path: PathBuf,
     file: File,
+    /// A torn tail could not be rolled back: the earliest valid byte length.
+    /// Refuse appends until `repair_if_poisoned` cuts the tail back.
+    poisoned_at: Option<u64>,
+    #[cfg(test)]
+    fail_rollback: bool,
 }
 
 impl Journal {
@@ -213,6 +218,9 @@ impl Journal {
             Self {
                 path: path.to_path_buf(),
                 file,
+                poisoned_at: None,
+                #[cfg(test)]
+                fail_rollback: false,
             },
             decoded,
         ))
@@ -231,15 +239,92 @@ impl Journal {
     /// Append records with one `write`. On failure the journal is cut back to
     /// what it held before, so a retry never follows a torn record.
     pub fn append_all(&mut self, records: &[Record]) -> io::Result<()> {
+        if self.poisoned_at.is_some() {
+            return Err(io::Error::other(
+                "journal has an unrepaired torn tail; repair it first",
+            ));
+        }
         let mut bytes = Vec::new();
         for record in records {
             bytes.extend_from_slice(&encode(record)?);
         }
         slow_disk(&self.path);
         let before = self.file.metadata()?.len();
-        self.file.write_all(&bytes).inspect_err(|_| {
-            let _ = self.file.set_len(before);
-        })
+        #[cfg(test)]
+        if let Some(fault) = super::fsutil::fault_for(&self.path) {
+            use super::fsutil::WriteFault;
+            match fault {
+                WriteFault::Enospc => return Err(super::fsutil::enospc_error()),
+                WriteFault::PartialEnospc(limit) => {
+                    let take = limit.min(bytes.len());
+                    let result = match self.file.write_all(&bytes[..take]) {
+                        Ok(()) => Err(super::fsutil::enospc_error()),
+                        Err(error) => Err(error),
+                    };
+                    self.rollback(before);
+                    return result;
+                }
+                WriteFault::SyncEnospc => {}
+            }
+        }
+        let result = self.file.write_all(&bytes);
+        if result.is_err() {
+            // Cut back to the last good record so a retry never follows a torn
+            // one and a full disk never corrupts the existing journal.
+            self.rollback(before);
+        }
+        result
+    }
+
+    /// Cut a failed append back to the last valid record. If that fails, mark
+    /// the journal poisoned at the earliest valid length so new records are
+    /// never appended past a torn one.
+    fn rollback(&mut self, before: u64) {
+        #[cfg(test)]
+        if self.fail_rollback {
+            self.fail_rollback = false;
+            self.mark_poisoned(before);
+            return;
+        }
+        if self.file.set_len(before).is_err() {
+            self.mark_poisoned(before);
+        }
+    }
+
+    fn mark_poisoned(&mut self, before: u64) {
+        self.poisoned_at = Some(match self.poisoned_at {
+            Some(existing) => existing.min(before),
+            None => before,
+        });
+    }
+
+    /// Repair a torn tail left by a failed rollback: cut the file back to the
+    /// earliest valid length, sync it and allow appends again.
+    pub fn repair_if_poisoned(&mut self) -> io::Result<()> {
+        let Some(valid_len) = self.poisoned_at else {
+            return Ok(());
+        };
+        slow_disk(&self.path);
+        self.file.set_len(valid_len)?;
+        self.file.seek(SeekFrom::Start(valid_len))?;
+        self.file.sync_data()?;
+        self.poisoned_at = None;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_rollback(&mut self) {
+        self.fail_rollback = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.poisoned_at.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poisoned_at(&self) -> Option<u64> {
+        self.poisoned_at
     }
 
     /// The journal file was renamed; the open descriptor followed it.
@@ -263,6 +348,9 @@ impl Journal {
         slow_disk(&self.path);
         self.file.set_len(len)?;
         self.file.seek(SeekFrom::Start(len))?;
+        if len == 0 {
+            self.poisoned_at = None;
+        }
         Ok(())
     }
 
@@ -270,7 +358,9 @@ impl Journal {
     pub fn clear(&mut self) -> io::Result<()> {
         self.file.set_len(0)?;
         self.file.seek(SeekFrom::Start(0))?;
-        self.file.sync_data()
+        self.file.sync_data()?;
+        self.poisoned_at = None;
+        Ok(())
     }
 
     pub fn len(&self) -> io::Result<u64> {
@@ -364,6 +454,77 @@ mod tests {
         assert_eq!(decoded.records.len(), 2);
         assert_eq!(decoded.records[1].offset, 5);
         assert_eq!(decoded.records[1].text, " world");
+    }
+
+    #[test]
+    fn a_failed_append_rolls_back_to_the_last_good_record() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("doc.log");
+        let (mut journal, _) = Journal::open(&path).unwrap();
+        journal.append(&Record::edit(1, 0, 0, 0, "hello")).unwrap();
+        journal.sync_data().unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let fault = super::super::fsutil::enospc_after(dir.path(), 5);
+        let error = journal
+            .append(&Record::edit(2, 1, 5, 0, " world"))
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+        assert_eq!(std::fs::read(&path).unwrap(), before, "no torn record");
+        let (_, decoded) = Journal::open(&path).unwrap();
+        assert_eq!(decoded.records.len(), 1);
+        drop(fault);
+
+        journal.append(&Record::edit(2, 1, 5, 0, " world")).unwrap();
+        journal.sync_data().unwrap();
+        let (_, decoded) = Journal::open(&path).unwrap();
+        assert_eq!(decoded.records.len(), 2);
+        assert_eq!(decoded.records[1].text, " world");
+    }
+
+    #[test]
+    fn a_failed_rollback_poisons_the_journal_until_cleared() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("doc.log");
+        let (mut journal, _) = Journal::open(&path).unwrap();
+        journal.append(&Record::edit(1, 0, 0, 0, "hello")).unwrap();
+        journal.sync_data().unwrap();
+
+        let before_len = journal.len().unwrap();
+        let fault = super::super::fsutil::enospc_after(dir.path(), 3);
+        journal.fail_next_rollback();
+        assert!(journal.append(&Record::edit(2, 1, 5, 0, " world")).is_err());
+        assert!(journal.is_poisoned());
+        drop(fault);
+
+        // New valid records must not be appended past the torn tail.
+        let error = journal
+            .append(&Record::edit(3, 2, 11, 0, " again"))
+            .unwrap_err();
+        assert!(error.to_string().contains("torn tail"), "{error}");
+        assert_eq!(journal.poisoned_at(), Some(before_len));
+
+        // Repair cuts back to the earliest valid length and allows appends.
+        journal.repair_if_poisoned().unwrap();
+        assert!(!journal.is_poisoned());
+        assert_eq!(journal.len().unwrap(), before_len);
+        journal
+            .append(&Record::edit(4, 3, 11, 0, " again"))
+            .unwrap();
+        journal.sync_data().unwrap();
+        let (_, decoded) = Journal::open(&path).unwrap();
+        assert_eq!(decoded.records.len(), 2);
+        assert_eq!(decoded.records[1].text, " again");
+
+        // truncate_to(0) also clears a poisoned journal.
+        let fault = super::super::fsutil::enospc_after(dir.path(), 3);
+        journal.fail_next_rollback();
+        assert!(journal.append(&Record::edit(5, 4, 17, 0, " x")).is_err());
+        assert!(journal.is_poisoned());
+        drop(fault);
+        journal.truncate_to(0).unwrap();
+        assert!(!journal.is_poisoned());
+        assert_eq!(journal.len().unwrap(), 0);
     }
 
     #[test]

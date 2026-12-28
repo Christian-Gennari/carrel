@@ -202,6 +202,42 @@ mod tests {
     }
 
     #[test]
+    fn a_full_disk_state_write_keeps_the_previous_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = GdriveState::from_dir(dir.path()).unwrap();
+        let original = DriveEntry {
+            path: "notes/a.md".into(),
+            kind: EntryKind::Markdown,
+            file_id: "f1".into(),
+            hash: "h1".into(),
+        };
+        state.upsert(&original).unwrap();
+        let pages: i64 = state
+            .conn
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap();
+        state
+            .conn
+            .execute_batch(&format!("PRAGMA max_page_count = {pages};"))
+            .unwrap();
+        let updated = DriveEntry {
+            path: "x".repeat(200_000),
+            kind: EntryKind::Markdown,
+            file_id: "f2".into(),
+            hash: "h2".into(),
+        };
+        let error = state.upsert(&updated).unwrap_err();
+        assert!(
+            format!("{error:#}").to_lowercase().contains("full"),
+            "{error:#}"
+        );
+        assert_eq!(
+            state.entry("notes/a.md", EntryKind::Markdown).unwrap(),
+            Some(original)
+        );
+    }
+
+    #[test]
     fn shares_the_database_with_the_server_state() {
         let dir = tempfile::tempdir().unwrap();
         let mut server = crate::state::SyncState::from_dir(dir.path()).unwrap();
