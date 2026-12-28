@@ -76,9 +76,9 @@ write.
   during a sync, pairing or Wi-Fi setup that you start.
 - **Known limits.** The initrd and the boot entry's `roothash=` on the FAT ESP
   are not signed by Debian's chain, so someone with physical access can
-  replace them. Drafts in `/data/writing` are plain, unencrypted files on ext4
-  today. The Mac image boots through unsigned GRUB and does not use Secure
-  Boot.
+  replace them. Drafts and device state on `/data` are plain, unencrypted files
+  on ext4 (disk encryption is not offered). The Mac image boots through
+  unsigned GRUB and does not use Secure Boot.
 
 More detail: [image/README.md](image/README.md).
 
