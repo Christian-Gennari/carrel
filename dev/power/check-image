@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Prove that an image is a clean release/default image, or a dev measurement image.
+
+  dev/power/check-image out/image/carrel.img.raw
+      fails if powertop, the power-measure script, the tty2 development
+      console, VT-switching drop-in or any dev measurement hook is present
+      in either root slot.
+
+  dev/power/check-image out/power-dev/image/carrel.img.raw --expect-dev
+      verifies the make image-power-dev output has the dev-only pieces.
+
+Run inside the dev container (it uses fsck.erofs and image/assemble.py):
+  dev/run.sh --root python3 dev/power/check-image out/image/carrel.img.raw
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "image"))
+import assemble  # noqa: E402
+
+DEV_PATHS = [
+    "/usr/lib/systemd/system/carrel-power-dev.service",
+    "/etc/systemd/system/multi-user.target.wants/carrel-power-dev.service",
+    "/etc/systemd/system/carrel-session.service.d/10-power-dev.conf",
+    "/usr/lib/carrel/power-dev-console",
+    "/usr/lib/carrel/power-measure",
+    "/usr/lib/carrel/power-dev",
+    "/usr/bin/power-measure",
+]
+DEV_PACKAGES = [
+    "powertop",
+    "python3",
+    "pciutils",
+    "usbutils",
+    "nvme-cli",
+    "hdparm",
+    "linux-cpupower",
+]
+FORBIDDEN_DEFAULT = [
+    "/usr/sbin/powertop",
+    "/usr/bin/powertop",
+    "/usr/bin/power-measure",
+    "/usr/lib/carrel/power-measure",
+    "/usr/lib/carrel/power-dev-console",
+    "/usr/lib/carrel/power-dev",
+    "/usr/lib/systemd/system/carrel-power-dev.service",
+    "/etc/systemd/system/multi-user.target.wants/carrel-power-dev.service",
+    "/etc/systemd/system/carrel-session.service.d/10-power-dev.conf",
+    "/usr/lib/systemd/system/carrel-session.service.d/10-power-dev.conf",
+    "/lib/systemd/system/carrel-session.service.d/10-power-dev.conf",
+]
+SESSION_DROPIN_DIRS = (
+    "etc/systemd/system/carrel-session.service.d",
+    "usr/lib/systemd/system/carrel-session.service.d",
+    "lib/systemd/system/carrel-session.service.d",
+)
+DEV_SYMLINKS = {
+    "etc/systemd/system/multi-user.target.wants/carrel-power-dev.service":
+        "/usr/lib/systemd/system/carrel-power-dev.service",
+    "usr/bin/power-measure": "/usr/lib/carrel/power-measure",
+}
+
+
+def extract_root(image: Path, part: dict, dest: Path) -> None:
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    subprocess.run(
+        [
+            "fsck.erofs",
+            f"--offset={part['first'] * 512}",
+            f"--extract={dest}",
+            "--overwrite",
+            "--preserve",
+            str(image),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def packages(root: Path) -> set[str]:
+    status = root / "var/lib/dpkg/status"
+    if not status.is_file():
+        return set()
+    found = set()
+    for line in status.read_text(errors="replace").splitlines():
+        if line.startswith("Package: "):
+            found.add(line.split(":", 1)[1].strip())
+    return found
+
+
+def session_exec_lines(root: Path) -> list[str]:
+    session = root / "etc/systemd/system/carrel-session.service"
+    if not session.is_file():
+        return []
+    values = []
+    for line in session.read_text(errors="replace").splitlines():
+        if line.startswith("ExecStart="):
+            values.append(line.split("=", 1)[1].strip())
+    return values
+
+
+def check_root_slot(
+    root: Path, slot: str, expect_dev: bool, failures: list[str]
+) -> list[str]:
+    notes = []
+    installed = packages(root)
+    if expect_dev:
+        for path in DEV_PATHS:
+            candidate = root / path.lstrip("/")
+            exists = candidate.exists() or candidate.is_symlink()
+            if not exists:
+                failures.append(f"[{slot}] dev image missing {path}")
+        if not (
+            (root / "usr/sbin/powertop").exists()
+            or (root / "usr/bin/powertop").exists()
+        ):
+            failures.append(f"[{slot}] dev image missing powertop")
+        for package in DEV_PACKAGES:
+            if package not in installed:
+                failures.append(f"[{slot}] dev image missing package {package}")
+        dropin = root / "etc/systemd/system/carrel-session.service.d/10-power-dev.conf"
+        dropin_text = dropin.read_text(errors="replace") if dropin.is_file() else ""
+        if "cage -s" not in dropin_text:
+            failures.append(f"[{slot}] dev image has no cage -s VT-switch drop-in")
+        script = root / "usr/lib/carrel/power-measure"
+        if not (script.is_file() and script.stat().st_mode & 0o111):
+            failures.append(f"[{slot}] dev power-measure script is not executable")
+        for relative, target in DEV_SYMLINKS.items():
+            candidate = root / relative
+            if not candidate.is_symlink():
+                failures.append(f"[{slot}] dev image {relative} is not a symlink")
+            elif str(candidate.readlink()) != target:
+                failures.append(
+                    f"[{slot}] dev image {relative} points to "
+                    f"{str(candidate.readlink())!r}, not {target!r}"
+                )
+        notes.append(f"[{slot}] development hooks present (as expected)")
+    else:
+        for path in FORBIDDEN_DEFAULT:
+            candidate = root / path.lstrip("/")
+            if candidate.exists() or candidate.is_symlink():
+                failures.append(f"[{slot}] release image contains dev path {path}")
+        for package in DEV_PACKAGES:
+            if package in installed:
+                failures.append(f"[{slot}] release image contains dev package {package}")
+        for candidate in root.rglob("*"):
+            name = candidate.name
+            if any(
+                marker in name
+                for marker in (
+                    "power-measure",
+                    "power_measure",
+                    "power-dev",
+                    "powertop",
+                    "check-image",
+                )
+            ):
+                failures.append(
+                    f"[{slot}] release image contains dev file "
+                    f"/{candidate.relative_to(root)}"
+                )
+        exec_lines = session_exec_lines(root)
+        if not exec_lines:
+            failures.append(f"[{slot}] session has no ExecStart=")
+        else:
+            for value in exec_lines:
+                if re.search(r"(?:^|\s)-s(?:\s|$)", value):
+                    failures.append(
+                        f"[{slot}] release session enables cage -s: {value!r}"
+                    )
+            final_exec = exec_lines[-1].strip()
+            if not re.fullmatch(
+                r"/usr/bin/cage(?: -[a-z]+)* -- /usr/bin/carrel-shell",
+                final_exec,
+            ):
+                failures.append(
+                    f"[{slot}] session final ExecStart is not the release one: "
+                    f"{final_exec!r}"
+                )
+        for relative in SESSION_DROPIN_DIRS:
+            directory = root / relative
+            if directory.exists() and any(directory.iterdir()):
+                failures.append(
+                    f"[{slot}] release image has a session service drop-in in "
+                    f"/{relative}"
+                )
+        getty_masked = root / "etc/systemd/system/getty@.service"
+        if not (
+            getty_masked.is_symlink() and str(getty_masked.readlink()) == "/dev/null"
+        ):
+            failures.append(f"[{slot}] release image does not mask getty@.service")
+        notes.append(
+            f"[{slot}] clean (no powertop, no dev shell, no measurement hooks; "
+            f"{len(installed)} packages)"
+        )
+    return notes
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("image", type=Path)
+    parser.add_argument("--expect-dev", action="store_true")
+    parser.add_argument("--work-dir", type=Path, help="temporary extraction parent")
+    args = parser.parse_args()
+
+    image = args.image.resolve()
+    if not image.is_file():
+        print(f"image missing: {image}", file=sys.stderr)
+        return 2
+    parts = assemble.read_gpt(image)
+    roots = sorted(
+        (p for p in parts if p["name"].startswith("carrel-root-")),
+        key=lambda p: p["first"],
+    )
+    if len(roots) != 2:
+        print(f"expected two root slots, found {len(roots)}", file=sys.stderr)
+        return 2
+
+    failures: list[str] = []
+    notes: list[str] = []
+    with tempfile.TemporaryDirectory(
+        prefix="carrel-check-image-", dir=args.work_dir
+    ) as tmp:
+        dest = Path(tmp) / "root"
+        for index, part in enumerate(roots):
+            slot = f"{part['name']} (slot {'AB'[index]})"
+            extract_root(image, part, dest)
+            notes.extend(check_root_slot(dest, slot, args.expect_dev, failures))
+    for note in notes:
+        print(note)
+    if failures:
+        for failure in failures:
+            print(f"FAIL: {failure}", file=sys.stderr)
+        return 1
+    kind = "development power measurement" if args.expect_dev else "release/default"
+    print(f"PASS: {image} is a clean {kind} image")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

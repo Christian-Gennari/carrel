@@ -39,6 +39,15 @@ TEST_RELEASE_VERSION ?= 0.3.0
 TEST_RELEASE_KERNEL ?= 6.12.117+deb13-amd64
 DIST_DIR       := $(OUT)/dist
 
+# Development-only power measurement image (issue #116).  It lives in its own
+# output directory, never in out/image or out/dist, and is never read by
+# `make release`.  It adds powertop, pciutils and the power-measure tooling
+# through a private extra tree, so the default image inputs do not change.
+POWER_DEV_DIR       := $(OUT)/power-dev
+POWER_DEV_IMAGE_DIR := $(POWER_DEV_DIR)/image
+POWER_DEV_ROOTFS    := $(POWER_DEV_DIR)/rootfs
+POWER_DEV_PACKAGES  := powertop python3 pciutils usbutils nvme-cli hdparm linux-cpupower
+
 # Where an installed device looks for signed update payloads: the files of the
 # newest GitHub Release, fetched by name (SHA256SUMS, SHA256SUMS.gpg and the
 # versioned payload files).  GitHub answers with a 302 to
@@ -55,10 +64,14 @@ GUARD = st=0; $(MAKE) --no-print-directory $(1) || st=$$?; \
 	"$(ROOT)/dev/chown-outputs" "$(ROOT)"; exit $$st
 
 .PHONY: image binaries test-boot keys release release-test clean distclean \
-	_image _binaries _test-boot _release _release-test
+	image-power-dev _image _binaries _test-boot _release _release-test \
+	_image-power-dev
 
 image binaries test-boot release release-test:
 	@$(call GUARD,_$@)
+
+image-power-dev:
+	@$(call GUARD,_image-power-dev)
 
 # Generate the development release key pair outside the repository and copy
 # the public certificate/keyring into image/keys/.  Set CARREL_FORCE_KEYS=1 to
@@ -90,6 +103,42 @@ _image: _binaries
 	      --build-sources "$(ROOT)" \
 	      --output-dir "$(IMAGE_DIR)" \
 	      --package-cache-directory "$(PKG_CACHE)" \
+	      --verity-key="$(ROOT)/.carrel-keys/verity.key" \
+	      --verity-certificate="$(ROOT)/.carrel-keys/verity.crt" \
+	      --environment CARREL_VERITY_KEY=.carrel-keys/verity.key \
+	      --environment CARREL_VERITY_CERT=.carrel-keys/verity.crt \
+	      --environment CARREL_UPDATE_URL="$(CARREL_UPDATE_URL)" \
+	      $(if $(CARREL_OAUTH_TOML),--environment CARREL_OAUTH_TOML=$(CARREL_OAUTH_TOML)) \
+	      --force build
+
+# Development measurement image for issue #116.  Never shipped: separate
+# output directory, private extra tree (tty2 console, VT-switch drop-in and
+# power-measure), dev-only packages.  `make image` and `make release` never
+# look at this directory or this recipe.
+_image-power-dev: _binaries
+	@test -f "$(VERITY_KEY)" || { \
+		echo "missing $(VERITY_KEY); run 'make keys' first"; exit 1; }
+	@test -f "$(VERITY_CERT)" || { \
+		echo "missing $(VERITY_CERT); run 'make keys' first"; exit 1; }
+	@test -f "$(UPDATE_PUBKEY)" || { \
+		echo "missing $(UPDATE_PUBKEY); run 'make keys' first"; exit 1; }
+	@set -e; \
+	trap 'rm -rf "$(ROOT)/.carrel-keys" "$(POWER_DEV_ROOTFS)"' EXIT; \
+	mkdir -p "$(POWER_DEV_IMAGE_DIR)" "$(PKG_CACHE)" "$(ROOT)/.carrel-keys"; \
+	rm -rf "$(POWER_DEV_ROOTFS)"; \
+	cp -a "$(ROOT)/dev/power/dev-rootfs" "$(POWER_DEV_ROOTFS)"; \
+	install -d -m 0755 "$(POWER_DEV_ROOTFS)/usr/lib/carrel"; \
+	install -m 0755 "$(ROOT)/dev/power/power-measure" \
+		"$(POWER_DEV_ROOTFS)/usr/lib/carrel/power-measure"; \
+	install -m 0600 "$(VERITY_KEY)" "$(ROOT)/.carrel-keys/verity.key"; \
+	install -m 0644 "$(VERITY_CERT)" "$(ROOT)/.carrel-keys/verity.crt"; \
+	CARREL_UPDATE_URL="$(CARREL_UPDATE_URL)" \
+	mkosi --directory "$(ROOT)/image" \
+	      --build-sources "$(ROOT)" \
+	      --output-dir "$(POWER_DEV_IMAGE_DIR)" \
+	      --package-cache-directory "$(PKG_CACHE)" \
+	      --extra-tree "$(POWER_DEV_ROOTFS)" \
+	      $(foreach pkg,$(POWER_DEV_PACKAGES),--package $(pkg)) \
 	      --verity-key="$(ROOT)/.carrel-keys/verity.key" \
 	      --verity-certificate="$(ROOT)/.carrel-keys/verity.crt" \
 	      --environment CARREL_VERITY_KEY=.carrel-keys/verity.key \

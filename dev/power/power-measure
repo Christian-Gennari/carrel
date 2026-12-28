@@ -1,0 +1,1871 @@
+#!/usr/bin/env python3
+"""Repeatable laptop power measurement for Carrel and stock Debian 13.
+
+Run this as root on the laptop.  The procedure and the conditions it enforces
+are described in docs/power.md:
+
+  * fixed brightness (checked to stay the same from start to end),
+  * on battery (status Discharging, charger not connected),
+  * Wi-Fi blocked (rfkill), and
+  * at least 15 minutes per measured run.
+
+Three scenarios exist: ``idle`` (do nothing in the editor), ``typing`` (type
+steadily in the editor) and ``suspend`` (suspend, wait, wake).
+
+The script writes one directory per run under ``--out``.  On a Carrel
+development image the default is ``/data/power-logs``; on stock Debian it is
+``$HOME/power-logs``.  Each directory holds run.json (all raw data),
+summary.txt (the numbers for docs/power.md), and the raw wakeup, interrupt,
+powertop and PCI/NVMe captures.  index.tsv in the output root has one row per
+run.
+
+This file is installed only in the development measurement image (see the
+Makefile target ``image-power-dev``); it is never part of a release image.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as _datetime
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+MIN_MINUTES = 15
+MIN_RUN_SECONDS = MIN_MINUTES * 60
+DEFAULT_OUT_CARREL = Path("/data/power-logs")
+SETTLE_AFTER_RESUME_SECONDS = 2.0
+
+
+class Paths:
+    """Filesystem roots, injectable so the parsing and maths are testable."""
+
+    def __init__(
+        self,
+        sysfs: Path | str = Path("/sys"),
+        proc: Path | str = Path("/proc"),
+        root: Path | str = Path("/"),
+    ) -> None:
+        self.sysfs = Path(sysfs)
+        self.proc = Path(proc)
+        self.root = Path(root)
+        self.mounted_debugfs = False
+
+    @property
+    def debugfs(self) -> Path:
+        return self.sysfs / "kernel/debug"
+
+
+def read_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+
+
+def read_int(path: Path) -> int | None:
+    value = read_text(path)
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        try:
+            return int(float(value))
+        except ValueError:
+            return None
+
+
+def utc_now() -> str:
+    return _datetime.datetime.now(_datetime.timezone.utc).isoformat(
+        timespec="seconds"
+    )
+
+
+def clock_boottime() -> float:
+    """Seconds since boot, including time spent suspended."""
+    try:
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    except (AttributeError, OSError):
+        return time.time()
+
+
+def safe_label(label: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._+-]+", "-", label.strip())
+    return cleaned.strip("-") or "unknown"
+
+
+def auto_out_root() -> Path:
+    if DEFAULT_OUT_CARREL.is_dir() and os.access(DEFAULT_OUT_CARREL, os.W_OK):
+        return DEFAULT_OUT_CARREL
+    home = Path(os.environ.get("HOME") or Path.home())
+    return home / "power-logs"
+
+
+def os_info(paths: Paths) -> dict:
+    release = {}
+    for candidate in (
+        paths.root / "etc/os-release",
+        paths.root / "usr/lib/os-release",
+    ):
+        text = read_text(candidate)
+        if not text:
+            continue
+        for line in text.splitlines():
+            if "=" not in line or line.startswith("#"):
+                continue
+            key, _, value = line.partition("=")
+            release[key] = value.strip().strip('"').strip("'")
+        break
+    uname = os.uname()
+    dmi = paths.sysfs / "class/dmi/id"
+    return {
+        "hostname": socket.gethostname(),
+        "os_release": release,
+        "kernel": uname.release,
+        "kernel_version": uname.version,
+        "machine": uname.machine,
+        "product_name": read_text(dmi / "product_name"),
+        "product_version": read_text(dmi / "product_version"),
+        "sys_vendor": read_text(dmi / "sys_vendor"),
+        "bios_version": read_text(dmi / "bios_version"),
+        "kernel_cmdline": read_text(paths.proc / "cmdline"),
+        "uptime_seconds": (
+            float(read_text(paths.proc / "uptime").split()[0])
+            if read_text(paths.proc / "uptime")
+            else None
+        ),
+    }
+
+
+def detect_label(paths: Paths) -> str:
+    if (paths.root / "usr/lib/carrel/power-dev").exists():
+        return "carrel-dev"
+    release = os_info(paths)["os_release"]
+    if release.get("IMAGE_ID") == "carrel" or (
+        paths.root / "usr/lib/carrel/update-url"
+    ).exists():
+        return "carrel"
+    return release.get("ID", "unknown")
+
+
+def read_battery(paths: Paths) -> dict:
+    supplies_dir = paths.sysfs / "class/power_supply"
+    supplies = sorted(supplies_dir.glob("*")) if supplies_dir.is_dir() else []
+    batteries = []
+    mains = []
+    for device in supplies:
+        kind = read_text(device / "type")
+        if kind in ("Mains", "AC") or device.name.startswith("AC"):
+            raw_online = read_text(device / "online")
+            if raw_online == "1":
+                online: bool | None = True
+            elif raw_online == "0":
+                online = False
+            else:
+                online = None
+            mains.append(
+                {
+                    "name": device.name,
+                    "type": kind,
+                    "online": online,
+                }
+            )
+            continue
+        if kind != "Battery" and not device.name.startswith("BAT"):
+            continue
+        present_raw = read_int(device / "present")
+        present = True if present_raw is None else present_raw != 0
+        energy = read_int(device / "energy_now")
+        charge = read_int(device / "charge_now")
+        voltage = read_int(device / "voltage_now")
+        source = "energy_now"
+        energy_uwh: float | None = None
+        if energy is not None:
+            energy_uwh = float(energy)
+        elif charge is not None and voltage is not None:
+            energy_uwh = charge * voltage / 1_000_000.0
+            source = "charge_now*voltage_now"
+        energy_full = read_int(device / "energy_full")
+        if energy_full is None:
+            charge_full = read_int(device / "charge_full")
+            voltage_full = read_int(device / "voltage_full") or voltage
+            if charge_full is not None and voltage_full is not None:
+                energy_full = charge_full * voltage_full / 1_000_000.0
+        batteries.append(
+            {
+                "name": device.name,
+                "present": present,
+                "status": read_text(device / "status"),
+                "capacity_percent": read_int(device / "capacity"),
+                "energy_uwh": energy_uwh,
+                "energy_full_uwh": (
+                    float(energy_full) if energy_full is not None else None
+                ),
+                "charge_uah": charge,
+                "voltage_uv": voltage,
+                "energy_source": source,
+                "power_now_uw": read_int(device / "power_now"),
+                "cycle_count": read_int(device / "cycle_count"),
+            }
+        )
+
+    present_batteries = [battery for battery in batteries if battery["present"]]
+    missing_energy = [
+        battery["name"]
+        for battery in present_batteries
+        if battery["energy_uwh"] is None
+    ]
+    missing_energy_full = [
+        battery["name"]
+        for battery in present_batteries
+        if battery["energy_full_uwh"] is None
+    ]
+    total_energy = (
+        sum(battery["energy_uwh"] for battery in present_batteries)
+        if present_batteries and not missing_energy
+        else None
+    )
+    total_energy_full = (
+        sum(battery["energy_full_uwh"] for battery in present_batteries)
+        if present_batteries and not missing_energy_full
+        else None
+    )
+    statuses = [battery["status"] for battery in present_batteries]
+    if any(status == "Discharging" for status in statuses):
+        status = "Discharging"
+    elif any(status == "Charging" for status in statuses):
+        status = "Charging"
+    elif statuses:
+        status = statuses[0]
+    else:
+        status = None
+    capacities = [
+        (battery["capacity_percent"], battery["energy_full_uwh"])
+        for battery in present_batteries
+        if battery["capacity_percent"] is not None
+    ]
+    if capacities:
+        weights = [weight if weight is not None else 0.0 for _, weight in capacities]
+        if sum(weights) > 0:
+            capacity_percent: float | None = sum(
+                percent * weight for (percent, _), weight in zip(capacities, weights)
+            ) / sum(weights)
+        else:
+            capacity_percent = sum(percent for percent, _ in capacities) / len(
+                capacities
+            )
+        capacity_percent = round(capacity_percent)
+    else:
+        capacity_percent = None
+    if present_batteries:
+        power_values = [battery["power_now_uw"] for battery in present_batteries]
+        power_now_uw = (
+            sum(power_values) if all(value is not None for value in power_values) else None
+        )
+    else:
+        power_now_uw = None
+    if len(present_batteries) == 1:
+        energy_source = present_batteries[0]["energy_source"]
+    elif present_batteries:
+        energy_source = f"sum of {len(present_batteries)} batteries"
+    else:
+        energy_source = None
+    if not mains:
+        ac_online: bool | None = None
+    elif any(main["online"] is True for main in mains):
+        ac_online = True
+    elif any(main["online"] is None for main in mains):
+        ac_online = None
+    else:
+        ac_online = False
+    result = {
+        "present": bool(present_batteries),
+        "name": ", ".join(b["name"] for b in present_batteries)
+        if present_batteries
+        else None,
+        "status": status,
+        "statuses": statuses,
+        "capacity_percent": capacity_percent,
+        "energy_uwh": total_energy,
+        "energy_full_uwh": total_energy_full,
+        "energy_source": energy_source,
+        "power_now_uw": power_now_uw,
+        "missing_energy": missing_energy,
+        "missing_energy_full": missing_energy_full,
+        "mains": mains,
+        "ac_online": ac_online,
+        "batteries": batteries,
+    }
+    return result
+
+
+def battery_is_discharging(battery: dict) -> bool:
+    """At least one present battery discharges and none is charging."""
+    present = [
+        entry
+        for entry in battery.get("batteries", [])
+        if entry.get("present", True)
+    ]
+    statuses = [entry.get("status") for entry in present]
+    return any(status == "Discharging" for status in statuses) and not any(
+        status == "Charging" for status in statuses
+    )
+
+
+def capture_brightness(paths: Paths) -> dict:
+    result = {}
+    base = paths.sysfs / "class/backlight"
+    if not base.is_dir():
+        return result
+    for device in sorted(base.glob("*")):
+        result[device.name] = {
+            "brightness": read_int(device / "brightness"),
+            "actual_brightness": read_int(device / "actual_brightness"),
+            "max_brightness": read_int(device / "max_brightness"),
+            "bl_power": read_int(device / "bl_power"),
+            "power_control": read_text(device / "device/power/control"),
+        }
+    return result
+
+
+def brightness_unchanged(start: dict, end: dict) -> list[str]:
+    issues = []
+    if not start:
+        return ["no /sys/class/backlight device found; cannot verify fixed brightness"]
+    if not end:
+        return ["no /sys/class/backlight device at the end of the run"]
+    for name, start_values in start.items():
+        if name not in end:
+            issues.append(f"backlight {name} disappeared during the run")
+            continue
+        for key in ("brightness", "actual_brightness", "bl_power"):
+            if start_values.get(key) != end[name].get(key):
+                issues.append(
+                    f"backlight {name} {key} changed from "
+                    f"{start_values.get(key)} to {end[name].get(key)}"
+                )
+    for name in sorted(set(end) - set(start)):
+        issues.append(f"backlight {name} appeared during the run")
+    return issues
+
+
+def capture_rfkill(paths: Paths) -> dict:
+    radios = []
+    base = paths.sysfs / "class/rfkill"
+    if base.is_dir():
+        for entry in sorted(base.glob("rfkill*")):
+            radios.append(
+                {
+                    "name": read_text(entry / "name"),
+                    "type": read_text(entry / "type"),
+                    "soft": read_int(entry / "soft"),
+                    "hard": read_int(entry / "hard"),
+                }
+            )
+    wifi = [radio for radio in radios if radio.get("type") == "wlan"]
+    for radio in wifi:
+        radio["blocked"] = radio.get("soft") == 1 or radio.get("hard") == 1
+    blocked = all(radio["blocked"] for radio in wifi) if wifi else None
+    if wifi:
+        wifi_state = "blocked" if blocked else "unblocked"
+        wifi_note = None
+    else:
+        wifi_state = "inactive"
+        wifi_note = "no Wi-Fi radio found (inactive)"
+    return {
+        "radios": radios,
+        "wifi_devices": wifi,
+        "wifi_blocked": blocked,
+        "wifi_state": wifi_state,
+        "wifi_note": wifi_note,
+    }
+
+
+def capture_cpufreq(paths: Paths) -> dict:
+    policies = []
+    policy_dir = paths.sysfs / "devices/system/cpu/cpufreq"
+    dirs = sorted(policy_dir.glob("policy*")) if policy_dir.is_dir() else []
+    if not dirs:
+        cpu_dir = paths.sysfs / "devices/system/cpu"
+        dirs = []
+        for cpu in sorted(cpu_dir.glob("cpu[0-9]*")):
+            cpufreq = cpu / "cpufreq"
+            if cpufreq.is_dir():
+                dirs.append(cpufreq)
+    seen = set()
+    for directory in dirs:
+        key = str(directory.resolve()) if directory.exists() else str(directory)
+        if key in seen:
+            continue
+        seen.add(key)
+        policies.append(
+            {
+                "policy": directory.name,
+                "related_cpus": read_text(directory / "related_cpus"),
+                "scaling_driver": read_text(directory / "scaling_driver"),
+                "scaling_governor": read_text(directory / "scaling_governor"),
+                "available_governors": read_text(directory / "available_governors"),
+                "energy_performance_preference": read_text(
+                    directory / "energy_performance_preference"
+                ),
+                "scaling_min_freq": read_int(directory / "scaling_min_freq"),
+                "scaling_max_freq": read_int(directory / "scaling_max_freq"),
+                "cpuinfo_min_freq": read_int(directory / "cpuinfo_min_freq"),
+                "cpuinfo_max_freq": read_int(directory / "cpuinfo_max_freq"),
+            }
+        )
+    intel = paths.sysfs / "devices/system/cpu/intel_pstate"
+    return {
+        "policies": policies,
+        "drivers": sorted(
+            {p["scaling_driver"] for p in policies if p.get("scaling_driver")}
+        ),
+        "governors": sorted(
+            {p["scaling_governor"] for p in policies if p.get("scaling_governor")}
+        ),
+        "intel_pstate": (
+            {
+                "status": read_text(intel / "status"),
+                "no_turbo": read_int(intel / "no_turbo"),
+                "max_perf_pct": read_int(intel / "max_perf_pct"),
+                "min_perf_pct": read_int(intel / "min_perf_pct"),
+            }
+            if intel.is_dir()
+            else None
+        ),
+        "boost": read_int(paths.sysfs / "devices/system/cpu/cpufreq/boost"),
+    }
+
+
+def _natural_key(name: str) -> tuple:
+    return tuple(
+        int(part) if part.isdigit() else part
+        for part in re.split(r"(\d+)", name)
+    )
+
+
+def capture_cpuidle(paths: Paths) -> dict:
+    cpus = {}
+    base = paths.sysfs / "devices/system/cpu"
+    if not base.is_dir():
+        return cpus
+    for cpu in sorted(base.glob("cpu[0-9]*"), key=lambda p: _natural_key(p.name)):
+        states = []
+        cpuidle = cpu / "cpuidle"
+        if not cpuidle.is_dir():
+            continue
+        for state_dir in sorted(
+            cpuidle.glob("state[0-9]*"), key=lambda p: _natural_key(p.name)
+        ):
+            states.append(
+                {
+                    "state": state_dir.name,
+                    "name": read_text(state_dir / "name"),
+                    "desc": read_text(state_dir / "desc"),
+                    "latency_us": read_int(state_dir / "latency"),
+                    "residency_us": read_int(state_dir / "residency"),
+                    "usage": read_int(state_dir / "usage"),
+                    "time_us": read_int(state_dir / "time"),
+                    "disable": read_int(state_dir / "disable"),
+                }
+            )
+        if states:
+            cpus[cpu.name] = states
+    return cpus
+
+
+def cpuidle_residency(start: dict, end: dict, duration_s: float) -> dict:
+    """Aggregate C-state residency across CPUs over the run."""
+    if duration_s <= 0 or not start:
+        return {}
+    total_us = duration_s * len(start) * 1_000_000.0
+    totals: dict[str, dict] = {}
+    for cpu, start_states in start.items():
+        end_states = end.get(cpu, [])
+        end_by_name = {
+            state.get("name") or state.get("state"): state for state in end_states
+        }
+        for state in start_states:
+            name = state.get("name") or state.get("state")
+            other = end_by_name.get(name)
+            if other is None:
+                continue
+            entry = totals.setdefault(
+                name,
+                {
+                    "delta_time_us": 0,
+                    "delta_usage": 0,
+                    "delta_max_time_us": 0,
+                    "states": [],
+                },
+            )
+            before = state.get("time_us") or 0
+            after = other.get("time_us") or 0
+            delta = max(0, after - before)
+            entry["delta_time_us"] += delta
+            entry["delta_max_time_us"] = max(entry["delta_max_time_us"], delta)
+            entry["delta_usage"] += max(
+                0, (other.get("usage") or 0) - (state.get("usage") or 0)
+            )
+            entry["states"].append(name)
+    for data in totals.values():
+        data["residency_percent"] = (
+            100.0 * data["delta_time_us"] / total_us if total_us else 0.0
+        )
+        data["residency_seconds"] = data["delta_time_us"] / 1_000_000.0
+    return totals
+
+
+def residency_for_run(
+    start_cpuidle: dict,
+    end_cpuidle: dict,
+    duration_s: float,
+    scenario: str,
+) -> dict:
+    """C-state residency for a run; S3 does not advance cpuidle counters."""
+    if scenario == "suspend":
+        return {}
+    return cpuidle_residency(start_cpuidle, end_cpuidle, duration_s)
+
+
+def deepest_cstate(start_cpuidle: dict, residency: dict) -> tuple[str | None, float | None]:
+    if not start_cpuidle or not residency:
+        return None, None
+    first_cpu = next(iter(start_cpuidle.values()))
+    ordered = [state.get("name") or state.get("state") for state in first_cpu]
+    present = [
+        name
+        for name in ordered
+        if name in residency and residency[name].get("delta_time_us", 0) > 0
+    ]
+    if not present:
+        return None, None
+    deepest = present[-1]
+    return deepest, residency[deepest]["residency_percent"]
+
+
+def capture_sata_alpm(paths: Paths) -> dict:
+    hosts = {}
+    base = paths.sysfs / "class/scsi_host"
+    if base.is_dir():
+        for host in sorted(base.glob("host*"), key=lambda p: _natural_key(p.name)):
+            hosts[host.name] = {
+                "link_power_management_policy": read_text(
+                    host / "link_power_management_policy"
+                ),
+                "proc_name": read_text(host / "proc_name"),
+                "unique_id": read_text(host / "unique_id"),
+            }
+    links = {}
+    link_base = paths.sysfs / "class/ata_link"
+    if link_base.is_dir():
+        for link in sorted(link_base.glob("link*"), key=lambda p: _natural_key(p.name)):
+            links[link.name] = {
+                "sata_spd": read_text(link / "sata_spd"),
+                "sata_spd_limit": read_text(link / "sata_spd_limit"),
+            }
+    return {"hosts": hosts, "links": links}
+
+
+def capture_nvme(paths: Paths) -> dict:
+    controllers = {}
+    base = paths.sysfs / "class/nvme"
+    if base.is_dir():
+        for controller in sorted(base.glob("nvme*"), key=lambda p: _natural_key(p.name)):
+            if not re.fullmatch(r"nvme\d+", controller.name):
+                continue
+            controllers[controller.name] = {
+                "model": read_text(controller / "model"),
+                "serial": read_text(controller / "serial"),
+                "firmware_rev": read_text(controller / "firmware_rev"),
+                "power_control": read_text(controller / "power/control"),
+                "runtime_status": read_text(controller / "power/runtime_status"),
+                "device_power_control": read_text(
+                    controller / "device/power/control"
+                ),
+                "device_runtime_status": read_text(
+                    controller / "device/power/runtime_status"
+                ),
+            }
+    return {
+        "default_ps_max_latency_us": read_text(
+            paths.sysfs / "module/nvme_core/parameters/default_ps_max_latency_us"
+        ),
+        "controllers": controllers,
+    }
+
+
+def capture_pcie_aspm(paths: Paths) -> dict:
+    policy_raw = read_text(
+        paths.sysfs / "module/pcie_aspm/parameters/policy"
+    )
+    active = None
+    if policy_raw:
+        match = re.search(r"\[([^\]]+)\]", policy_raw)
+        if match:
+            active = match.group(1)
+        else:
+            active = policy_raw.split()[0] if policy_raw.split() else None
+    devices = []
+    base = paths.sysfs / "bus/pci/devices"
+    if base.is_dir():
+        for device in sorted(base.glob("*")):
+            entry = {
+                "address": device.name,
+                "class": read_text(device / "class"),
+                "vendor": read_text(device / "vendor"),
+                "device": read_text(device / "device"),
+                "power_control": read_text(device / "power/control"),
+                "runtime_status": read_text(device / "power/runtime_status"),
+                "l0s_aspm": read_text(device / "link/l0s_aspm"),
+                "l1_aspm": read_text(device / "link/l1_aspm"),
+            }
+            devices.append(entry)
+    return {
+        "policy_raw": policy_raw,
+        "active_policy": active,
+        "devices": devices,
+    }
+
+
+def capture_runtime_pm(paths: Paths) -> dict:
+    pci = []
+    pci_base = paths.sysfs / "bus/pci/devices"
+    if pci_base.is_dir():
+        for device in sorted(pci_base.glob("*")):
+            control = read_text(device / "power/control")
+            if control is None:
+                continue
+            pci.append(
+                {
+                    "address": device.name,
+                    "class": read_text(device / "class"),
+                    "vendor": read_text(device / "vendor"),
+                    "device": read_text(device / "device"),
+                    "power_control": control,
+                    "runtime_status": read_text(device / "power/runtime_status"),
+                }
+            )
+    usb = []
+    usb_base = paths.sysfs / "bus/usb/devices"
+    if usb_base.is_dir():
+        for device in sorted(usb_base.glob("*")):
+            control = read_text(device / "power/control")
+            if control is None:
+                continue
+            usb.append(
+                {
+                    "device": device.name,
+                    "product": read_text(device / "product"),
+                    "manufacturer": read_text(device / "manufacturer"),
+                    "power_control": control,
+                    "runtime_status": read_text(device / "power/runtime_status"),
+                }
+            )
+    block = []
+    block_base = paths.sysfs / "block"
+    if block_base.is_dir():
+        for device in sorted(block_base.glob("*")):
+            target = device / "device"
+            if not target.is_dir():
+                continue
+            block.append(
+                {
+                    "device": device.name,
+                    "model": read_text(target / "model"),
+                    "power_control": read_text(target / "power/control"),
+                    "runtime_status": read_text(target / "power/runtime_status"),
+                }
+            )
+    return {"pci": pci, "usb": usb, "block": block}
+
+
+def capture_wakeup_devices(paths: Paths) -> dict:
+    acpi = read_text(paths.proc / "acpi/wakeup")
+    enabled = []
+    base = paths.sysfs / "devices"
+    if base.is_dir():
+        # Only the top-level device trees are needed; waking devices are
+        # normally reachable there, and this avoids walking every firmware
+        # node on a laptop.
+        for top in ("pci0000:00", "platform", "pnp0", "LNXSYSTM"):
+            node = base / top
+            if not node.exists():
+                continue
+            if node.is_dir():
+                for wakeup in node.glob("**/power/wakeup"):
+                    try:
+                        if wakeup.read_text(encoding="utf-8").strip() == "enabled":
+                            enabled.append(str(wakeup.parent.parent.relative_to(base)))
+                    except OSError:
+                        pass
+                    if len(enabled) >= 200:
+                        break
+    return {"acpi_wakeup": acpi, "enabled_devices": sorted(set(enabled))[:200]}
+
+
+def parse_wakeup_sources(text: str | None) -> dict:
+    if not text:
+        return {}
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return {}
+    header = lines[0].split()
+    if "name" not in header:
+        return {}
+    index = header.index("name")
+    columns = header[index + 1 :]
+    sources: dict[str, dict] = {}
+    for line in lines[1:]:
+        parts = line.split()
+        if len(parts) < index + 2:
+            continue
+        name = parts[index]
+        values: dict[str, int] = {}
+        for column, value in zip(columns, parts[index + 1 :]):
+            try:
+                values[column] = int(value)
+            except ValueError:
+                pass
+        sources[name] = values
+    return sources
+
+
+def wakeup_delta(start: dict, end: dict, top: int = 20) -> list[dict]:
+    rows = []
+    for name in sorted(set(start) & set(end)):
+        changes = {}
+        for column in (
+            "active_count",
+            "event_count",
+            "wakeup_count",
+            "expire_count",
+            "total_time",
+            "prevent_suspend_time",
+        ):
+            if column in start[name] or column in end[name]:
+                changes[column] = end[name].get(column, 0) - start[name].get(column, 0)
+        activity = (
+            changes.get("active_count", 0),
+            changes.get("event_count", 0),
+            changes.get("wakeup_count", 0),
+            changes.get("expire_count", 0),
+        )
+        if max(activity) <= 0:
+            continue
+        rows.append({"name": name, **changes})
+    rows.sort(
+        key=lambda row: (
+            row.get("active_count", 0),
+            row.get("wakeup_count", 0),
+            row.get("event_count", 0),
+            row.get("total_time", 0),
+        ),
+        reverse=True,
+    )
+    return rows[:top]
+
+
+def read_debugfs(paths: Paths, locate: bool = False) -> str | None:
+    target = paths.debugfs / "wakeup_sources"
+    text = read_text(target)
+    if text is not None or not locate:
+        return text
+    if paths.sysfs != Path("/sys") or os.geteuid() != 0:
+        return None
+    mounts = read_text(Path("/proc/mounts")) or ""
+    mounted = any(
+        line.split()[1] == "/sys/kernel/debug"
+        for line in mounts.splitlines()
+        if len(line.split()) >= 2
+    )
+    if mounted:
+        return read_text(target)
+    result = subprocess.run(
+        ["mount", "-t", "debugfs", "debugfs", str(paths.debugfs)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if result.returncode == 0:
+        paths.mounted_debugfs = True
+    return read_text(target)
+
+
+def capture_wakeup_sources(paths: Paths, locate: bool = False) -> dict:
+    raw = read_debugfs(paths, locate=locate)
+    return {
+        "available": raw is not None,
+        "raw": raw,
+        "sources": parse_wakeup_sources(raw),
+    }
+
+
+def parse_interrupts(text: str | None) -> dict:
+    if not text:
+        return {}
+    lines = text.splitlines()
+    if len(lines) < 2:
+        return {}
+    header = lines[0].split()
+    cpu_count = sum(1 for token in header if token.startswith("CPU"))
+    if cpu_count == 0:
+        cpu_count = len(header)
+    result = {}
+    for line in lines[1:]:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parts = stripped.split()
+        if len(parts) < 2:
+            continue
+        first = parts[0]
+        key = first
+        counts = []
+        index = 1
+        while index < len(parts) and len(counts) < cpu_count:
+            token = parts[index]
+            if token.isdigit():
+                counts.append(int(token))
+                index += 1
+            else:
+                break
+        if not counts:
+            continue
+        desc = " ".join(parts[index:]).strip()
+        label = f"{key} {desc}".strip()
+        result[label] = {
+            "irq": key,
+            "desc": desc,
+            "counts": counts,
+            "total": sum(counts),
+        }
+    return result
+
+
+def interrupt_delta(start: dict, end: dict, top: int = 20) -> list[dict]:
+    rows = []
+    for label in set(start) & set(end):
+        before = start[label]["counts"]
+        after = end[label]["counts"]
+        deltas = [
+            after[i] - before[i] if i < len(before) else 0
+            for i in range(len(after))
+        ]
+        total = sum(deltas)
+        if total == 0:
+            continue
+        rows.append(
+            {
+                "label": label,
+                "irq": start[label]["irq"],
+                "desc": start[label]["desc"],
+                "delta": total,
+                "per_cpu": deltas,
+            }
+        )
+    rows.sort(key=lambda row: row["delta"], reverse=True)
+    return rows[:top]
+
+
+def capture_commands(paths: Paths) -> dict:
+    """Run diagnostic commands that need root, returning raw files and notes."""
+    files: dict[str, str] = {}
+    notes: dict[str, str] = {}
+    lspci = shutil.which("lspci")
+    if lspci:
+        try:
+            result = subprocess.run(
+                [lspci, "-vvnn"], capture_output=True, text=True, timeout=20
+            )
+            files["lspci-vv.txt"] = result.stdout + result.stderr
+        except (OSError, subprocess.TimeoutExpired) as error:
+            notes["lspci"] = str(error)
+    else:
+        notes["lspci"] = "lspci not installed"
+
+    nvme = shutil.which("nvme")
+    nvme_lines = []
+    if nvme:
+        dev_dir = paths.root / "dev"
+        devices = (
+            sorted(
+                (
+                    path
+                    for path in dev_dir.glob("nvme*")
+                    if re.fullmatch(r"nvme\d+", path.name)
+                ),
+                key=lambda p: _natural_key(p.name),
+            )
+            if dev_dir.is_dir()
+            else []
+        )
+        if not devices:
+            nvme_lines.append("No /dev/nvme* controller found.")
+        for device in devices:
+            nvme_lines.append(f"== {device} ==")
+            for args in (
+                ["id-ctrl", str(device)],
+                ["get-feature", str(device), "-f", "0x02"],
+                ["get-feature", str(device), "-f", "0x0c"],
+            ):
+                try:
+                    result = subprocess.run(
+                        [nvme] + args,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    nvme_lines.append(f"$ nvme {' '.join(args)}")
+                    nvme_lines.append(result.stdout.strip())
+                    if result.stderr.strip():
+                        nvme_lines.append(result.stderr.strip())
+                except (OSError, subprocess.TimeoutExpired) as error:
+                    nvme_lines.append(f"$ nvme {' '.join(args)}: {error}")
+        files["nvme-apst.txt"] = "\n".join(nvme_lines) + "\n"
+    else:
+        notes["nvme"] = "nvme-cli not installed"
+
+    hdparm = shutil.which("hdparm")
+    if hdparm:
+        lines = []
+        block_dir = paths.sysfs / "block"
+        devices = (
+            sorted(
+                [
+                    path.name
+                    for path in block_dir.glob("sd*")
+                    if (paths.root / "dev" / path.name).exists()
+                ]
+            )
+            if block_dir.is_dir()
+            else []
+        )
+        for name in devices:
+            device_path = str(paths.root / "dev" / name)
+            for args in (["-B", device_path], ["-C", device_path]):
+                try:
+                    result = subprocess.run(
+                        [hdparm] + args,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    lines.append(f"$ hdparm {' '.join(args)}")
+                    lines.append((result.stdout + result.stderr).strip())
+                except (OSError, subprocess.TimeoutExpired) as error:
+                    lines.append(f"$ hdparm {' '.join(args)}: {error}")
+        if lines:
+            files["hdparm.txt"] = "\n".join(lines) + "\n"
+    return {"files": files, "notes": notes}
+
+
+def capture_static(paths: Paths, commands: bool = True) -> dict:
+    data = {
+        "captured_at": utc_now(),
+        "os": os_info(paths),
+        "label_detected": detect_label(paths),
+        "battery": read_battery(paths),
+        "cpu": capture_cpufreq(paths),
+        "cpuidle": capture_cpuidle(paths),
+        "wakeup_sources": capture_wakeup_sources(paths, locate=True),
+        "brightness": capture_brightness(paths),
+        "rfkill": capture_rfkill(paths),
+        "sata_alpm": capture_sata_alpm(paths),
+        "nvme": capture_nvme(paths),
+        "pcie_aspm": capture_pcie_aspm(paths),
+        "runtime_pm": capture_runtime_pm(paths),
+        "wakeup_devices": capture_wakeup_devices(paths),
+        "stall_log_present": (paths.root / "data/writing/.carrel/stall-log").exists(),
+    }
+    if commands:
+        captured = capture_commands(paths)
+        data["command_notes"] = captured["notes"]
+        data["command_files"] = captured["files"]
+    return data
+
+
+def capture_dynamic(paths: Paths, locate_debugfs: bool = False) -> dict:
+    return {
+        "captured_at": utc_now(),
+        "battery": read_battery(paths),
+        "brightness": capture_brightness(paths),
+        "rfkill": capture_rfkill(paths),
+        "cpufreq": capture_cpufreq(paths),
+        "cpuidle": capture_cpuidle(paths),
+        "wakeup_sources": capture_wakeup_sources(paths, locate=locate_debugfs),
+        "interrupts": parse_interrupts(read_text(paths.proc / "interrupts")),
+        "interrupts_raw": read_text(paths.proc / "interrupts"),
+    }
+
+
+def validate_preflight(start: dict, static: dict) -> list[str]:
+    issues: list[str] = []
+    battery = start["battery"]
+    if not battery.get("present"):
+        issues.append("no battery found in /sys/class/power_supply")
+    else:
+        missing = battery.get("missing_energy") or []
+        if missing:
+            issues.append(
+                "batteries missing an energy reading: " + ", ".join(missing)
+            )
+        elif battery.get("energy_uwh") is None:
+            issues.append(
+                "battery has no energy_now and no charge_now*voltage_now reading"
+            )
+        missing_full = battery.get("missing_energy_full") or []
+        if missing_full:
+            issues.append(
+                "batteries missing an energy_full reading: "
+                + ", ".join(missing_full)
+            )
+        if not battery_is_discharging(battery):
+            statuses = battery.get("statuses") or [battery.get("status")]
+            issues.append(
+                f"battery status is {statuses!r}, not 'Discharging' "
+                "(at least one battery must report 'Discharging' and none "
+                "'Charging'; unplug the charger and run on battery)"
+            )
+        mains = battery.get("mains", [])
+        unreadable = [
+            main.get("name") for main in mains if main.get("online") is None
+        ]
+        if mains and unreadable:
+            issues.append(
+                "AC online status is unreadable for "
+                + ", ".join(str(name) for name in unreadable)
+            )
+        if battery.get("ac_online") is True:
+            issues.append("charger is connected (AC online); unplug it")
+    rfkill = start["rfkill"]
+    if rfkill.get("wifi_devices") and rfkill.get("wifi_blocked") is not True:
+        issues.append("Wi-Fi is not blocked; run: rfkill block wifi")
+    if static.get("stall_log_present"):
+        issues.append(
+            "/data/writing/.carrel/stall-log exists; remove it and restart "
+            "carrel-session.service (or reboot) before measuring; it runs a "
+            "5 ms stall timer"
+        )
+    brightness = start.get("brightness", {})
+    if not brightness:
+        issues.append(
+            "no /sys/class/backlight device found; cannot verify fixed brightness"
+        )
+    else:
+        for name, values in sorted(brightness.items()):
+            if values.get("brightness") is None or values.get("max_brightness") is None:
+                issues.append(
+                    f"backlight {name} has unreadable brightness or max_brightness"
+                )
+    if not start["wakeup_sources"].get("available"):
+        issues.append(
+            "cannot read /sys/kernel/debug/wakeup_sources "
+            "(is debugfs available?)"
+        )
+    return issues
+
+
+def validate_postflight(
+    start: dict,
+    end: dict,
+    static: dict,
+    duration_s: float,
+    suspended_s: float,
+    min_seconds: int,
+    allow_short: bool,
+    scenario: str,
+) -> list[str]:
+    issues: list[str] = []
+    if not allow_short and duration_s < min_seconds:
+        issues.append(
+            f"run lasted {duration_s:.1f} s, below the {min_seconds} s minimum"
+        )
+    if scenario == "suspend" and not allow_short and suspended_s < min_seconds:
+        issues.append(
+            f"suspended for {suspended_s:.1f} s, below the {min_seconds} s minimum"
+        )
+    issues.extend(brightness_unchanged(start.get("brightness", {}), end.get("brightness", {})))
+    start_b = start["battery"]
+    end_b = end["battery"]
+    start_energy = start_b.get("energy_uwh")
+    end_energy = end_b.get("energy_uwh")
+    if start_energy is None or end_energy is None:
+        issues.append("battery energy reading is missing at the start or end")
+    elif end_energy >= start_energy:
+        issues.append(
+            f"battery energy did not decrease ({start_energy:.0f} -> "
+            f"{end_energy:.0f} uWh); was the charger connected?"
+        )
+    if not battery_is_discharging(end_b):
+        statuses = end_b.get("statuses") or [end_b.get("status")]
+        issues.append(
+            f"battery status at the end is {statuses!r}, not 'Discharging' "
+            "(at least one battery must report 'Discharging' and none 'Charging')"
+        )
+    mains = end_b.get("mains", [])
+    unreadable = [main.get("name") for main in mains if main.get("online") is None]
+    if mains and unreadable:
+        issues.append(
+            "AC online status at the end is unreadable for "
+            + ", ".join(str(name) for name in unreadable)
+        )
+    if end_b.get("ac_online") is True:
+        issues.append("AC became online during the run")
+    end_rfkill = end.get("rfkill", {})
+    if start["rfkill"].get("wifi_devices") and end_rfkill.get("wifi_blocked") is not True:
+        issues.append("Wi-Fi was unblocked during the run")
+    if scenario != "suspend":
+        start_cpu = start.get("cpufreq", {})
+        end_cpu = end.get("cpufreq", {})
+        if start_cpu.get("drivers") != end_cpu.get("drivers") or start_cpu.get(
+            "governors"
+        ) != end_cpu.get("governors"):
+            issues.append("CPU scaling driver or governor changed during the run")
+    return issues
+
+
+def compute_drain(start_battery: dict, end_battery: dict, duration_s: float) -> dict:
+    start = start_battery.get("energy_uwh")
+    end = end_battery.get("energy_uwh")
+    if start is None or end is None or duration_s <= 0:
+        return {
+            "valid": False,
+            "reason": "missing battery energy or duration",
+            "duration_s": duration_s,
+        }
+    delta_uwh = float(start) - float(end)
+    delta_mwh = delta_uwh / 1000.0
+    average_mw = delta_uwh * 3.6 / duration_s
+    return {
+        "valid": delta_uwh > 0,
+        "source": start_battery.get("energy_source"),
+        "start_energy_uwh": float(start),
+        "end_energy_uwh": float(end),
+        "delta_uwh": delta_uwh,
+        "delta_mWh": delta_mwh,
+        "delta_Wh": delta_uwh / 1_000_000.0,
+        "average_mW": average_mw,
+        "average_W": average_mw / 1000.0,
+        "duration_s": duration_s,
+    }
+
+
+def parse_active_aspm(policy_raw: str | None) -> str | None:
+    if not policy_raw:
+        return None
+    match = re.search(r"\[([^\]]+)\]", policy_raw)
+    if match:
+        return match.group(1)
+    return policy_raw.split()[0] if policy_raw.split() else None
+
+
+def format_brightness(brightness: dict) -> str:
+    if not brightness:
+        return "none"
+    parts = []
+    for name, values in brightness.items():
+        parts.append(
+            f"{name} {values.get('brightness')}/{values.get('max_brightness')}"
+        )
+    return ", ".join(parts)
+
+
+def format_sata(sata: dict) -> str:
+    hosts = sata.get("hosts", {}) if "hosts" in sata else sata
+    if not hosts:
+        return "none"
+    return ", ".join(
+        f"{host}={values.get('link_power_management_policy')}"
+        for host, values in hosts.items()
+    )
+
+
+def format_nvme_apst(nvme: dict) -> str:
+    value = nvme.get("default_ps_max_latency_us")
+    return f"default_ps_max_latency_us={value}" if value is not None else "nvme_core not loaded"
+
+
+def summarize(
+    static: dict,
+    start: dict,
+    end: dict,
+    duration_s: float,
+    suspended_s: float,
+    drain: dict,
+    residency: dict,
+    deepest: tuple[str | None, float | None],
+    wakeup_rows: list[dict],
+    interrupt_rows: list[dict],
+    powertop_result: dict,
+    issues: list[str],
+    scenario: str,
+    label: str,
+    minutes: int,
+    allow_short: bool,
+) -> str:
+    cpu = static.get("cpu", {})
+    drivers = ", ".join(cpu.get("drivers") or []) or "unknown"
+    governors = ", ".join(cpu.get("governors") or []) or "unknown"
+    lines = [
+        f"Power measurement: {scenario} (label: {label})",
+        f"Started: {start.get('captured_at')}",
+        f"Duration: {duration_s:.1f} s ({duration_s / 60.0:.1f} min), "
+        f"requested: {minutes} min, suspended: {suspended_s:.1f} s",
+        f"Valid: {'yes' if not issues else 'NO'}",
+    ]
+    if issues:
+        for issue in issues:
+            lines.append(f"  issue: {issue}")
+    if allow_short:
+        lines.append("  note: --allow-short-for-testing used; not a baseline run")
+    os_data = static.get("os", {})
+    lines.extend(
+        [
+            f"Machine: {os_data.get('sys_vendor')} {os_data.get('product_name')} "
+            f"({os_data.get('product_version')})",
+            f"OS: {os_data.get('os_release', {}).get('PRETTY_NAME')}; "
+            f"kernel {os_data.get('kernel')}",
+            f"CPU scaling driver: {drivers}",
+            f"CPU governor: {governors}",
+            f"Battery: {start.get('battery', {}).get('name')} "
+            f"({start.get('battery', {}).get('energy_source')}) "
+            f"{start.get('battery', {}).get('status')}; "
+            f"capacity {start.get('battery', {}).get('capacity_percent')}% -> "
+            f"{end.get('battery', {}).get('capacity_percent')}%",
+        ]
+    )
+    if drain.get("valid") or "delta_mWh" in drain:
+        lines.append(
+            f"Battery drain: {drain.get('delta_mWh', 0):.1f} mWh "
+            f"({drain.get('delta_Wh', 0):.3f} Wh), "
+            f"average {drain.get('average_mW', 0):.1f} mW "
+            f"({drain.get('average_W', 0):.3f} W)"
+        )
+    else:
+        lines.append(f"Battery drain: {drain.get('reason', 'unavailable')}")
+    if scenario == "suspend":
+        lines.append("C-state residency: n/a (suspend)")
+    elif residency:
+        parts = [
+            f"{name} {values['residency_percent']:.1f}%"
+            for name, values in residency.items()
+        ]
+        lines.append("C-state residency: " + ", ".join(parts))
+        if deepest[0] is not None:
+            lines.append(
+                f"Deepest C-state ({deepest[0]}): {deepest[1]:.1f}% residency"
+            )
+    else:
+        lines.append("C-state residency: unavailable (no cpuidle states found)")
+    lines.append(f"SATA ALPM: {format_sata(static.get('sata_alpm', {}))}")
+    lines.append(f"NVMe APST: {format_nvme_apst(static.get('nvme', {}))}")
+    pcie = static.get("pcie_aspm", {})
+    lines.append(
+        f"PCIe ASPM policy: {parse_active_aspm(pcie.get('policy_raw'))} "
+        f"(raw: {pcie.get('policy_raw')})"
+    )
+    lines.append(
+        f"Brightness: {format_brightness(start.get('brightness', {}))}"
+    )
+    rfkill = start.get("rfkill", {})
+    if rfkill.get("wifi_devices"):
+        lines.append(
+            f"Wi-Fi blocked: {rfkill.get('wifi_blocked')} "
+            f"({len(rfkill.get('wifi_devices', []))} wlan device(s))"
+        )
+    else:
+        lines.append("Wi-Fi: inactive (no wlan radio found)")
+    if powertop_result.get("available"):
+        if powertop_result.get("error"):
+            lines.append(
+                f"Powertop post-window ({powertop_result.get('requested_seconds')} s): "
+                f"FAILED - {powertop_result.get('error')}"
+            )
+        else:
+            lines.append(
+                f"Powertop post-window ({powertop_result.get('requested_seconds')} s): "
+                f"{powertop_result.get('csv')}"
+            )
+    else:
+        lines.append(
+            "Powertop post-window: not run ("
+            f"{powertop_result.get('error') or 'unavailable'})"
+        )
+    if wakeup_rows:
+        lines.append("Top wakeup_sources (delta):")
+        for row in wakeup_rows[:10]:
+            lines.append(
+                "  {name}: active={active_count} wakeups={wakeup_count} "
+                "events={event_count} total_time={total_time}".format(
+                    name=row.get("name"),
+                    active_count=row.get("active_count", 0),
+                    wakeup_count=row.get("wakeup_count", 0),
+                    event_count=row.get("event_count", 0),
+                    total_time=row.get("total_time", 0),
+                )
+            )
+    else:
+        lines.append("Top wakeup_sources: unavailable")
+    if interrupt_rows:
+        lines.append("Top interrupts (delta):")
+        for row in interrupt_rows[:10]:
+            lines.append(f"  {row['label']}: {row['delta']}")
+    else:
+        lines.append("Top interrupts: unavailable")
+    return "\n".join(lines) + "\n"
+
+
+def write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def unique_directory(root: Path, base: str) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    candidate = root / base
+    suffix = 2
+    while candidate.exists():
+        candidate = root / f"{base}-{suffix}"
+        suffix += 1
+    candidate.mkdir(parents=True)
+    return candidate
+
+
+def run_powertop(directory: Path, seconds: int) -> dict:
+    """Run powertop after the drain window, as a separate capture."""
+    result: dict = {
+        "available": False,
+        "requested_seconds": seconds,
+        "error": None,
+    }
+    if seconds <= 0:
+        result["error"] = "disabled (--powertop-seconds 0)"
+        return result
+    executable = shutil.which("powertop") or (
+        "/usr/sbin/powertop" if Path("/usr/sbin/powertop").exists() else None
+    )
+    if not executable:
+        result["error"] = "powertop not installed"
+        return result
+    csv_path = directory / "powertop.csv"
+    log_path = directory / "powertop.log"
+    result.update(
+        {
+            "available": True,
+            "csv": str(csv_path),
+            "log": str(log_path),
+            "csv_exists": False,
+        }
+    )
+    try:
+        with log_path.open("wb") as log:
+            completed = subprocess.run(
+                [executable, f"--time={seconds}", f"--csv={csv_path}"],
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                timeout=seconds + 60,
+            )
+    except subprocess.TimeoutExpired:
+        result["timed_out"] = True
+        result["error"] = f"timed out after {seconds + 60} s"
+    except OSError as error:
+        result["error"] = str(error)
+    else:
+        result["returncode"] = completed.returncode
+        result["timed_out"] = False
+        result["csv_exists"] = csv_path.exists() and csv_path.stat().st_size > 0
+        if completed.returncode != 0:
+            result["error"] = f"powertop exited with code {completed.returncode}"
+        elif not result["csv_exists"]:
+            result["error"] = "powertop did not write a non-empty CSV"
+    if result.get("error") and log_path.exists():
+        tail = read_text(log_path) or ""
+        if tail:
+            result["log_tail"] = tail[-500:]
+    return result
+
+
+def append_index(out_root: Path, row: dict) -> None:
+    columns = [
+        "timestamp_utc",
+        "label",
+        "hostname",
+        "machine",
+        "os",
+        "kernel",
+        "scenario",
+        "requested_minutes",
+        "duration_s",
+        "suspended_s",
+        "valid",
+        "battery_delta_mWh",
+        "average_mW",
+        "scaling_driver",
+        "governor",
+        "deepest_cstate",
+        "deepest_cstate_pct",
+        "pcie_aspm",
+        "sata_alpm",
+        "nvme_apst",
+        "brightness",
+        "wifi_blocked",
+        "top_wakeup",
+        "notes",
+        "folder",
+    ]
+    path = out_root / "index.tsv"
+    if not path.exists():
+        write_text(path, "\t".join(columns) + "\n")
+    def clean(value: object) -> str:
+        return str(value if value is not None else "").replace("\t", " ").replace("\n", " ")
+
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write("\t".join(clean(row.get(column)) for column in columns) + "\n")
+
+
+def write_snapshot(raw: dict, static: dict) -> None:
+    if static.get("command_files"):
+        for name, content in static["command_files"].items():
+            write_text(raw / name, content)
+    wakeup_raw = static.get("wakeup_sources", {}).get("raw")
+    if wakeup_raw:
+        write_text(raw / "wakeup-sources.txt", wakeup_raw + "\n")
+    write_text(raw / "snapshot.json", json.dumps(static, indent=2, sort_keys=True) + "\n")
+    battery = static.get("battery", {})
+    cpu = static.get("cpu", {})
+    lines = [
+        f"Power snapshot: {static.get('captured_at')} (label: {static.get('label_detected')})",
+        f"Machine: {static.get('os', {}).get('sys_vendor')} "
+        f"{static.get('os', {}).get('product_name')} "
+        f"({static.get('os', {}).get('product_version')})",
+        f"OS: {static.get('os', {}).get('os_release', {}).get('PRETTY_NAME')}; "
+        f"kernel {static.get('os', {}).get('kernel')}",
+        f"CPU scaling driver: {', '.join(cpu.get('drivers') or []) or 'unknown'}",
+        f"CPU governor: {', '.join(cpu.get('governors') or []) or 'unknown'}",
+        f"Available governors: "
+        f"{'; '.join(p.get('available_governors') or '' for p in cpu.get('policies', []))}",
+        "C-states: "
+        + ", ".join(
+            f"{state.get('name') or state.get('state')} "
+            f"(latency {state.get('latency_us')} us)"
+            for state in next(iter(static.get("cpuidle", {}).values()), [])
+        ),
+        f"Battery: {battery.get('name')} present={battery.get('present')} "
+        f"status={battery.get('status')} ac_online={battery.get('ac_online')} "
+        f"energy={battery.get('energy_uwh')} uWh "
+        f"({battery.get('energy_source')})",
+        f"Brightness: {format_brightness(static.get('brightness', {}))}",
+        "Wi-Fi: "
+        + (
+            f"blocked={static.get('rfkill', {}).get('wifi_blocked')}"
+            if static.get("rfkill", {}).get("wifi_devices")
+            else "inactive (no wlan radio found)"
+        ),
+        f"SATA ALPM: {format_sata(static.get('sata_alpm', {}))}",
+        f"NVMe APST: {format_nvme_apst(static.get('nvme', {}))}",
+        f"PCIe ASPM policy: {static.get('pcie_aspm', {}).get('policy_raw')}",
+        f"Stall log present: {static.get('stall_log_present')}",
+    ]
+    write_text(raw / "snapshot.txt", "\n".join(lines) + "\n")
+    print("\n".join(lines))
+    print(f"\nSnapshot written to {raw}")
+
+
+def command_snapshot(args: argparse.Namespace) -> int:
+    if os.geteuid() != 0 and Path(args.root) == Path("/"):
+        print(
+            "power-measure snapshot must be run as root (use sudo)",
+            file=sys.stderr,
+        )
+        return 2
+    paths = Paths(args.sysfs_root, args.proc_root, args.root)
+    try:
+        static = capture_static(paths, commands=True)
+    finally:
+        cleanup_paths(paths)
+    out_root = Path(args.out) if args.out else auto_out_root()
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+    label = safe_label(args.label or static.get("label_detected") or "unknown")
+    raw = unique_directory(out_root, f"snapshot-{stamp}-{label}")
+    write_snapshot(raw, static)
+    return 0
+
+
+def cleanup_paths(paths: Paths) -> None:
+    if paths.mounted_debugfs:
+        subprocess.run(
+            ["umount", str(paths.debugfs)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        paths.mounted_debugfs = False
+
+
+def command_run(args: argparse.Namespace) -> int:
+    if os.geteuid() != 0 and Path(args.root) == Path("/"):
+        print("power-measure run must be run as root (use sudo)", file=sys.stderr)
+        return 2
+    scenario = args.scenario
+    min_seconds = MIN_RUN_SECONDS
+    if args.powertop_seconds < 0:
+        print("--powertop-seconds must be zero or positive", file=sys.stderr)
+        return 2
+    if args.minutes < MIN_MINUTES and not args.allow_short_for_testing:
+        print(
+            f"--minutes must be at least {MIN_MINUTES}; a shorter run is not a "
+            "baseline (pass --allow-short-for-testing only for a smoke test)",
+            file=sys.stderr,
+        )
+        return 2
+    if args.minutes < 1:
+        print("--minutes must be positive", file=sys.stderr)
+        return 2
+    requested_seconds = args.minutes * 60
+    if args.allow_short_for_testing:
+        min_seconds = requested_seconds
+    powertop_seconds = args.powertop_seconds
+    if args.allow_short_for_testing and powertop_seconds > 0:
+        powertop_seconds = min(powertop_seconds, 5)
+    paths = Paths(args.sysfs_root, args.proc_root, args.root)
+    try:
+        static = capture_static(paths, commands=True)
+        label = safe_label(args.label or static.get("label_detected") or "unknown")
+        print("Capturing start state...")
+        start_wall = time.time()
+        start_boot = clock_boottime()
+        start_mono = time.monotonic()
+        start = capture_dynamic(paths, locate_debugfs=True)
+        start["captured_at"] = _datetime.datetime.fromtimestamp(
+            start_wall, _datetime.timezone.utc
+        ).isoformat(timespec="seconds")
+        issues = validate_preflight(start, static)
+        if issues:
+            print("Preflight failed; no measurement started:", file=sys.stderr)
+            for issue in issues:
+                print(f"  - {issue}", file=sys.stderr)
+            return 2
+        if args.settle_seconds > 0:
+            print(f"Waiting {args.settle_seconds} s for the system to settle...")
+            time.sleep(args.settle_seconds)
+            start_wall = time.time()
+            start_boot = clock_boottime()
+            start_mono = time.monotonic()
+            start = capture_dynamic(paths, locate_debugfs=True)
+            start["captured_at"] = _datetime.datetime.fromtimestamp(
+                start_wall, _datetime.timezone.utc
+            ).isoformat(timespec="seconds")
+            issues = validate_preflight(start, static)
+            if issues:
+                print("Preflight failed after settle; no measurement started:", file=sys.stderr)
+                for issue in issues:
+                    print(f"  - {issue}", file=sys.stderr)
+                return 2
+
+        out_root = Path(args.out) if args.out else auto_out_root()
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime(start_wall))
+        raw = unique_directory(out_root, f"{stamp}-{scenario}-{label}")
+        end_wall = start_wall
+        end_boot = start_boot
+        end_mono = start_mono
+        suspended_s = 0.0
+        powertop_result: dict = {
+            "available": False,
+            "requested_seconds": powertop_seconds,
+            "error": "not started",
+        }
+
+        if scenario in ("idle", "typing"):
+            end_at = _datetime.datetime.fromtimestamp(
+                start_wall + requested_seconds, _datetime.timezone.utc
+            ).astimezone()
+            if scenario == "idle":
+                print(
+                    "Idle measurement started: do nothing (do not touch the "
+                    f"keyboard or mouse). Ends at {end_at:%H:%M:%S}."
+                )
+            else:
+                print(
+                    "Typing measurement started: type steadily in the editor "
+                    f"until {end_at:%H:%M:%S}."
+                )
+            time.sleep(requested_seconds)
+            end_wall = time.time()
+            end_boot = clock_boottime()
+            end_mono = time.monotonic()
+        elif scenario == "suspend":
+            print(
+                "Suspending now. Close the lid or wait for sleep; wake the "
+                f"laptop after at least {args.minutes} minutes, then this "
+                "script finishes by itself."
+            )
+            before_boot_minus_mono = start_boot - start_mono
+            result = subprocess.run(["systemctl", "suspend"])
+            if result.returncode != 0:
+                print(
+                    f"systemctl suspend failed with exit code {result.returncode}",
+                    file=sys.stderr,
+                )
+                return 2
+            # systemctl can return before the system actually sleeps.  Wait
+            # until CLOCK_BOOTTIME - CLOCK_MONOTONIC has grown, which only
+            # happens after a real suspend/resume cycle.  The loop is frozen
+            # while the machine sleeps.
+            deadline = time.monotonic() + 120.0
+            while True:
+                now_boot = clock_boottime()
+                now_mono = time.monotonic()
+                suspended = (now_boot - now_mono) - before_boot_minus_mono
+                if suspended >= 1.0:
+                    break
+                if now_mono >= deadline:
+                    print(
+                        "The machine did not suspend within 120 s "
+                        "(or did not resume); no measurement recorded.",
+                        file=sys.stderr,
+                    )
+                    return 2
+                time.sleep(0.25)
+            if SETTLE_AFTER_RESUME_SECONDS > 0:
+                time.sleep(SETTLE_AFTER_RESUME_SECONDS)
+            end_wall = time.time()
+            end_boot = clock_boottime()
+            end_mono = time.monotonic()
+            suspended_s = (end_boot - end_mono) - before_boot_minus_mono
+        else:
+            print(f"unknown scenario {scenario}", file=sys.stderr)
+            return 2
+
+        # Close the drain window immediately: timestamps and the end snapshot
+        # must not be delayed by powertop or anything else.
+        end = capture_dynamic(paths, locate_debugfs=True)
+        end["captured_at"] = _datetime.datetime.fromtimestamp(
+            end_wall, _datetime.timezone.utc
+        ).isoformat(timespec="seconds")
+        if scenario in ("idle", "typing"):
+            powertop_result = run_powertop(raw, powertop_seconds)
+        elif scenario == "suspend":
+            powertop_result = {
+                "available": False,
+                "requested_seconds": 0,
+                "error": "not run for suspend (no wakeup attribution during S3)",
+            }
+        duration_s = max(0.0, end_boot - start_boot)
+        boot_extra = duration_s - max(0.0, end_mono - start_mono)
+        if scenario != "suspend" and boot_extra > 2.0:
+            issues = validate_postflight(
+                start,
+                end,
+                static,
+                duration_s,
+                suspended_s,
+                min_seconds,
+                args.allow_short_for_testing,
+                scenario,
+            )
+            issues.append(
+                f"the system suspended for {boot_extra:.1f} s during a "
+                f"{scenario} run; use the suspend scenario"
+            )
+        else:
+            issues = validate_postflight(
+                start,
+                end,
+                static,
+                duration_s,
+                suspended_s,
+                min_seconds,
+                args.allow_short_for_testing,
+                scenario,
+            )
+        drain = compute_drain(start["battery"], end["battery"], duration_s)
+        residency = residency_for_run(
+            start.get("cpuidle", {}),
+            end.get("cpuidle", {}),
+            duration_s,
+            scenario,
+        )
+        deepest = deepest_cstate(start.get("cpuidle", {}), residency)
+        wakeup_rows = wakeup_delta(
+            start["wakeup_sources"]["sources"], end["wakeup_sources"]["sources"]
+        )
+        interrupt_rows = interrupt_delta(start.get("interrupts", {}), end.get("interrupts", {}))
+        if not drain.get("valid", True) and "reason" not in drain:
+            issues.append("battery energy did not decrease")
+
+        raw.mkdir(parents=True, exist_ok=True)
+        for filename, content in (static.get("command_files") or {}).items():
+            write_text(raw / filename, content)
+        write_text(raw / "wakeup-sources.start.txt", start["wakeup_sources"].get("raw") or "")
+        write_text(raw / "wakeup-sources.end.txt", end["wakeup_sources"].get("raw") or "")
+        write_text(raw / "interrupts.start.txt", start.get("interrupts_raw") or "")
+        write_text(raw / "interrupts.end.txt", end.get("interrupts_raw") or "")
+
+        summary_text = summarize(
+            static,
+            start,
+            end,
+            duration_s,
+            suspended_s,
+            drain,
+            residency,
+            deepest,
+            wakeup_rows,
+            interrupt_rows,
+            powertop_result,
+            issues,
+            scenario,
+            label,
+            args.minutes,
+            args.allow_short_for_testing,
+        )
+        write_text(raw / "summary.txt", summary_text)
+        result_data = {
+            "metadata": {
+                "label": label,
+                "scenario": scenario,
+                "requested_minutes": args.minutes,
+                "powertop_seconds": powertop_seconds,
+                "allow_short_for_testing": args.allow_short_for_testing,
+                "started_at": start.get("captured_at"),
+                "ended_at": end.get("captured_at"),
+                "duration_s": duration_s,
+                "suspended_s": suspended_s,
+                "valid": not issues,
+                "issues": issues,
+            },
+            "static": static,
+            "start": start,
+            "end": end,
+            "drain": drain,
+            "cpuidle_residency": residency,
+            "cpuidle_residency_note": (
+                "n/a (suspend)" if scenario == "suspend" else None
+            ),
+            "deepest_cstate": {"name": deepest[0], "residency_percent": deepest[1]},
+            "wakeup_sources_delta": wakeup_rows,
+            "interrupt_delta": interrupt_rows,
+            "powertop": powertop_result,
+            "artifacts": sorted(p.name for p in raw.iterdir()),
+        }
+        write_text(
+            raw / "run.json",
+            json.dumps(result_data, indent=2, sort_keys=True) + "\n",
+        )
+        top_wakeup = wakeup_rows[0]["name"] if wakeup_rows else (
+            interrupt_rows[0]["label"] if interrupt_rows else ""
+        )
+        append_index(
+            out_root,
+            {
+                "timestamp_utc": start.get("captured_at"),
+                "label": label,
+                "hostname": static.get("os", {}).get("hostname"),
+                "machine": f"{static.get('os', {}).get('sys_vendor') or ''} "
+                f"{static.get('os', {}).get('product_name') or ''}".strip(),
+                "os": static.get("os", {}).get("os_release", {}).get("PRETTY_NAME"),
+                "kernel": static.get("os", {}).get("kernel"),
+                "scenario": scenario,
+                "requested_minutes": args.minutes,
+                "duration_s": round(duration_s, 1),
+                "suspended_s": round(suspended_s, 1),
+                "valid": "yes" if not issues else "no",
+                "battery_delta_mWh": round(drain.get("delta_mWh", 0), 1)
+                if "delta_mWh" in drain
+                else "",
+                "average_mW": round(drain.get("average_mW", 0), 1)
+                if "average_mW" in drain
+                else "",
+                "scaling_driver": ", ".join(static.get("cpu", {}).get("drivers") or []),
+                "governor": ", ".join(static.get("cpu", {}).get("governors") or []),
+                "deepest_cstate": deepest[0] or "",
+                "deepest_cstate_pct": round(deepest[1], 1)
+                if deepest[1] is not None
+                else "",
+                "pcie_aspm": parse_active_aspm(
+                    static.get("pcie_aspm", {}).get("policy_raw")
+                )
+                or "",
+                "sata_alpm": format_sata(static.get("sata_alpm", {})),
+                "nvme_apst": format_nvme_apst(static.get("nvme", {})),
+                "brightness": format_brightness(start.get("brightness", {})),
+                "wifi_blocked": (
+                    start.get("rfkill", {}).get("wifi_blocked")
+                    if start.get("rfkill", {}).get("wifi_devices")
+                    else "n/a (inactive)"
+                ),
+                "top_wakeup": top_wakeup,
+                "notes": "; ".join(issues)
+                + ("; allow-short-for-testing" if args.allow_short_for_testing else ""),
+                "folder": raw.name,
+            },
+        )
+        print()
+        print(summary_text)
+        print(f"Results written to {raw}")
+        print(f"Index: {out_root / 'index.tsv'}")
+        return 0 if not issues else 1
+    finally:
+        cleanup_paths(paths)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Repeatable laptop power measurement (see docs/power.md)."
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    snapshot = sub.add_parser(
+        "snapshot", help="record CPU/C-state/storage/ASPM/battery state only"
+    )
+    snapshot.add_argument("--out", help="output root (default: /data/power-logs or ~/power-logs)")
+    snapshot.add_argument("--label", help="label for this machine/image")
+    snapshot.add_argument("--sysfs-root", default="/sys", help=argparse.SUPPRESS)
+    snapshot.add_argument("--proc-root", default="/proc", help=argparse.SUPPRESS)
+    snapshot.add_argument("--root", default="/", help=argparse.SUPPRESS)
+    snapshot.set_defaults(func=command_snapshot)
+
+    run = sub.add_parser("run", help="measure idle, typing or suspend")
+    run.add_argument("scenario", choices=("idle", "typing", "suspend"))
+    run.add_argument("--minutes", type=int, default=MIN_MINUTES)
+    run.add_argument("--out", help="output root (default: /data/power-logs or ~/power-logs)")
+    run.add_argument("--label", help="label for this machine/image")
+    run.add_argument(
+        "--settle-seconds",
+        type=int,
+        default=0,
+        help="wait this many seconds before the measured interval",
+    )
+    run.add_argument(
+        "--powertop-seconds",
+        type=int,
+        default=30,
+        help="separate powertop capture after the drain window (default 30, 0 skips)",
+    )
+    run.add_argument(
+        "--allow-short-for-testing",
+        action="store_true",
+        help="allow a run shorter than 15 minutes (never use for a baseline)",
+    )
+    run.add_argument("--sysfs-root", default="/sys", help=argparse.SUPPRESS)
+    run.add_argument("--proc-root", default="/proc", help=argparse.SUPPRESS)
+    run.add_argument("--root", default="/", help=argparse.SUPPRESS)
+    run.set_defaults(func=command_run)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

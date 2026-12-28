@@ -1,0 +1,26 @@
+# Development image only (make image-power-dev). Never part of make image or
+# make release. Starts a root console on tty2 with the power measurement
+# script so it can be run on a real laptop without changing the editor.
+[Unit]
+Description=Carrel power measurement console (development image only)
+After=systemd-logind.service carrel-data-init.service
+Wants=systemd-logind.service
+Conflicts=getty@tty2.service
+ConditionPathExists=/dev/tty2
+
+[Service]
+Type=simple
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/lib/carrel/power-dev-console
+StandardInput=tty
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/tty2
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target
