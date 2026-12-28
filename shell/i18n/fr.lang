@@ -447,3 +447,22 @@ daemon.up_to_date = Déjà à jour.
 daemon.paired_with = Associé à {name}.
 daemon.offline_pair = Pas de connexion Wi-Fi. Connectez-vous avant d’associer.
 daemon.no_wifi = Pas de Wi-Fi. Ouvrez Wi-Fi pour choisir un réseau.
+
+# Trash
+hint.trash = Corbeille
+hint.empty_trash = Vider la corbeille
+button.empty_trash = Vider la corbeille
+palette.trash = Corbeille
+sheet.trash = Corbeille
+trash.title = Corbeille
+trash.empty = La corbeille est vide
+trash.empty_detail = Les fichiers supprimés restent ici jusqu’à ce que vous vidiez la corbeille.
+trash.leftovers = La corbeille contient des éléments non listés
+trash.leftovers_detail = Appuyez sur E pour vider la corbeille et les effacer.
+trash.empty_title = Vider la corbeille ?
+trash.empty_text = Tout ce qui est dans la corbeille est effacé et ne peut pas être annulé.
+trash.restored = Restauré dans {path}
+trash.emptied = Corbeille vidée
+trash.cannot_list = Impossible de lire la corbeille : {error}
+trash.cannot_restore = Impossible de restaurer : {error}
+trash.cannot_empty = Impossible de vider la corbeille : {error}

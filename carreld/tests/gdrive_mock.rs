@@ -227,6 +227,52 @@ async fn deleting_a_file_moves_it_to_the_deleted_folder() {
 }
 
 #[tokio::test]
+async fn restored_file_is_uploaded_again_and_not_deleted() {
+    let env = Env::new().await;
+    env.write("notes/a.md", "kept");
+    assert_eq!(
+        env.sync(&default_options(), None).await.unwrap().uploaded,
+        1
+    );
+
+    env.remove("notes/a.md");
+    let report = env.sync(&default_options(), None).await.unwrap();
+    assert_eq!(report.deleted, 1, "{report:?}");
+    assert!(env.mock.file("notes/a.md").is_none());
+    assert_eq!(env.mock.content(".deleted/a.md").as_deref(), Some("kept"));
+
+    // Restoring the document puts it back on the device; the next mirror
+    // uploads it as a live file and leaves the cloud copy in .deleted alone.
+    env.write("notes/a.md", "kept");
+    let report = env.sync(&default_options(), None).await.unwrap();
+    assert_eq!(report.uploaded, 1, "{report:?}");
+    assert_eq!(report.deleted, 0, "{report:?}");
+    assert_eq!(env.mock.content("notes/a.md").as_deref(), Some("kept"));
+    assert_eq!(env.mock.content(".deleted/a.md").as_deref(), Some("kept"));
+    let again = env.sync(&default_options(), None).await.unwrap();
+    assert!(again.is_noop(), "{again:?}");
+    assert_eq!(env.mock.content("notes/a.md").as_deref(), Some("kept"));
+
+    // Delete then restore before any mirror: the file is simply unchanged.
+    env.remove("notes/a.md");
+    env.write("notes/a.md", "kept");
+    let report = env.sync(&default_options(), None).await.unwrap();
+    assert_eq!(report.uploaded, 0, "{report:?}");
+    assert_eq!(report.unchanged, 1, "{report:?}");
+    assert_eq!(env.mock.content("notes/a.md").as_deref(), Some("kept"));
+
+    // A successful mirror consumes the restore markers it saw at start, while
+    // hidden temp files and later markers stay for the next sync.
+    let markers = env.writing.join(".carrel/restored");
+    fs::create_dir_all(&markers).unwrap();
+    fs::write(markers.join("100-0.json"), r#"{"paths":["notes/a.md"]}"#).unwrap();
+    fs::write(markers.join(".100-1.json.tmp"), "partial").unwrap();
+    env.sync(&default_options(), None).await.unwrap();
+    assert!(!markers.join("100-0.json").exists());
+    assert!(markers.join(".100-1.json.tmp").exists());
+}
+
+#[tokio::test]
 async fn an_api_error_mid_sync_is_safe_to_retry() {
     let env = Env::new().await;
     env.write("a.md", "alpha");

@@ -37,6 +37,7 @@ use crate::store::Store;
 use crate::sync::{Row, SyncPage};
 use crate::theme;
 use crate::time;
+use crate::trash::TrashPage;
 use crate::wifi::WifiPage;
 
 #[test]
@@ -66,6 +67,8 @@ fn gtk_scenarios() {
     opening_a_folder_starts_at_its_first_entry();
     new_file_from_files_lands_in_the_selected_folder();
     a_conflict_copy_offers_three_ways();
+    trash_restores_and_empties_from_files_and_palette();
+    trash_restore_finishes_a_pending_editor_rename();
     // --- UI round 5 (Editor, issue #32) ---
     the_document_is_named_quietly_on_the_page();
     the_bottom_line_dims_while_typing_and_comes_back();
@@ -1637,6 +1640,204 @@ fn a_conflict_copy_offers_three_ways() {
 
 /// The entry the writer can actually type into: hidden stack children keep
 /// their own `visible` flag, so mapped is the question that matters.
+/// Trash is one screen under Files (Ctrl+T) and the command palette. It lists
+/// deleted items with their original folder and date, restores without
+/// overwriting a clash, recreates folders, and empties only after the shared
+/// confirmation card (Cancel focused first).
+fn trash_restores_and_empties_from_files_and_palette() {
+    let shell = TestShell::new(
+        &[
+            ("Alpha.md", "# Alpha\n"),
+            ("Novel/Chapter one.md", "# Chapter one\n"),
+        ],
+        "Alpha.md",
+    );
+    let none = gdk::ModifierType::empty();
+    let ctrl = gdk::ModifierType::CONTROL_MASK;
+    let store = Store::open(&shell.root).expect("store");
+
+    // From Files, Ctrl+T opens the Trash; an empty trash is a state.
+    shell.press("Ctrl+O", gdk::Key::o, ctrl);
+    settle();
+    assert!(shell.has_label("Ctrl+T"), "Files hints Trash");
+    assert!(shell.has_label("Trash"), "Files hints Trash");
+    shell.press("Ctrl+T", gdk::Key::t, ctrl);
+    settle();
+    assert_eq!(shell.visible(), "trash");
+    assert!(shell.has_label("Trash is empty"));
+    assert!(shell.has_label("Deleted files stay here until you empty the trash."));
+
+    // From the command palette too.
+    shell.press("Esc", gdk::Key::Escape, none);
+    assert_eq!(shell.visible(), "editor");
+    shell.press("Ctrl+K", gdk::Key::k, ctrl);
+    shell.type_text("trash");
+    assert_eq!(shell.palette.selected_label().as_deref(), Some("Trash"));
+    shell.press("Enter", gdk::Key::Return, none);
+    settle();
+    assert_eq!(shell.visible(), "trash");
+
+    // Delete a nested document, then put a new one at the same path.
+    store
+        .delete(Path::new("Novel/Chapter one.md"))
+        .expect("delete");
+    std::fs::write(shell.root.join("Novel/Chapter one.md"), "new current").unwrap();
+
+    // Reopen Trash so the list refreshes.
+    shell.press("Esc", gdk::Key::Escape, none);
+    shell.press("Ctrl+K", gdk::Key::k, ctrl);
+    shell.type_text("trash");
+    shell.press("Enter", gdk::Key::Return, none);
+    settle();
+    assert!(shell.has_label("Chapter one"), "name without .md");
+    assert!(shell.has_label("Novel/"), "original folder");
+    assert!(
+        text_on_screen(shell.window.upcast_ref(), "Today") >= 1,
+        "deletion date"
+    );
+    assert!(shell.has_label("Restore"));
+
+    // Enter restores it under a free name; the existing file is untouched.
+    shell.press("Enter", gdk::Key::Return, none);
+    settle();
+    assert_eq!(
+        std::fs::read_to_string(shell.root.join("Novel/Chapter one.md")).unwrap(),
+        "new current"
+    );
+    assert_eq!(
+        std::fs::read_to_string(shell.root.join("Novel/Chapter one 2.md")).unwrap(),
+        "# Chapter one\n"
+    );
+    assert!(shell.has_label("Trash is empty"));
+    assert_eq!(shell.trash.len(), 0);
+
+    // A deleted folder is restored as a folder; missing parents are recreated.
+    std::fs::create_dir_all(shell.root.join("Letters/Part")).unwrap();
+    std::fs::write(shell.root.join("Letters/Part/one.md"), "one").unwrap();
+    store.delete(Path::new("Letters")).expect("delete folder");
+    shell.press("Esc", gdk::Key::Escape, none);
+    shell.press("Ctrl+K", gdk::Key::k, ctrl);
+    shell.type_text("trash");
+    shell.press("Enter", gdk::Key::Return, none);
+    settle();
+    assert!(shell.has_label("Letters/"));
+    shell.press("Enter", gdk::Key::Return, none);
+    settle();
+    assert_eq!(
+        std::fs::read_to_string(shell.root.join("Letters/Part/one.md")).unwrap(),
+        "one"
+    );
+
+    // Empty trash asks first, Cancel is focused, and only Right+Enter erases.
+    std::fs::write(shell.root.join("Gone.md"), "gone").unwrap();
+    store.delete(Path::new("Gone.md")).expect("delete");
+    shell.press("Esc", gdk::Key::Escape, none);
+    shell.press("Ctrl+K", gdk::Key::k, ctrl);
+    shell.type_text("trash");
+    shell.press("Enter", gdk::Key::Return, none);
+    settle();
+    assert!(shell.has_label("Gone"));
+    shell.press("E", gdk::Key::e, none);
+    wait_for_dialog_button("Empty trash");
+    assert!(has_dialog_label("Empty the trash?"));
+    assert!(has_dialog_label(
+        "Everything in the trash is erased and cannot be undone."
+    ));
+    shell.press("Enter", gdk::Key::Return, none);
+    assert!(!has_dialog_button("Empty trash"), "Enter cancelled");
+    assert!(shell.has_label("Gone"), "nothing was erased");
+
+    shell.press("E", gdk::Key::e, none);
+    wait_for_dialog_button("Empty trash");
+    shell.press("Right", gdk::Key::Right, none);
+    shell.press("Enter", gdk::Key::Return, none);
+    pump(|| !shell.trash.is_busy());
+    settle();
+    assert!(shell.has_label("Trash is empty"));
+    let left: Vec<_> = std::fs::read_dir(shell.root.join(".carrel/trash"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert!(left.is_empty(), "empty trash erased the entries");
+    assert!(shell.root.join("Alpha.md").is_file(), "writing stays");
+
+    // A stray leftover under the trash root is not listed, but E can clear it.
+    std::fs::write(shell.root.join(".carrel/trash/leftover.tmp"), "x").unwrap();
+    shell.press("Esc", gdk::Key::Escape, none);
+    shell.press("Ctrl+K", gdk::Key::k, ctrl);
+    shell.type_text("trash");
+    shell.press("Enter", gdk::Key::Return, none);
+    settle();
+    assert!(shell.has_label("Trash contains unlisted items"));
+    assert!(shell.trash.can_empty_for_test());
+    shell.press("E", gdk::Key::e, none);
+    wait_for_dialog_button("Empty trash");
+    shell.press("Right", gdk::Key::Right, none);
+    shell.press("Enter", gdk::Key::Return, none);
+    pump(|| !shell.trash.is_busy());
+    settle();
+    assert!(shell.has_label("Trash is empty"));
+    assert!(!shell.root.join(".carrel/trash/leftover.tmp").exists());
+
+    shell.press("Esc", gdk::Key::Escape, none);
+    assert_eq!(shell.visible(), "editor");
+}
+
+/// Restoring waits for a pending auto-rename of the open document, so the
+/// rename cannot overwrite the restored file.
+fn trash_restore_finishes_a_pending_editor_rename() {
+    let shell = TestShell::new(
+        &[
+            ("Alpha.md", "# Alpha\n"),
+            ("Restored.md", "old restored text\n"),
+        ],
+        "Alpha.md",
+    );
+    let none = gdk::ModifierType::empty();
+    let ctrl = gdk::ModifierType::CONTROL_MASK;
+    let store = Store::open(&shell.root).expect("store");
+    store.delete(Path::new("Restored.md")).expect("delete");
+
+    // A new untitled document whose first line would name it Restored.md.
+    shell.press("Ctrl+N", gdk::Key::n, ctrl);
+    settle();
+    shell.type_text("Restored");
+    std::thread::sleep(Duration::from_millis(1600));
+    shell.editor.maybe_name_untitled(false);
+
+    // Open Trash straight away and restore the deleted document.
+    shell.press("Ctrl+K", gdk::Key::k, ctrl);
+    shell.type_text("trash");
+    shell.press("Enter", gdk::Key::Return, none);
+    settle();
+    assert!(shell.has_label("Restored"));
+    shell.press("Enter", gdk::Key::Return, none);
+    settle();
+
+    let current = shell
+        .editor
+        .current_rel()
+        .expect("the new document still has a name");
+    let current_text = std::fs::read_to_string(shell.root.join(&current)).unwrap();
+    assert!(
+        current_text.contains("Restored"),
+        "the open document survived: {current:?} {current_text:?}"
+    );
+    let restored_text = std::fs::read_to_string(shell.root.join("Restored 2.md"))
+        .expect("the restored copy is under a unique name");
+    assert_eq!(restored_text, "old restored text\n");
+    assert_eq!(
+        std::fs::read_to_string(shell.root.join("Restored.md")).unwrap(),
+        current_text
+    );
+}
+
+fn has_dialog_label(text: &str) -> bool {
+    gtk::Window::list_toplevels()
+        .into_iter()
+        .any(|window| widget_has_label(window.upcast_ref(), text))
+}
+
 fn mapped_entry(widget: &gtk::Widget) -> Option<gtk::Entry> {
     if !widget.is_mapped() {
         return None;
@@ -2234,6 +2435,7 @@ struct TestShell {
     window: gtk::Window,
     editor: Rc<EditorPage>,
     files: Rc<FilesPage>,
+    trash: Rc<TrashPage>,
     quotes: Rc<QuotePalette>,
     palette: Rc<CommandPalette>,
     key_sheet: Rc<KeySheet>,
@@ -2305,6 +2507,7 @@ impl TestShell {
         let nav = Navigator::new(stack.clone());
         nav.attach(&editor);
         let files = FilesPage::new(store.clone(), Rc::clone(&editor), stack.clone());
+        let trash = TrashPage::new(store.clone(), Rc::clone(&editor), Rc::clone(&nav));
         let history = HistoryPage::new(
             client.clone(),
             Rc::clone(&nav),
@@ -2401,6 +2604,7 @@ impl TestShell {
 
         stack.add_named(&editor.widget, Some("editor"));
         stack.add_named(&files.widget, Some("files"));
+        stack.add_named(&trash.widget, Some("trash"));
         stack.add_named(&history.widget, Some("history"));
         stack.add_named(&sync.widget, Some("sync"));
         stack.add_named(&settings_page.widget, Some("settings"));
@@ -2443,6 +2647,7 @@ impl TestShell {
             Rc::clone(&nav),
             Rc::clone(&editor),
             Rc::clone(&files),
+            Rc::clone(&trash),
             history,
             Rc::clone(&quotes),
             Rc::clone(&sync),
@@ -2461,6 +2666,7 @@ impl TestShell {
             window,
             editor,
             files,
+            trash,
             quotes,
             palette,
             key_sheet,

@@ -7,12 +7,13 @@ pub mod journal;
 pub mod naming;
 pub mod stats;
 pub mod text;
+pub mod trash;
 
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
@@ -85,6 +86,8 @@ pub struct Entry {
 pub struct Store {
     root: Arc<PathBuf>,
     policy: SavePolicy,
+    /// Serializes trash delete/restore with the fast detach used by Empty trash.
+    trash_lock: Arc<Mutex<()>>,
 }
 
 impl Store {
@@ -97,10 +100,18 @@ impl Store {
         fs::create_dir_all(&root)?;
         fs::create_dir_all(root.join(".carrel").join("journal"))?;
         fs::create_dir_all(root.join(".carrel").join("trash"))?;
+        fs::create_dir_all(root.join(".carrel").join("restored"))?;
         Ok(Self {
             root: Arc::new(root),
             policy,
+            trash_lock: Arc::new(Mutex::new(())),
         })
+    }
+
+    pub(super) fn lock_trash(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.trash_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn open_default() -> io::Result<Self> {
@@ -248,46 +259,6 @@ impl Store {
                     fs::create_dir_all(parent)?;
                 }
                 let _ = fs::rename(old_journal, new_journal);
-            }
-        }
-        Ok(())
-    }
-
-    /// Delete by moving into `.carrel/trash/`. Nothing is ever destroyed by
-    /// the shell, so a mistaken delete can still be recovered.
-    pub fn delete(&self, rel: &Path) -> StoreResult<()> {
-        let source = self.resolve(rel)?;
-        if !source.exists() {
-            return Ok(());
-        }
-        let is_dir = source.is_dir();
-        let mut files = Vec::new();
-        if is_dir {
-            collect_files(&source, rel, &mut files)?;
-        } else {
-            files.push(rel.to_path_buf());
-        }
-
-        let stamp = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|duration| duration.as_millis().to_string())
-            .unwrap_or_else(|_| "0".to_owned());
-        let trash_root = self.carrel_dir().join("trash");
-        let trash_dir = fsutil::unique_path(&trash_root, &stamp, "");
-        fs::create_dir_all(&trash_dir)?;
-
-        let target = trash_dir.join(rel);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::rename(&source, &target)?;
-        fsutil::sync_dir(&trash_dir)?;
-
-        for (index, file_rel) in files.iter().enumerate() {
-            let journal = self.journal_path(file_rel);
-            if journal.exists() {
-                let name = format!("{index:02}-{}", document::journal_id(file_rel));
-                let _ = fs::rename(&journal, trash_dir.join(name));
             }
         }
         Ok(())

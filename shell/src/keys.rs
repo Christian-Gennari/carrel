@@ -23,6 +23,7 @@ use crate::palette::{CommandPalette, KeySheet, RenameSheet};
 use crate::quotes::QuotePalette;
 use crate::settings_page::SettingsPage;
 use crate::sync::SyncPage;
+use crate::trash::TrashPage;
 use crate::wifi::WifiPage;
 
 /// Every page the dispatcher can reach, plus the stack that says which one is
@@ -32,6 +33,7 @@ pub struct Keys {
     nav: Rc<Navigator>,
     editor: Rc<EditorPage>,
     files: Rc<FilesPage>,
+    trash: Rc<TrashPage>,
     history: Rc<HistoryPage>,
     quotes: Rc<QuotePalette>,
     sync: Rc<SyncPage>,
@@ -51,6 +53,7 @@ impl Keys {
         nav: Rc<Navigator>,
         editor: Rc<EditorPage>,
         files: Rc<FilesPage>,
+        trash: Rc<TrashPage>,
         history: Rc<HistoryPage>,
         quotes: Rc<QuotePalette>,
         sync: Rc<SyncPage>,
@@ -67,6 +70,7 @@ impl Keys {
             nav,
             editor,
             files,
+            trash,
             history,
             quotes,
             sync,
@@ -92,6 +96,7 @@ impl Keys {
     fn dialog_open(&self) -> bool {
         match self.visible().as_str() {
             "files" => self.files.is_dialog_open(),
+            "trash" => self.trash.is_dialog_open(),
             "history" => self.history.is_dialog_open(),
             "sync" => self.sync.is_dialog_open(),
             "wifi" => self.wifi.is_dialog_open(),
@@ -186,6 +191,7 @@ impl Keys {
 
         match visible.as_str() {
             "files" => self.files.handle_key(keyval, state),
+            "trash" => self.trash.handle_key(keyval, state),
             "history" => self.history.handle_key(keyval, state),
             "sync" => self.sync.handle_key(keyval, state),
             "settings" => self.settings_page.handle_key(keyval, state),

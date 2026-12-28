@@ -447,3 +447,22 @@ daemon.up_to_date = Al bijgewerkt.
 daemon.paired_with = Gekoppeld met {name}.
 daemon.offline_pair = Geen wifi-verbinding. Verbind eerst voordat je koppelt.
 daemon.no_wifi = Geen wifi. Open Wifi om een netwerk te kiezen.
+
+# Trash
+hint.trash = Prullenbak
+hint.empty_trash = Prullenbak legen
+button.empty_trash = Prullenbak legen
+palette.trash = Prullenbak
+sheet.trash = Prullenbak
+trash.title = Prullenbak
+trash.empty = De prullenbak is leeg
+trash.empty_detail = Verwijderde bestanden blijven hier totdat je de prullenbak leegt.
+trash.leftovers = De prullenbak bevat niet-vermelde items
+trash.leftovers_detail = Druk op E om de prullenbak te legen en ze te wissen.
+trash.empty_title = Prullenbak legen?
+trash.empty_text = Alles in de prullenbak wordt gewist en dit kan niet ongedaan worden gemaakt.
+trash.restored = Teruggezet naar {path}
+trash.emptied = Prullenbak geleegd
+trash.cannot_list = Kan de prullenbak niet lezen: {error}
+trash.cannot_restore = Kan niet terugzetten: {error}
+trash.cannot_empty = Kan de prullenbak niet legen: {error}

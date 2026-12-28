@@ -447,3 +447,22 @@ daemon.up_to_date = Zaten güncel.
 daemon.paired_with = {name} ile eşleştirildi.
 daemon.offline_pair = Wi-Fi bağlantısı yok. Eşleştirmeden önce bağlanın.
 daemon.no_wifi = Wi-Fi yok. Ağ seçmek için Wi-Fi'yi açın.
+
+# Trash
+hint.trash = Çöp kutusu
+hint.empty_trash = Çöp kutusunu boşalt
+button.empty_trash = Çöp kutusunu boşalt
+palette.trash = Çöp kutusu
+sheet.trash = Çöp kutusu
+trash.title = Çöp kutusu
+trash.empty = Çöp kutusu boş
+trash.empty_detail = Silinen dosyalar, çöp kutusunu boşaltana kadar burada kalır.
+trash.leftovers = Çöp kutusunda listelenmeyen öğeler var
+trash.leftovers_detail = Çöp kutusunu boşaltmak ve temizlemek için E tuşuna bas.
+trash.empty_title = Çöp kutusu boşaltılsın mı?
+trash.empty_text = Çöp kutusundaki her şey yok edilir ve bu işlem geri alınamaz.
+trash.restored = {path} konumuna geri yüklendi
+trash.emptied = Çöp kutusu boşaltıldı
+trash.cannot_list = Çöp kutusu okunamıyor: {error}
+trash.cannot_restore = Geri yüklenemiyor: {error}
+trash.cannot_empty = Çöp kutusu boşaltılamıyor: {error}

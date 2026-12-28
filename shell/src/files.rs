@@ -40,10 +40,10 @@ enum Target {
 /// The five hints spec/03-ui.md asks for, most useful first. Esc is implied.
 const HINTS: [(&str, &str); 5] = [
     ("Enter", "hint.open"),
-    ("Type", "hint.search"),
     ("F2", "hint.rename"),
     ("Shift+M", "hint.move_doc"),
     ("Del", "hint.delete"),
+    ("Ctrl+T", "hint.trash"),
 ];
 const MOVE_HINTS: [(&str, &str); 3] = [
     ("Enter", "hint.move_here"),
@@ -212,6 +212,10 @@ impl FilesPage {
         }
         if control && key == gdk::Key::o {
             self.show_editor();
+            return glib::Propagation::Stop;
+        }
+        if control && key == gdk::Key::t {
+            self.stack.set_visible_child_name("trash");
             return glib::Propagation::Stop;
         }
 

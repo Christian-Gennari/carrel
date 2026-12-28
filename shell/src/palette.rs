@@ -52,6 +52,7 @@ const PALETTE_HINTS: [(&str, &str); 3] = [
 pub enum Action {
     NewFile,
     OpenFiles,
+    Trash,
     RenameFile,
     InsertQuote,
     SyncNow,
@@ -120,6 +121,7 @@ pub fn actions(settings: &Settings, update: Option<&str>) -> Vec<PaletteRow> {
     add(tr("palette.shortcuts"), "Ctrl+/", Action::KeySheet);
 
     // The rest of the keys table, then the direct values.
+    add(tr("palette.trash"), "", Action::Trash);
     add(
         tr("palette.rename_current"),
         "Ctrl+Shift+R",
@@ -583,6 +585,7 @@ impl CommandPalette {
                 }
             }
             Action::OpenFiles => self.nav.show("files"),
+            Action::Trash => self.nav.show("trash"),
             Action::RenameFile => self.rename.open(),
             Action::InsertQuote => {
                 self.nav.show_editor();
@@ -871,6 +874,7 @@ const FILES: &[(&str, &str)] = &[
     ("Enter", "sheet.open"),
     ("F2", "sheet.rename"),
     ("Del", "sheet.delete"),
+    ("Ctrl+T", "sheet.trash"),
 ];
 
 const SYNC_AND_EXPORT: &[(&str, &str)] = &[

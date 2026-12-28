@@ -6,7 +6,7 @@
 //! version is written next to it as
 //! `name (conflict YYYY-MM-DD HHMM from <source>).md`, then both are pushed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -118,6 +118,7 @@ pub async fn sync_once(
     let state = SyncState::from_dir(state_dir)?;
     fs::create_dir_all(writing_dir)
         .with_context(|| format!("create writing directory {}", writing_dir.display()))?;
+    let (restored_markers, restored) = load_restored_markers(writing_dir);
 
     let mut run = Run {
         client,
@@ -128,10 +129,13 @@ pub async fn sync_once(
         report: SyncReport::default(),
         ops: 0,
         now: now_unix(),
+        restored_markers,
+        restored,
     };
 
     run.pull().await?;
     run.push().await?;
+    run.clear_restored_markers()?;
     // The library is part of the same network window. A 404 is not an error:
     // self-hosted servers have no library and the palette says so.
     let library = crate::library::sync_library(&run.client, state_dir).await?;
@@ -152,6 +156,10 @@ struct Run<'a> {
     report: SyncReport,
     ops: usize,
     now: i64,
+    /// Exact marker file names present when this sync started.
+    restored_markers: Vec<String>,
+    /// Relative paths restored from the trash before this sync.
+    restored: BTreeSet<String>,
 }
 
 impl Run<'_> {
@@ -319,11 +327,21 @@ impl Run<'_> {
                 Ok(())
             }
             Some(content) if content_hash(content.as_bytes()) == state.hash => {
-                self.remove_local(&state.path)?;
-                self.state.mark_deleted(entry.file_id, entry.rev)?;
-                self.report.deleted_local += 1;
-                self.tick()?;
-                Ok(())
+                let restored_now = self.restored.contains(&state.path)
+                    || load_restored_markers(&self.dir).1.contains(&state.path);
+                if restored_now {
+                    // The file came back from the device trash, possibly while
+                    // this sync was already in flight. Keep it and let the push
+                    // phase upload it as a new live file.
+                    self.state.mark_deleted(entry.file_id, entry.rev)?;
+                    Ok(())
+                } else {
+                    self.remove_local(&state.path)?;
+                    self.state.mark_deleted(entry.file_id, entry.rev)?;
+                    self.report.deleted_local += 1;
+                    self.tick()?;
+                    Ok(())
+                }
             }
             Some(_) => {
                 // Local edits versus remote deletion: keep the local text and
@@ -625,6 +643,29 @@ impl Run<'_> {
         Ok(())
     }
 
+    /// Remove only the exact restore markers loaded at sync start. A restore
+    /// that happened during this sync keeps its marker for the next sync.
+    fn clear_restored_markers(&self) -> Result<()> {
+        if self.restored_markers.is_empty() {
+            return Ok(());
+        }
+        let dir = self.dir.join(".carrel").join("restored");
+        for name in &self.restored_markers {
+            let path = dir.join(name);
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("remove {}", path.display()));
+                }
+            }
+        }
+        if let Ok(directory) = fs::File::open(&dir) {
+            let _ = directory.sync_all();
+        }
+        Ok(())
+    }
+
     fn read_local(&self, relative: &str) -> Result<Option<String>> {
         let target = self.dir.join(relative);
         match fs::read_to_string(&target) {
@@ -641,6 +682,49 @@ impl Run<'_> {
     fn remove_local(&self, relative: &str) -> Result<()> {
         remove_file(&self.dir, relative)
     }
+}
+
+#[derive(serde::Deserialize)]
+struct RestoredMarker {
+    #[serde(default)]
+    paths: Vec<String>,
+}
+
+/// Snapshot the restore markers present at sync start: exact file names and
+/// the valid Markdown paths they restore.
+fn load_restored_markers(writing_dir: &Path) -> (Vec<String>, BTreeSet<String>) {
+    let mut names = Vec::new();
+    let mut paths = BTreeSet::new();
+    let dir = writing_dir.join(".carrel").join("restored");
+    let Ok(read_dir) = fs::read_dir(&dir) else {
+        return (names, paths);
+    };
+    for item in read_dir.flatten() {
+        let name = item.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = item.path();
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(marker) = serde_json::from_slice::<RestoredMarker>(&bytes) else {
+            continue;
+        };
+        for restored in marker.paths {
+            if validate_path(&restored).is_ok() {
+                paths.insert(restored);
+            }
+        }
+        names.push(name);
+    }
+    (names, paths)
 }
 
 struct LocalFile {
@@ -845,5 +929,69 @@ mod tests {
         remove_file(dir.path(), "a/b/c.md").unwrap();
         assert!(!dir.path().join("a").exists());
         assert!(dir.path().exists());
+    }
+
+    #[tokio::test]
+    async fn marker_written_after_sync_start_prevents_remote_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let writing = dir.path().join("writing");
+        let state_dir = dir.path().join("state");
+        fs::create_dir_all(&writing).unwrap();
+        fs::write(writing.join("Notes.md"), "original\n").unwrap();
+        let mut state = SyncState::from_dir(&state_dir).unwrap();
+        let file_id = Uuid::now_v7();
+        let hash = content_hash(b"original\n");
+        state
+            .upsert(&FileState {
+                file_id,
+                path: "Notes.md".into(),
+                rev: 1,
+                hash: hash.clone(),
+                deleted: false,
+                modified_at: 1,
+            })
+            .unwrap();
+        let client =
+            HttpClient::new("https://example.test", crate::tls::TlsMode::AcceptAny).unwrap();
+        let options = SyncOptions::default();
+        let (names, restored) = load_restored_markers(&writing);
+        assert!(names.is_empty());
+        assert!(restored.is_empty());
+        let mut run = Run {
+            client,
+            state,
+            dir: writing.clone(),
+            source: "test".into(),
+            options: &options,
+            report: SyncReport::default(),
+            ops: 0,
+            now: 2,
+            restored_markers: names,
+            restored,
+        };
+
+        let marker_dir = writing.join(".carrel/restored");
+        fs::create_dir_all(&marker_dir).unwrap();
+        fs::write(marker_dir.join("mid.json"), br#"{"paths":["Notes.md"]}"#).unwrap();
+        let entry = FileEntry {
+            file_id,
+            path: "Notes.md".into(),
+            hash,
+            rev: 2,
+            deleted: true,
+            modified_at: 3,
+        };
+        run.handle_remote_deleted(&entry).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(writing.join("Notes.md")).unwrap(),
+            "original\n",
+            "the restored file must not be removed"
+        );
+        assert_eq!(run.report.deleted_local, 0);
+        assert!(run.state.file_by_id(file_id).unwrap().unwrap().deleted);
+        assert!(
+            marker_dir.join("mid.json").exists(),
+            "a marker created during sync stays for the next sync"
+        );
     }
 }

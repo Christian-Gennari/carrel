@@ -447,3 +447,22 @@ daemon.up_to_date = Già aggiornato.
 daemon.paired_with = Abbinato a {name}.
 daemon.offline_pair = Nessuna connessione Wi-Fi. Collegati prima di abbinare.
 daemon.no_wifi = Nessun Wi-Fi. Apri Wi-Fi per scegliere una rete.
+
+# Trash
+hint.trash = Cestino
+hint.empty_trash = Svuota cestino
+button.empty_trash = Svuota cestino
+palette.trash = Cestino
+sheet.trash = Cestino
+trash.title = Cestino
+trash.empty = Il cestino è vuoto
+trash.empty_detail = I file eliminati restano qui finché non svuoti il cestino.
+trash.leftovers = Il cestino contiene elementi non elencati
+trash.leftovers_detail = Premi E per svuotare il cestino e rimuoverli.
+trash.empty_title = Svuotare il cestino?
+trash.empty_text = Tutto ciò che è nel cestino viene cancellato e l’operazione non può essere annullata.
+trash.restored = Ripristinato in {path}
+trash.emptied = Cestino svuotato
+trash.cannot_list = Impossibile leggere il cestino: {error}
+trash.cannot_restore = Impossibile ripristinare: {error}
+trash.cannot_empty = Impossibile svuotare il cestino: {error}
