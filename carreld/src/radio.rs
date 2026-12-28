@@ -529,14 +529,15 @@ mod tests {
         manager.open_window(Duration::from_millis(800)).unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(manager.is_on(), "extension keeps the window open");
+        assert!(!fake.is_blocked(), "the radio stays on before the deadline");
         tokio::time::timeout(Duration::from_secs(5), async {
-            while manager.is_on() {
+            while !fake.is_blocked() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .expect("the extended window expires at its new deadline");
-        assert!(fake.is_blocked(), "the radio is blocked after expiry");
+        assert!(!manager.is_on());
         watcher.abort();
     }
 
@@ -550,13 +551,13 @@ mod tests {
         manager.open_window(Duration::from_millis(200)).unwrap();
         assert!(manager.is_on());
         tokio::time::timeout(Duration::from_secs(5), async {
-            while manager.is_on() {
+            while !fake.is_blocked() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .expect("a window opened after idle expires");
-        assert!(fake.is_blocked());
+        assert!(!manager.is_on());
         watcher.abort();
     }
 }
