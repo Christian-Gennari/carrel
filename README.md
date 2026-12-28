@@ -45,6 +45,43 @@ Open the lid and the cursor is on screen, at the last word you wrote. Carrel
 runs one app, and that app is a Markdown editor. There is no browser to open
 and no desktop to arrange.
 
+## The editor
+
+The editor is Carrel's own app: Rust with GTK4 on GtkSourceView, with inline
+Markdown styling (no split preview). It is not a wrapped web editor or a
+borrowed program.
+
+- **Nothing is lost.** No keystroke older than one second is lost on a power
+  cut or crash.
+- **Version history.** Every past version of a file can be restored from the
+  History screen.
+- **Quotes at `@`.** Type `@` (or press `Ctrl+'`) to insert a passage from
+  your library with its citation.
+- **Export on the device.** Write to a USB drive in Markdown, text, Word,
+  OpenDocument, PDF, HTML or EPUB with no account and no network.
+
+## Security
+
+Carrel is built around a small, fixed system that stays the same while you
+write.
+
+- **Read-only system.** The operating system is a read-only erofs image checked
+  by dm-verity on every boot. Updates replace it in the spare slot.
+- **Signed updates.** Installed devices download signed A/B systemd-sysupdate
+  payloads from GitHub Releases during a sync. The new system is written to
+  the spare slot, and a failed update boots the previous system automatically.
+- **Secure Boot on PCs.** Carrel boots through Debian's signed `shim`,
+  `systemd-boot` and kernel, so Secure Boot can stay on.
+- **Wi-Fi off by default.** The Wi-Fi radio is blocked with rfkill except
+  during a sync, pairing or Wi-Fi setup that you start.
+- **Known limits.** The initrd and the boot entry's `roothash=` on the FAT ESP
+  are not signed by Debian's chain, so someone with physical access can
+  replace them. Drafts in `/data/writing` are plain, unencrypted files on ext4
+  today. The Mac image boots through unsigned GRUB and does not use Secure
+  Boot.
+
+More detail: [image/README.md](image/README.md).
+
 ## Why Carrel
 
 - **One app owns the screen.** No desktop, launcher, browser or app switching.
