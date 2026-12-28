@@ -1701,6 +1701,11 @@ impl EditorPage {
     }
 
     #[cfg(test)]
+    pub(crate) fn is_untitled(&self) -> bool {
+        self.untitled.get()
+    }
+
+    #[cfg(test)]
     pub(crate) fn bottom_line_text(&self) -> String {
         self.status.text().to_string()
     }
@@ -1919,6 +1924,10 @@ impl EditorPage {
             if let Err(error) = self.store.set_last_file(Some(&rel)) {
                 eprintln!("carrel: could not remember last file: {error}");
             }
+            let untitled = rel
+                .file_stem()
+                .is_some_and(|stem| stem.to_string_lossy().starts_with("Untitled"));
+            self.untitled.set(untitled);
             *self.current.borrow_mut() = Some(rel);
             self.update_document_name();
         }
@@ -1996,6 +2005,11 @@ impl EditorPage {
         if !self.untitled.get() || self.renaming.get() {
             return;
         }
+        // While a save or rename is failing, auto-naming waits for space
+        // instead of retrying every second and flipping the path.
+        if !force && self.save_error.get() {
+            return;
+        }
         if !force && self.last_edit_at.get().elapsed() < Duration::from_millis(1500) {
             return;
         }
@@ -2045,6 +2059,7 @@ impl EditorPage {
                     self.refresh_storage();
                     return;
                 }
+                self.save_error.set(false);
             }
         }
         *self.current.borrow_mut() = Some(target.clone());
@@ -2115,13 +2130,27 @@ impl EditorPage {
                 }
             }
             Err(error) => {
-                if let Ok(doc) = self.store.open_document(&source) {
-                    *self.doc.borrow_mut() = Some(doc);
+                let rename_error = trf("editor.cannot_rename", &[("error", &error.to_string())]);
+                match self.store.open_document(&source) {
+                    Ok(doc) => {
+                        *self.doc.borrow_mut() = Some(doc);
+                        Err(rename_error)
+                    }
+                    Err(reopen_error) => {
+                        self.save_error.set(true);
+                        self.refresh_status();
+                        Err(format!(
+                            "{rename_error}; {}",
+                            trf(
+                                "editor.cannot_reopen",
+                                &[
+                                    ("path", &source.display().to_string()),
+                                    ("error", &reopen_error.to_string()),
+                                ]
+                            )
+                        ))
+                    }
                 }
-                Err(trf(
-                    "editor.cannot_rename",
-                    &[("error", &error.to_string())],
-                ))
             }
         }
     }

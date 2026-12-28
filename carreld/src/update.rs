@@ -219,6 +219,17 @@ impl HttpFetch {
         {
             return Ok(None);
         }
+        if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            let total = response
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(content_range_total);
+            if total == Some(0) {
+                return Ok(Some(0));
+            }
+            bail!("ask the size of {name}: HTTP {}", status.as_u16());
+        }
         if !status.is_success() {
             bail!("ask the size of {name}: HTTP {}", status.as_u16());
         }
@@ -250,15 +261,28 @@ fn header_u64(
 }
 
 fn content_range_total(value: &str) -> Option<u64> {
-    value.rsplit_once('/')?.1.trim().parse::<u64>().ok()
+    let rest = value.strip_prefix("bytes ")?;
+    let (_, total) = rest.rsplit_once('/')?;
+    total.trim().parse::<u64>().ok()
 }
 
-/// Space needed before starting the download: payload plus the margin, or the
-/// conservative floor when the server did not report a size.
-fn required_space(payload_bytes: Option<u64>) -> u64 {
-    match payload_bytes {
-        Some(bytes) => bytes.saturating_add(UPDATE_SPACE_MARGIN),
-        None => MIN_UNKNOWN_PAYLOAD_SPACE,
+/// Sum of the files whose sizes were reported, plus whether any required file
+/// had an unknown size.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PayloadSizes {
+    known: u64,
+    any_unknown: bool,
+}
+
+/// Space needed before starting the download: known bytes plus the margin.
+/// When some file's size is unknown, never fall below the conservative floor,
+/// but do not discard sizes that were reported.
+fn needed_space(payload: PayloadSizes) -> u64 {
+    let with_margin = payload.known.saturating_add(UPDATE_SPACE_MARGIN);
+    if payload.any_unknown {
+        with_margin.max(MIN_UNKNOWN_PAYLOAD_SPACE)
+    } else {
+        with_margin
     }
 }
 
@@ -375,27 +399,26 @@ impl Updater {
             .with_context(|| format!("check free space on {}", path.display()))
     }
 
-    /// Total bytes the release files will take in the staging directory, or
-    /// `None` when a 2xx server omitted both size headers.
+    /// Total bytes the release files will take in the staging directory. Files
+    /// with a known size are summed even when another file's size is unknown.
     fn update_payload_bytes(
         &self,
         http: &HttpFetch,
         url: &str,
         version: &str,
         other_slot: char,
-    ) -> Result<Option<u64>> {
+    ) -> Result<PayloadSizes> {
         let manifest = self.fetch_manifest(http, url)?;
         let names = manifest_names(&manifest)?;
         let required = required_payload_files(&names, version, other_slot)?;
-        let mut total = 0u64;
-        let mut unknown = false;
+        let mut sizes = PayloadSizes::default();
         for name in &required {
             match self.content_length(http, url, name)? {
-                Some(size) => total = total.saturating_add(size),
-                None => unknown = true,
+                Some(size) => sizes.known = sizes.known.saturating_add(size),
+                None => sizes.any_unknown = true,
             }
         }
-        Ok((!unknown).then_some(total))
+        Ok(sizes)
     }
 
     /// Check the release URL and download the newest release into the staging
@@ -460,7 +483,7 @@ impl Updater {
 
         // Refuse a download that cannot fit before systemd-sysupdate starts,
         // so the last free bytes are not consumed by a partial payload.
-        let payload_bytes = match (|| -> Result<Option<u64>> {
+        let payload_bytes = match (|| -> Result<PayloadSizes> {
             let http = HttpFetch::new()?;
             self.update_payload_bytes(&http, &url, &version, other)
         })() {
@@ -474,7 +497,7 @@ impl Updater {
                 bail!("{message}");
             }
         };
-        let needed = required_space(payload_bytes);
+        let needed = needed_space(payload_bytes);
         // systemd-sysupdate writes regular files directly into `staged`, so
         // the free space that matters is the staging filesystem's.
         let available_bytes = match self.available_space(&staged) {
@@ -1157,10 +1180,37 @@ ffff  carrel-kernel-6.12.116+deb13-amd64.tar\n";
     }
 
     #[test]
-    fn required_space_uses_the_margin_or_the_unknown_floor() {
-        assert_eq!(required_space(Some(100 * 1024 * 1024)), 164 * 1024 * 1024);
-        assert_eq!(required_space(None), MIN_UNKNOWN_PAYLOAD_SPACE);
+    fn needed_space_keeps_known_sizes_above_the_unknown_floor() {
+        assert_eq!(
+            needed_space(PayloadSizes {
+                known: 100 * 1024 * 1024,
+                any_unknown: false,
+            }),
+            164 * 1024 * 1024
+        );
+        assert_eq!(
+            needed_space(PayloadSizes {
+                known: 0,
+                any_unknown: true,
+            }),
+            MIN_UNKNOWN_PAYLOAD_SPACE
+        );
         assert_eq!(MIN_UNKNOWN_PAYLOAD_SPACE, 512 * 1024 * 1024);
+        let known = 700 * 1024 * 1024;
+        assert_eq!(
+            needed_space(PayloadSizes {
+                known,
+                any_unknown: true,
+            }),
+            known + UPDATE_SPACE_MARGIN,
+            "a known 700 MB file is not reduced to the 512 MB floor"
+        );
+        assert!(
+            needed_space(PayloadSizes {
+                known,
+                any_unknown: true
+            }) > MIN_UNKNOWN_PAYLOAD_SPACE
+        );
     }
 
     #[test]
@@ -1264,7 +1314,13 @@ ffff  carrel-kernel-6.12.116+deb13-amd64.tar\n";
             http.content_length(&server.url(), "asset.raw").unwrap(),
             None
         );
-        assert_eq!(required_space(None), MIN_UNKNOWN_PAYLOAD_SPACE);
+        assert_eq!(
+            needed_space(PayloadSizes {
+                known: 0,
+                any_unknown: true,
+            }),
+            MIN_UNKNOWN_PAYLOAD_SPACE
+        );
     }
 
     #[test]
@@ -1314,6 +1370,43 @@ ffff  carrel-kernel-6.12.116+deb13-amd64.tar\n";
     }
 
     #[test]
+    fn local_http_known_root_size_is_kept_when_another_file_is_unknown() {
+        let manifest = TEST_MANIFEST.to_owned();
+        let server = TestServer::start(move |method, path, _| match (method, path) {
+            ("GET", "/SHA256SUMS") => TestResponse::new(200).body(manifest.clone()),
+            ("HEAD", "/carrel-root-0.3.0.raw") => {
+                TestResponse::new(200).header("Content-Length", (700 * 1024 * 1024).to_string())
+            }
+            ("HEAD", "/carrel-verity-0.3.0.raw") => TestResponse::new(200).without_length(),
+            ("HEAD", _) => TestResponse::new(200).header("Content-Length", "10"),
+            ("GET", "/carrel-verity-0.3.0.raw") => TestResponse::new(200).without_length(),
+            _ => TestResponse::new(404),
+        });
+        let temp = TempDir::new().unwrap();
+        let updater = Updater {
+            dir: temp.path().join("update"),
+            url: Some(server.url()),
+            sysupdate: PathBuf::from("/bin/false"),
+            systemctl: PathBuf::from("/bin/false"),
+            slot: Some('a'),
+            running: Some("0.2.10".into()),
+            manifest_sizes: None,
+            free_space: None,
+        };
+        let http = HttpFetch::new().unwrap();
+        let payload = updater
+            .update_payload_bytes(&http, &server.url(), "0.3.0", 'b')
+            .unwrap();
+        assert!(payload.any_unknown);
+        assert!(payload.known >= 700 * 1024 * 1024);
+        let needed = needed_space(payload);
+        assert!(
+            needed >= 700 * 1024 * 1024 + UPDATE_SPACE_MARGIN,
+            "known 700 MB root must not drop to the 512 MB floor: {needed}"
+        );
+    }
+
+    #[test]
     fn local_http_preflight_uses_one_client_for_manifest_and_sizes() {
         let manifest = TEST_MANIFEST.to_owned();
         let server = TestServer::start(move |method, path, _| match (method, path) {
@@ -1350,7 +1443,13 @@ ffff  carrel-kernel-6.12.116+deb13-amd64.tar\n";
         let payload = updater
             .update_payload_bytes(&http, &server.url(), "0.3.0", 'b')
             .unwrap();
-        assert_eq!(payload, Some(6070));
+        assert_eq!(
+            payload,
+            PayloadSizes {
+                known: 6070,
+                any_unknown: false,
+            }
+        );
     }
 
     #[test]

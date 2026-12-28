@@ -101,6 +101,9 @@ fn gtk_scenarios() {
     settings_storage_row_shows_space_and_opens_trash();
     the_low_space_line_is_quiet_and_leaves_when_space_returns();
     full_disk_keeps_unsaved_text_and_refuses_to_drop_it();
+    a_full_disk_auto_rename_restores_the_untitled_path();
+    renaming_to_a_broken_path_reports_both_errors_and_sets_not_saved();
+    keep_theirs_failure_reopens_the_closed_document();
 }
 
 /// What GtkTextView does with each key its input method commits
@@ -2643,6 +2646,99 @@ fn full_disk_keeps_unsaved_text_and_refuses_to_drop_it() {
             .unwrap(),
         Some(PathBuf::from("Alpha.md"))
     );
+}
+
+/// Issue #118 round 2: a failed auto-rename restores the untitled path and
+/// the untitled flag so the next naming attempt stays consistent.
+fn a_full_disk_auto_rename_restores_the_untitled_path() {
+    let shell = TestShell::new(&[("Alpha.md", "# Alpha\n")], "Alpha.md");
+    shell.press("Ctrl+N", gdk::Key::n, gdk::ModifierType::CONTROL_MASK);
+    settle();
+    shell.type_text("Title");
+    let fault = crate::store::fsutil::enospc(&shell.root.join("Untitled.md"));
+    // The 1 s timer names the file after 1.5 s; the move save fails, the next
+    // timer tick restores the path and the untitled flag.
+    wait_for(Duration::from_millis(4000));
+    assert_eq!(
+        shell.editor.current_rel().as_deref(),
+        Some(Path::new("Untitled.md"))
+    );
+    assert!(shell.editor.is_untitled());
+    assert!(!shell.root.join("Title.md").exists());
+    assert_eq!(contents(&shell.editor.buffer()), "Title");
+    assert!(shell.root.join("Untitled.md").is_file());
+
+    drop(fault);
+    shell.editor.maybe_name_untitled(true);
+    settle();
+    assert_eq!(
+        shell.editor.current_rel().as_deref(),
+        Some(Path::new("Title.md"))
+    );
+    assert!(!shell.editor.is_untitled());
+    assert_eq!(
+        std::fs::read_to_string(shell.root.join("Title.md")).unwrap(),
+        "Title"
+    );
+}
+
+/// Issue #118 round 2: when rename and the reopen recovery both fail, the
+/// error names both failures and the bottom line says the file is not saved.
+fn renaming_to_a_broken_path_reports_both_errors_and_sets_not_saved() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let shell = TestShell::new(&[("Alpha.md", "text")], "Alpha.md");
+    let alpha = shell.root.join("Alpha.md");
+    let root_permissions = std::fs::metadata(&shell.root).unwrap().permissions();
+    std::fs::set_permissions(&alpha, std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::set_permissions(&shell.root, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let result = shell.editor.rename_current("Beta");
+    std::fs::set_permissions(&shell.root, root_permissions).unwrap();
+    std::fs::set_permissions(&alpha, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let error = result.expect_err("rename must fail when the directory is read-only");
+    assert!(error.contains("Cannot rename"), "{error}");
+    assert!(error.contains("Cannot reopen"), "{error}");
+    assert!(!shell.editor.has_document());
+    assert!(
+        shell.editor.bottom_line_text().contains("not saved"),
+        "bottom line: {:?}",
+        shell.editor.bottom_line_text()
+    );
+}
+
+/// Issue #118 round 2: a failed "Keep theirs" reopens the document that was
+/// closed for the operation instead of falling back to a different file.
+fn keep_theirs_failure_reopens_the_closed_document() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    const COPY: &str = "Notes (conflict 2026-11-13 0912 from Studio).md";
+    const COPY_TEXT: &str = "# Notes, from the studio\n";
+    let none = gdk::ModifierType::empty();
+    let shell = TestShell::new(&[("Notes.md", "# Notes\n"), (COPY, COPY_TEXT)], "Notes.md");
+    shell.press("Ctrl+O", gdk::Key::o, gdk::ModifierType::CONTROL_MASK);
+    settle();
+    shell.type_search("conflict");
+    shell.press("Enter", gdk::Key::Return, none);
+    settle();
+    wait_for_dialog_button("Keep theirs");
+    shell.press("Left", gdk::Key::Left, none);
+    let root_permissions = std::fs::metadata(&shell.root).unwrap().permissions();
+    std::fs::set_permissions(&shell.root, std::fs::Permissions::from_mode(0o500)).unwrap();
+    shell.press("Enter", gdk::Key::Return, none);
+    settle();
+    std::fs::set_permissions(&shell.root, root_permissions).unwrap();
+    assert!(shell.root.join("Notes.md").is_file());
+    assert!(shell.root.join(COPY).is_file());
+    assert_eq!(
+        shell.editor.current_rel().as_deref(),
+        Some(Path::new("Notes.md")),
+        "the closed original document is reopened"
+    );
+    assert_eq!(contents(&shell.editor.buffer()), "# Notes\n");
 }
 
 fn visible_entry(widget: &gtk::Widget) -> Option<gtk::Entry> {

@@ -1361,7 +1361,8 @@ impl FilesPage {
                         return;
                     }
                 };
-                let affected = copy_affected.is_some() || original_affected.is_some();
+                let closed = copy_affected.or(original_affected);
+                let affected = closed.is_some();
                 let original_path = self.store.root().join(original);
                 let result = if original_path.exists() {
                     self.store
@@ -1381,8 +1382,10 @@ impl FilesPage {
                         }
                     }
                     Err(error) => {
-                        if affected {
-                            let _ = self.editor.open_last_or_new();
+                        if let Some(path) = &closed {
+                            if self.store.root().join(path).is_file() {
+                                let _ = self.editor.open_rel(path);
+                            }
                         }
                         self.flash_error(trf(
                             "files.cannot_keep_theirs",

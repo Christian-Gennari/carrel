@@ -8,7 +8,7 @@
 //! Commits happen after five minutes without changes, before suspend, before
 //! every sync and at shutdown (`spec/01-architecture.md`, Durability step 4).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -177,8 +177,6 @@ impl History {
                 .fold(0u64, u64::saturating_add);
             return Ok((!files.is_empty(), bytes));
         };
-        let mut parent_paths = BTreeSet::new();
-        collect_tree_files(&self.repo, tree, "", &mut parent_paths)?;
         let mut changed = false;
         let mut bytes = 0u64;
         for (path, content) in files {
@@ -193,13 +191,6 @@ impl History {
                 changed = true;
                 bytes = bytes.saturating_add(content.len() as u64);
             }
-        }
-        if files.len() != parent_paths.len()
-            || parent_paths
-                .iter()
-                .any(|path| !files.contains_key(path.as_str()))
-        {
-            changed = true;
         }
         Ok((changed, bytes))
     }
@@ -684,37 +675,6 @@ fn build_tree(repo: &Repository, files: &[(&str, &[u8])], parent: Option<&Tree>)
     Ok(builder.write()?)
 }
 
-fn collect_tree_files(
-    repo: &Repository,
-    tree: &Tree,
-    prefix: &str,
-    out: &mut BTreeSet<String>,
-) -> Result<()> {
-    for entry in tree.iter() {
-        let Some(name) = entry.name() else {
-            continue;
-        };
-        let path = if prefix.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{prefix}/{name}")
-        };
-        match entry.kind() {
-            Some(ObjectType::Blob) => {
-                out.insert(path);
-            }
-            Some(ObjectType::Tree) => {
-                let object = entry.to_object(repo)?;
-                if let Ok(subtree) = object.into_tree() {
-                    collect_tree_files(repo, &subtree, &path, out)?;
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
 /// Remove lock files and libgit2 temporary object files left by a failed
 /// commit. The daemon holds the only History writer, so any lock in this bare
 /// repository after a failed commit is stale.
@@ -1110,6 +1070,13 @@ mod tests {
         history.set_free_space(None);
         history.commit("test").unwrap().expect("commit");
         assert_eq!(history.history("draft.md").unwrap().len(), 3);
+
+        // Deleting a file is not an additive tree change, so it must not
+        // trigger a space check either.
+        fs::remove_file(dir.path().join("big0.md")).unwrap();
+        history.set_free_space(Some(0));
+        assert_eq!(history.commit("delete").unwrap(), None);
+        assert!(!dir.path().join("big0.md").exists());
     }
 
     #[test]
