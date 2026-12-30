@@ -31,6 +31,7 @@ pub mod quote_trigger;
 pub mod quotes;
 pub mod settings;
 pub mod settings_page;
+pub mod setup;
 pub mod smart_quotes;
 pub mod spell;
 pub mod speller;

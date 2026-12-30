@@ -66,8 +66,14 @@ HASH_UUID = {"a": HASH_A_UUID, "b": HASH_B_UUID}
 SIG_UUID = {"a": SIG_A_UUID, "b": SIG_B_UUID}
 SLOT_BY_UUID = {ROOT_A_UUID: "a", ROOT_B_UUID: "b"}
 
+# Quiet: a computer without a serial port has /dev/console on the screen, and
+# kernel and systemd messages would run over it.  The journal still goes to the
+# serial port (journald.conf.d/carrel-serial.conf).
+QUIET = "quiet loglevel=3 "
 BASE_CMDLINE = (
-    "console=tty0 console=ttyS0,115200 systemd.getty_auto=no audit=0 "
+    "console=tty0 console=ttyS0,115200 "
+    f"{QUIET}systemd.show_status=false vt.global_cursor_default=0 "
+    "systemd.getty_auto=no audit=0 "
     "ro rootfstype=erofs"
 )
 VERSION = os.environ.get("CARREL_VERSION", "0.2.10")

@@ -31,9 +31,7 @@ import assemble  # noqa: E402
 
 MARKER = "/carrel/mac-image"
 SERIAL_CONSOLE = "console=tty0 console=ttyS0,115200"
-# Without the serial console, /dev/console is the screen: keep kernel and
-# systemd messages from being drawn over the installer.
-MAC_CONSOLE = "console=tty0 quiet loglevel=3 systemd.show_status=false"
+MAC_CONSOLE = "console=tty0"
 SERIAL_TERMINAL = (
     "serial --unit=0 --speed=115200\n"
     "terminal_output serial console\n"

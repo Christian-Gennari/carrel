@@ -418,15 +418,32 @@ Both boot menus are hidden so the device starts without a wait. Holding
 Space while systemd-boot starts, or pressing Esc in the first second of GRUB
 (Mac image and BIOS), shows the menu; choosing **Carrel recovery**
 boots `carrel-recovery.conf`, i.e. `systemd.unit=carrel-recovery.target`.
-`/usr/lib/carrel/recovery` is a whiptail menu with exactly four actions:
+`/usr/lib/carrel/recovery` is a menu with exactly four actions:
 
-- Boot previous system (rewrites the loader default / grubenv and reboots)
+- Start the earlier version (rewrites the loader default / grubenv and reboots)
 - Copy all writing to a USB drive (first partition: ext4, FAT or exFAT; on
   FAT and exFAT, names those drives cannot hold are changed, never overwritten)
 - Reset settings (keeps writing)
 - Shut down
 
 There is no shell or getty in the recovery target.
+
+## Installer and recovery screens
+
+Both scripts ask their questions through `/usr/lib/carrel/setup-ui`. It starts
+`carrel-setup` (`shell/src/setup.rs`) in cage and talks to it over two pipes,
+one line for each question and answer. The scripts keep every decision and
+safety check. When cage or `carrel-setup` does not show a frame in 45 seconds,
+or stops, `setup-ui` first tries again with software drawing, then asks with
+whiptail on the text console. A copy to disk goes on in all cases.
+`--scenario install-text` tests this without a graphics driver.
+
+## Quiet start
+
+The kernel and systemd print nothing on the screen while Carrel starts
+(`quiet loglevel=3 systemd.show_status=false`). journald sends the journal to
+the first serial port (`journald.conf.d/carrel-serial.conf`), and Carrel's own
+`CARREL-…` lines go there too; the QEMU tests read them.
 
 ## Installer
 

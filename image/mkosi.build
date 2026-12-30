@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install the real Carrel binaries into the image.
 #
-# The Makefile builds carrel-shell and carreld with cargo in the dev container
+# The Makefile builds carrel-shell, carrel-setup and carreld with cargo in the dev container
 # (the same container that runs mkosi) and points CARREL_BINARIES at the
 # release directory.  Building here instead would need a Rust toolchain and a
 # fresh crates.io download inside the mkosi build image on every build; the
@@ -10,7 +10,7 @@ set -eu
 
 binaries="${CARREL_BINARIES:-$SRCDIR/target/release}"
 
-for binary in carrel-shell carreld; do
+for binary in carrel-shell carrel-setup carreld; do
     if [ ! -x "$binaries/$binary" ]; then
         echo "mkosi.build: $binaries/$binary is missing" >&2
         echo "mkosi.build: run 'cargo build --release -p carrel-shell -p carreld' first" >&2

@@ -893,6 +893,24 @@ entry:focus, entry:focus-within {{
     color: {text};
     font-size: {secondary}px;
 }}
+.setup-text {{
+    font-size: {row}px;
+    color: {text};
+}}
+.setup-progress trough, .setup-progress progress {{
+    min-height: 4px;
+    border: none;
+    border-radius: 2px;
+    background-image: none;
+    box-shadow: none;
+}}
+.setup-progress trough {{
+    background-color: {border};
+}}
+.setup-progress progress {{
+    min-width: 4px;
+    background-color: {accent};
+}}
 .preview-title {{
     color: {muted};
     font-size: {hint}px;

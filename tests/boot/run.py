@@ -7,6 +7,8 @@ Scenarios (all run by `make test-boot`):
   bios       same through SeaBIOS + GRUB
   install    boot the base image as a USB stick, install to a blank disk,
              boot the installed disk and screenshot the editor
+  install-text  the same without a graphics driver: the installer must fall back
+             to its text screens
   recovery   boot the recovery entry, copy the writing to ext4, FAT and exFAT
              USB drives, check the copies, then reset settings and power off
   smart-quotes  switch through every keyboard layout in Settings, type a
@@ -840,6 +842,7 @@ def check_image(image: Path, update_dir: Path, out: Path) -> None:
 
     for binary, minimum in (
         ("/usr/bin/carrel-shell", 500 * 1024),
+        ("/usr/bin/carrel-setup", 200 * 1024),
         ("/usr/bin/carreld", 5 * 1024**2),
         ("/usr/bin/pandoc", 1024),
         ("/usr/bin/typst", 1024),
@@ -1083,11 +1086,23 @@ def check_image(image: Path, update_dir: Path, out: Path) -> None:
 # Runtime checks
 
 
+def talk(disk: Path, out: Path) -> None:
+    """Let the kernel print to the serial port again on this test disk.
+
+    The image boots quietly.  A test that follows a boot which ends before the
+    system runs (a broken update) needs the kernel's own first lines.
+    """
+    with mounted(disk, part_typed(read_gpt(disk), ESP_GUID), "vfat",
+                 writable=True, root=out / "test") as boot:
+        for path in [*(boot / "loader/entries").glob("*.conf"), boot / "grub/grub.cfg"]:
+            path.write_text(path.read_text().replace(mac_image.assemble.QUIET, ""))
+
+
 def runtime_check(qemu: Qemu) -> None:
     text = qemu.text()
     failures = []
     if qemu.mode == "uefi":
-        expect("EFI stub" in text, "UEFI boot did not use the EFI stub", failures)
+        expect("CARREL-BOOT: firmware=uefi" in text, "this is not a UEFI boot", failures)
         # boot-complete reads the SecureBoot EFI variable the kernel exposes.
         # Without Secure Boot the firmware has no SecureBoot variable at all.
         if qemu.secure:
@@ -1097,15 +1112,13 @@ def runtime_check(qemu: Qemu) -> None:
             expect("CARREL-BOOT: secureboot=1" not in text,
                    "Secure Boot is unexpectedly on", failures)
         if qemu.secure:
-            expect("EFI stub: UEFI Secure Boot is enabled." in text,
-                   "the EFI stub did not see Secure Boot", failures)
             expect("secureboot: Secure boot enabled" in text,
                    "the kernel did not report Secure Boot enabled", failures)
             expect("Kernel is locked down from EFI Secure Boot" in text,
                    "the kernel is not locked down by Secure Boot", failures)
     else:
         expect("BOOT_IMAGE=" in text, "BIOS boot did not use GRUB", failures)
-        expect("EFI stub" not in text, "BIOS boot unexpectedly used the EFI stub", failures)
+        expect("CARREL-BOOT: firmware=bios" in text, "this is not a BIOS boot", failures)
 
     expect("Failed to insert module" not in text,
            "systemd could not load a kernel module", failures)
@@ -1221,6 +1234,61 @@ def make_previous_install(previous: Path, target: Path) -> None:
                 disk.write(bytes([byte[0] ^ 0xFF]))
 
 
+def install_with_keys(qemu: Qemu, shots: Path, timeout: float, *,
+                      light: bool = True) -> None:
+    """From the main menu to a finished installation, with a picture of each step."""
+    def shot(step: str) -> None:
+        time.sleep(1)
+        qemu.screenshot(shots.with_name(f"{shots.name}-{step}.png"), light=light)
+
+    shot("menu")
+    qemu.key("down")
+    qemu.key("ret")
+    wait_installer(qemu, "disk menu", 120)
+    shot("disk")
+    qemu.key("ret")
+    wait_installer(qemu, "erase prompt", 120)
+    shot("erase")
+    qemu.type_text("ERASE")
+    qemu.key("ret")
+    wait_installer(qemu, "installing", 120)
+    shot("busy")
+    wait_installer(qemu, "complete", timeout)
+    shot("done")
+
+
+def scenario_install_text(image: Path, out: Path, timeout: float) -> None:
+    """A computer without usable graphics installs with the text screens."""
+    base = out / "test" / "install-text"
+    base.mkdir(parents=True, exist_ok=True)
+    source = base / "usb.img"
+    source.unlink(missing_ok=True)
+    run("cp", "--sparse=always", image, source)
+    with mounted(source, part_typed(read_gpt(source), ESP_GUID), "vfat",
+                 writable=True, root=out / "test") as boot:
+        cfg = boot / "grub/grub.cfg"
+        cfg.write_text(cfg.read_text().replace(
+            mac_image.assemble.QUIET,
+            mac_image.assemble.QUIET + "modprobe.blacklist=bochs "))
+    target = base / "disk.img"
+    target.unlink(missing_ok=True)
+    run("qemu-img", "create", "-q", "-f", "raw", target, "16G")
+    with Qemu("install-text", out, "bios", [{"path": target, "format": "raw"}],
+              usb={"path": source, "format": "raw"}) as qemu:
+        wait_installer(qemu, "text screens", timeout)
+        wait_installer(qemu, "main menu", 60)
+        install_with_keys(qemu, out / "screenshot-install-text", timeout, light=False)
+        qemu.key("ret")
+        wait_installer(qemu, "rebooting", 60)
+        qemu.stop()
+    data = part_named(read_gpt(target), "carrel-data")
+    if data["size"] < 10 * 1024**3:
+        raise BootError("the text installer did not grow the data partition")
+    source.unlink()
+    target.unlink()
+    print("install-text: PASS (installed without graphics)", flush=True)
+
+
 def scenario_install(image: Path, out: Path, timeout: float,
                      secure: bool = False, mac: bool = False,
                      previous: Path | None = None) -> Path:
@@ -1240,16 +1308,9 @@ def scenario_install(image: Path, out: Path, timeout: float,
     with Qemu(label, out, "uefi", [{"path": target, "format": "raw"}],
               usb={"path": source, "format": "qcow2"}, secure=secure) as qemu:
         wait_installer(qemu, "main menu", timeout)
-        qemu.screenshot(out / f"screenshot-{label}-menu.png", light=False)
-        qemu.key("down")
-        qemu.key("ret")
-        wait_installer(qemu, "disk menu", 120)
-        qemu.key("ret")
-        wait_installer(qemu, "erase prompt", 120)
-        qemu.type_text("ERASE")
-        qemu.key("ret")
-        wait_installer(qemu, "installing", 120)
-        wait_installer(qemu, "complete", timeout)
+        if "CARREL-INSTALLER: graphical screens" not in qemu.text():
+            raise BootError("the installer did not start its graphical screens")
+        install_with_keys(qemu, out / f"screenshot-{label}", timeout)
         installer_log = qemu.text()
         qemu.stop()
 
@@ -1337,18 +1398,20 @@ def _recovery_copy(disk: Path, usb: Path, out: Path, timeout: float,
     with Qemu(name, out, "uefi", [{"path": disk, "format": "raw"}],
               usb={"path": usb, "format": "raw"}) as qemu:
         qemu.wait(r"CARREL-RECOVERY: menu", timeout)
-        time.sleep(3)  # whiptail draws over the last kernel console lines
-        qemu.screenshot(out / f"screenshot-{name}.png", light=False)
+        if "CARREL-RECOVERY: graphical screens" not in qemu.text():
+            raise BootError("recovery did not start its graphical screens")
+        time.sleep(2)
+        qemu.screenshot(out / f"screenshot-{name}.png")
         if "Started carrel-session.service" in qemu.text():
             raise BootError("the session started while booted into recovery")
         # Menu: Boot previous, Copy writing, Reset settings, Shut down.
         qemu.key("down")
         qemu.key("ret")
-        time.sleep(2)  # the disk menu is drawn by whiptail
+        time.sleep(2)  # the drive list
         qemu.key("ret")
         qemu.wait(r"CARREL-RECOVERY: (copied to|copy failed|could not mount)", 180)
         time.sleep(1)
-        qemu.screenshot(out / f"screenshot-{name}-copy.png", light=False)
+        qemu.screenshot(out / f"screenshot-{name}-copy.png")
         if "CARREL-RECOVERY: copied to" not in qemu.text():
             raise BootError(f"recovery copy to {fstype} failed\n{qemu.serial_tail(30)}")
         if reset:
@@ -1358,7 +1421,7 @@ def _recovery_copy(disk: Path, usb: Path, out: Path, timeout: float,
             qemu.key("down")
             qemu.key("ret")
             time.sleep(2)
-            qemu.screenshot(out / "screenshot-recovery-reset.png", light=False)
+            qemu.screenshot(out / "screenshot-recovery-reset.png")
             qemu.key("ret")  # Yes
             qemu.wait(r"CARREL-RECOVERY: settings reset", 60)
             time.sleep(1)
@@ -2249,6 +2312,10 @@ def stage_update(disk: Path, update_dir: Path, out: Path) -> None:
             if destination.exists():
                 destination.unlink()
             run("cp", "--sparse=always", source, destination)
+            if destination.suffix == ".conf":
+                destination.write_text(
+                    destination.read_text().replace(mac_image.assemble.QUIET, ""))
+    talk(disk, out)
 
 
 def clear_update(disk: Path, out: Path) -> None:
@@ -2350,6 +2417,7 @@ def scenario_update(disk: Path, update_dir: Path, out: Path, timeout: float,
             print(f"update-{label}: slot B attempt {attempt}", flush=True)
             time.sleep(12)
             if attempt < 3:
+                qemu.pos = len(qemu.text())
                 qemu.reset()
         if mode == "bios" or mac:
             # GRUB decrements to 0 on the third B attempt; the *next* boot
@@ -2498,10 +2566,11 @@ def scenario_release(archive: Path, out: Path, timeout: float) -> None:
             qemu.screenshot(out / f"screenshot-release-{label}.png")
             # The first boot grows the data partition (carrel-grow-data) and its
             # file system (systemd-growfs) to the external drive's size.
-            if "Starting systemd-growfs@data.service" not in qemu.text():
-                raise BootError(f"[{name}] the data file system was not grown")
             qemu.powerdown()
         data = part_named(read_gpt(usb), "carrel-data")
+        with mounted(usb, data, "ext4", root=out / "test") as root:
+            if shutil.disk_usage(root).total < 9 * 1024**3:
+                raise BootError(f"[{name}] the data file system was not grown")
         if data["size"] < 10 * 1024**3:
             raise BootError(
                 f"[{name}] data is {data['size'] // 1024**2} MiB after the first boot; "
@@ -2873,7 +2942,8 @@ def main() -> int:
     parser.add_argument("--scenario", default="all",
                         choices=("all", "checks", "uefi", "bios", "keyboard",
                                  "smart-quotes",
-                                 "install", "recovery", "powercut", "shutdown-sync",
+                                 "install", "install-text", "recovery", "powercut",
+                                 "shutdown-sync",
                                  "palette-power", "typing-slow-disk", "update",
                                  "online", "secureboot",
                                  "update-secureboot", "mac", "release",
@@ -2938,6 +3008,8 @@ def main() -> int:
                 print(f"reusing installed disk {installed}", flush=True)
             else:
                 installed = scenario_install(args.image, args.out, args.timeout)
+        if args.scenario in ("all", "install-text"):
+            scenario_install_text(args.image, args.out, args.timeout)
         if args.scenario in ("all", "recovery"):
             scenario_recovery(installed, args.out, args.timeout)
         if args.scenario in ("all", "powercut"):

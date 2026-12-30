@@ -8,12 +8,11 @@
 # partition to fill the disk, makes Carrel the first UEFI boot entry (when the
 # computer booted in UEFI mode) and reboots.  The writer must type ERASE; there
 # is no other confirmation path.
+#
+# The questions are drawn by carrel-setup, or by whiptail when graphics do not
+# start (setup-ui).  Everything that is decided is decided here.
 set -u
 
-export TERM=linux
-export NCURSES_NO_UTF8_ACS=1
-
-TTY=/dev/tty1
 log() {
     echo "CARREL-INSTALLER: $*" >>/dev/ttyS0 2>/dev/null || true
 }
@@ -75,9 +74,7 @@ elif [ -n "$src_esp" ]; then
 fi
 log "boot is on /dev/$(disk_of_mount /boot), data is on /dev/$(disk_of_mount /data); mac_image=$mac_image"
 
-if [ -x /usr/lib/carrel/keyboard-layout ]; then
-    /usr/lib/carrel/keyboard-layout --apply-vconsole 2>/dev/null || true
-fi
+. /usr/lib/carrel/setup-ui
 
 # Make Carrel the default UEFI boot entry.  The entry points at Microsoft-
 # signed shim on the new ESP, so Secure Boot stays on and the writer never opens
@@ -163,59 +160,100 @@ unmount_disk() {
 
 menu() {
     log "main menu"
-    whiptail --title "Carrel" --notags --menu \
-        "Start Carrel
-  Carrel runs from the external drive and saves your writing there.
-
-Install Carrel
-  Carrel copies itself to an internal disk and erases that disk." \
-        14 74 2 \
-        "start" "Start Carrel" \
-        "install" "Install Carrel" \
-        3>&1 1>&2 2>&3
+    ui_menu "Carrel" "" shut_down \
+        start "Start Carrel" "" \
+        "Carrel runs from this drive and saves your writing on it." \
+        install "Install Carrel" "" \
+        "Carrel moves onto this computer and erases its disk."
 }
 
-choose_disk() {
-    local args=() name size model
+# What is on disk $1, in words, so two disks can be told apart.
+disk_note() {
+    local found
+    found="$(lsblk -lno FSTYPE,PARTLABEL "/dev/$1" 2>/dev/null)"
+    case "$found" in
+        *carrel-data*) echo "Has Carrel on it" ;;
+        *ntfs*|*BitLocker*) echo "Has Windows files on it" ;;
+        *apfs*|*hfsplus*) echo "Has Mac files on it" ;;
+        *[![:space:]]*) echo "Has files on it" ;;
+        *) echo "Empty" ;;
+    esac
+}
+
+# The internal disks, as menu fields in DISKS.
+find_disks() {
+    local line rm tran name NAME TYPE SIZE MODEL seen=$'\n'
+    DISKS=()
     while read -r line; do
         eval "$line"
         [ "$TYPE" = "disk" ] || continue
         [ "$NAME" = "$src_disk" ] && continue
-        case "$NAME" in loop*|sr*|zram*|ram*) continue ;; esac
+        case "$NAME" in loop*|sr*|zram*|ram*|mmcblk*boot*|mmcblk*rpmb) continue ;; esac
         # Only internal disks: no removable media and no USB transport.
-        local rm tran
         rm="$(cat "/sys/block/$NAME/removable" 2>/dev/null || echo 0)"
         tran="$(lsblk -dno TRAN "/dev/$NAME" 2>/dev/null | tr -d ' ' || true)"
         [ "$rm" = "1" ] && continue
         [ "$tran" = "usb" ] && continue
-        args+=("$NAME" "$SIZE $MODEL")
+        name="$(echo $MODEL)"
+        name="${name:-Internal disk}"
+        case "$seen" in *$'\n'"$name"$'\n'*) name="$name ($NAME)" ;; esac
+        seen+="$name"$'\n'
+        DISKS+=("$NAME" "$name" "$(ui_size "$SIZE")" "$(disk_note "$NAME")")
     done < <(lsblk -b -d -n -P -o NAME,TYPE,SIZE,MODEL)
-
-    [ "${#args[@]}" -gt 0 ] || return 1
-    log "disk menu"
-    whiptail --title "Install Carrel" --menu \
-        "Choose the internal disk to erase and install Carrel on." \
-        20 70 10 "${args[@]}" 3>&1 1>&2 2>&3
 }
 
+# Copy disk $1 over disk $2 and show how far it is.
+copy_disk() {
+    local pid pos total percent last=-1
+    total="$(lsblk -b -dno SIZE "/dev/$1" 2>/dev/null || echo 0)"
+    dd if="/dev/$1" of="/dev/$2" bs=4M conv=fsync status=none &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        pos="$(awk '$1 == "pos:" {print $2}' "/proc/$pid/fdinfo/1" 2>/dev/null)"
+        if [ "${total:-0}" -gt 0 ] && [ -n "$pos" ]; then
+            # The last part is the flush to the disk: never show 100 % early.
+            percent=$((pos * 98 / total))
+            [ "$percent" -gt 98 ] && percent=98
+            [ "$percent" = "$last" ] || ui_progress "$percent"
+            last="$percent"
+        fi
+        sleep 1
+    done
+    wait "$pid"
+}
+
+ui_start
 while true; do
-    choice="$(menu)" || { log "cancelled; powering off"; systemctl poweroff; exit 0; }
-    if [ "$choice" = "start" ]; then
+    menu || { log "cancelled; powering off"; systemctl poweroff; exit 0; }
+    if [ "$UI_VALUE" = "start" ]; then
         log "start selected"
+        ui_stop
         exit 0
     fi
 
-    target="$(choose_disk)" || {
-        whiptail --title "Install Carrel" --msgbox \
-            "No internal disk was found. Carrel can only be installed on an internal disk." \
-            10 70
+    find_disks
+    if [ "${#DISKS[@]}" -eq 0 ]; then
+        log "no internal disk"
+        ui_message "No disk found" \
+            "Carrel can only be installed on a disk inside the computer, and this computer has none that Carrel can use." \
+            "Back"
         continue
-    }
+    fi
+    log "disk menu"
+    ui_menu "Choose a disk" \
+        "Carrel erases the disk that you choose and installs itself there." \
+        back "${DISKS[@]}" || continue
+    target="$UI_VALUE"
+    target_name="$target"
+    for ((index = 0; index < ${#DISKS[@]}; index += 4)); do
+        [ "${DISKS[index]}" = "$target" ] \
+            && target_name="${DISKS[index + 1]} (${DISKS[index + 2]})"
+    done
 
     size_bytes="$(lsblk -b -dno SIZE "/dev/$target" 2>/dev/null || echo 0)"
     if [ "$size_bytes" -lt $((8 * 1024 * 1024 * 1024)) ]; then
-        whiptail --title "Install Carrel" --msgbox \
-            "/dev/$target is smaller than 8 GB. Carrel needs at least 8 GB." 10 70
+        ui_message "This disk is too small" \
+            "Carrel needs a disk of 8 GB or more. Nothing was changed." "Back"
         continue
     fi
 
@@ -223,9 +261,9 @@ while true; do
     src_bytes="$(lsblk -b -dno SIZE "/dev/$src_disk" 2>/dev/null || echo 0)"
     if [ "$size_bytes" -lt "$src_bytes" ]; then
         log "target smaller than the external drive"
-        whiptail --title "Install Carrel" --msgbox \
-            "/dev/$target ($((size_bytes / 1000000000)) GB) is smaller than the external drive ($((src_bytes / 1000000000)) GB). Carrel copies the whole external drive, so it cannot be installed on this disk. Nothing was changed." \
-            11 70
+        ui_message "This disk is too small" \
+            "Carrel copies its whole drive. The drive is $(ui_size "$src_bytes") and the disk is only $(ui_size "$size_bytes"). Use a smaller drive to install Carrel. Nothing was changed." \
+            "Back"
         continue
     fi
 
@@ -233,28 +271,27 @@ while true; do
     # cached data for the old file systems over the new copy.
     if ! unmount_disk "$target"; then
         log "target is in use"
-        whiptail --title "Install Carrel" --msgbox \
-            "/dev/$target is in use by the running system, so it cannot be erased. Start the computer from the external drive only, then try again. Nothing was changed." \
-            11 70
+        ui_message "This disk is in use" \
+            "Carrel is running from this disk, so it cannot be erased. Start the computer from the external drive, then try again. Nothing was changed." \
+            "Back"
         continue
     fi
 
     log "erase prompt"
-    answer="$(whiptail --title "Install Carrel" --inputbox \
-        "This erases everything on /dev/$target, including other operating systems and files.
+    ui_word "Erase this disk?" \
+        "Everything on $target_name will be erased: programs, files and other systems. This cannot be undone.
 
-Type ERASE (in capitals) to continue." \
-        12 70 3>&1 1>&2 2>&3)" || continue
+Type ERASE to continue." ERASE || continue
     log "erase prompt answered"
-    if [ "$answer" != "ERASE" ]; then
-        whiptail --title "Install Carrel" --msgbox \
-            "The word ERASE was not typed. Nothing was changed." 9 60
+    if [ "$UI_VALUE" != "ERASE" ]; then
+        ui_message "Nothing was changed" "The word ERASE was not typed." "Back"
         continue
     fi
 
     log "installing /dev/$src_disk -> /dev/$target"
-    whiptail --title "Installing Carrel" --infobox \
-        "Writing Carrel to /dev/$target. Do not unplug the computer." 8 70
+    ui_busy "Installing Carrel" \
+        "This takes a few minutes. Keep the computer plugged in and leave the drive where it is."
+    ui_progress 0
     # Write everything to the external drive first, and keep /boot read-only
     # during the copy so the copied ESP is consistent.
     sync
@@ -263,13 +300,12 @@ Type ERASE (in capitals) to continue." \
             && mount -o remount,ro /boot 2>/dev/null; then
         boot_ro=1
     fi
-    if ! unmount_disk "$target" \
-            || ! dd if="/dev/$src_disk" of="/dev/$target" bs=4M conv=fsync status=none; then
+    if ! unmount_disk "$target" || ! copy_disk "$src_disk" "$target"; then
         [ "$boot_ro" = 1 ] && mount -o remount,rw /boot 2>/dev/null
-        whiptail --title "Install Carrel" --msgbox \
-            "Writing to /dev/$target failed. The disk may no longer start an operating system. Try the installation again." \
-            10 70
         log "dd failed"
+        ui_message "Carrel was not installed" \
+            "Writing to the disk failed. The disk may no longer start a system. Try the installation again." \
+            "Back"
         continue
     fi
     [ "$boot_ro" = 1 ] && mount -o remount,rw /boot 2>/dev/null
@@ -279,11 +315,10 @@ Type ERASE (in capitals) to continue." \
     /usr/lib/carrel/grow-data "/dev/$target" >>/dev/ttyS0 2>&1 || true
     sync
     register_boot_entry "$target"
+    ui_progress 100
     log "complete on /dev/$target"
-    whiptail --title "Carrel installed" --msgbox \
-        "Carrel is installed on /dev/$target.
-
-Remove the external drive, then press Enter to reboot." 10 70
+    ui_message "Carrel is installed" \
+        "Take the drive out, then press Enter to restart." "Restart"
     log "rebooting"
     systemctl reboot
     exit 0
