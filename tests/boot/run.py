@@ -125,6 +125,9 @@ AUDIT_RE = re.compile(
 
 REPO = Path(__file__).resolve().parents[2]
 
+# Memory of every virtual machine (--memory).
+MEMORY_MIB = 2048
+
 KEY = {
     " ": "spc",
     "\n": "ret",
@@ -203,15 +206,28 @@ def part_by_uuid(parts: list[dict], uuid: str) -> dict:
 
 @contextlib.contextmanager
 def loop_device(image: Path, part: dict):
-    dev = subprocess.check_output(
-        [
-            "losetup", "-f", "--show",
-            "--offset", str(part["first"] * 512),
-            "--sizelimit", str(part["size"]),
-            str(image),
-        ],
-        text=True,
-    ).strip()
+    command = [
+        "losetup", "-f", "--show",
+        "--offset", str(part["first"] * 512),
+        "--sizelimit", str(part["size"]),
+        str(image),
+    ]
+    for attempt in range(5):
+        # A container's /dev is a copy from its start: a loop device that the
+        # host made later has no node there yet.
+        free = subprocess.run(["losetup", "-f"], capture_output=True, text=True)
+        node = re.search(r"/dev/loop(\d+)", free.stdout + free.stderr)
+        if node and not Path(node.group(0)).exists():
+            subprocess.run(["mknod", "-m", "660", node.group(0), "b", "7", node.group(1)],
+                           check=False)
+        result = subprocess.run(command, capture_output=True, text=True)
+        if result.returncode == 0:
+            break
+        # Another test can take the free device first.
+        time.sleep(1 + attempt)
+    else:
+        raise BootError(f"no loop device for {image}: {result.stderr.strip()}")
+    dev = result.stdout.strip()
     try:
         yield dev
     finally:
@@ -447,7 +463,7 @@ class Qemu:
             "-name", f"carrel-{self.name}",
             "-machine",
             "q35,accel=kvm:tcg" + (",smm=on" if self.secure else ""),
-            "-m", "2048",
+            "-m", str(MEMORY_MIB),
             "-smp", "2",
             "-display", "none",
             "-vga", "std",
@@ -904,9 +920,9 @@ def check_image(image: Path, update_dir: Path, out: Path) -> None:
     installer = root_file("/usr/lib/carrel/installer").read_text()
     expect("Start Carrel" in installer and "Install Carrel" in installer,
            "installer menu does not offer Start Carrel / Install Carrel", failures)
-    expect("Carrel runs from the external drive and saves your writing there." in installer,
+    expect("Carrel runs from this drive and saves your writing on it." in installer,
            "installer menu is missing Start Carrel explanation", failures)
-    expect("Carrel copies itself to an internal disk and erases that disk." in installer,
+    expect("Carrel moves onto this computer and erases its disk." in installer,
            "installer menu is missing Install Carrel explanation", failures)
     expect("USB stick" not in installer and "Try Carrel" not in installer,
            "installer still mentions USB stick or Try Carrel", failures)
@@ -2954,7 +2970,10 @@ def main() -> int:
                         help="seconds for one boot (default 300)")
     parser.add_argument("--expect-version", default="0.3.0",
                         help="version the online update must boot (default 0.3.0)")
+    parser.add_argument("--memory", type=int, default=MEMORY_MIB, metavar="MIB",
+                        help=f"memory of the virtual machine (default {MEMORY_MIB})")
     args = parser.parse_args()
+    globals()["MEMORY_MIB"] = args.memory
 
     args.image = args.image.resolve()
     args.out.mkdir(parents=True, exist_ok=True)

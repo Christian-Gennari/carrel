@@ -954,8 +954,7 @@ entry:focus, entry:focus-within {{
     font-weight: 500;
     font-feature-settings: "tnum", "zero";
     letter-spacing: 2px;
-    /* The Sync state is the largest text on the device (40 px); the code
-       shares that size instead of outshouting it. */
+    /* The one thing to copy by eye, so the largest text on the device. */
     font-size: 40px;
 }}
 .pairing-sentence {{
@@ -967,8 +966,8 @@ entry:focus, entry:focus-within {{
 .sync-state {{
     color: {text};
     font-family: {serif};
-    font-size: 40px;
-    font-weight: 600;
+    font-size: {step}px;
+    font-weight: 500;
 }}
 .sync-state.error-text {{
     color: {danger};
@@ -1415,13 +1414,16 @@ mod tests {
     }
 
     #[test]
-    fn the_pairing_code_never_outshouts_the_sync_state() {
+    fn the_sync_state_stays_under_the_page_title() {
         for theme in Theme::ALL {
             let sheet = css(&settings_for(theme, FontChoice::Serif));
             let code = rule(&sheet, ".pairing-code");
             let state = rule(&sheet, ".sync-state");
             assert!(code.contains("font-size: 40px"), "{code}");
-            assert!(state.contains("font-size: 40px"), "{state}");
+            assert!(
+                state.contains(&format!("font-size: {STEP_PX}px")),
+                "{state}"
+            );
             // The instruction under the code is body text, on the scale.
             let sentence = rule(&sheet, ".pairing-sentence");
             assert!(sentence.contains("font-size: 17px"), "{sentence}");

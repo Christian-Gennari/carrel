@@ -513,7 +513,7 @@ impl QuotePalette {
         }
         self.pending.set(None);
         self.render();
-        self.place();
+        self.place_settled();
         self.popover.popup();
         self.search_now();
     }
@@ -522,7 +522,7 @@ impl QuotePalette {
         self.state.borrow_mut().set_query(&active.query);
         *self.active.borrow_mut() = Some(active);
         self.render();
-        self.place();
+        self.place_settled();
         self.schedule_search();
     }
 
@@ -742,7 +742,7 @@ impl QuotePalette {
                     Err(error) => palette.state.borrow_mut().set_error(error.message),
                 }
                 palette.render();
-                palette.place();
+                palette.place_settled();
                 if let Some(with_quote) = palette.pending.take() {
                     if !palette.state.borrow().hits.is_empty() {
                         palette.insert(with_quote);
@@ -822,6 +822,21 @@ impl QuotePalette {
             self.list_limit.get(),
             LIST_PADDING,
         ));
+    }
+
+    /// Place the card now, and again when the text has settled. The view lays
+    /// out a restyled line a little after the key press, which can move the
+    /// text under the card without scrolling; the card then covered the line.
+    fn place_settled(self: &Rc<Self>) {
+        self.place();
+        for delay in [60, 250] {
+            let weak = Rc::downgrade(self);
+            glib::timeout_add_local_once(Duration::from_millis(delay), move || {
+                if let Some(palette) = weak.upgrade() {
+                    palette.place();
+                }
+            });
+        }
     }
 
     /// Point the popover at the `@`, in the view's own coordinates.
