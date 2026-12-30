@@ -164,16 +164,6 @@ impl HistoryState {
             tr("history.no_change").to_owned()
         }
     }
-
-    /// The largest change in the list, for the little +/- bars.
-    pub fn largest_delta(&self) -> u64 {
-        self.versions
-            .iter()
-            .map(|entry| entry.delta.unsigned_abs())
-            .max()
-            .unwrap_or(0)
-            .max(1)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -397,17 +387,14 @@ impl HistoryPage {
         let preview_scroller = ui::scroller(&preview);
 
         let preview_inner = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        preview_inner.set_margin_start(24);
+        preview_inner.set_margin_start(44);
         preview_inner.set_vexpand(true);
         preview_inner.append(&preview_title);
         preview_inner.append(&preview_legend);
         preview_inner.append(&preview_scroller);
 
-        // The pane carries the hairline, so it runs the full height of the
-        // screen beside the list.
         let preview_pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
         preview_pane.set_vexpand(true);
-        preview_pane.add_css_class("preview-scroller");
         preview_pane.append(&preview_inner);
 
         let columns = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -585,16 +572,7 @@ impl HistoryPage {
     fn rebuild_list(&self) {
         self.clear_list();
         let state = self.state.borrow();
-        let largest = state.largest_delta() as f64;
-        let palette = theme::palette(&self.settings.borrow());
-        // The bar is drawn, not styled, so the selected row hands it the
-        // selection's own colours: on High contrast the row is the accent and
-        // ink on ink would disappear.
-        let ink = colour(palette.text);
-        let dim = colour(&palette.dim());
-        let selected_ink = colour(palette.selected_text());
-        let selected_dim = colour(&palette.selected_note());
-        for (index, entry) in state.versions.iter().enumerate() {
+        for entry in &state.versions {
             let row = gtk::ListBoxRow::new();
             row.add_css_class("ui-row");
             row.add_css_class("file-row");
@@ -607,15 +585,8 @@ impl HistoryPage {
             let detail = gtk::Label::new(Some(&HistoryState::delta_label(entry)));
             detail.set_xalign(1.0);
             detail.add_css_class("history-delta");
-            let (ink, dim) = if index == state.selected {
-                (selected_ink, selected_dim)
-            } else {
-                (ink, dim)
-            };
-            let bar = delta_bar(entry.delta, largest, ink, dim);
             line.append(&time);
             line.append(&detail);
-            line.append(&bar);
             row.set_child(Some(&line));
             self.list.append(&row);
         }
@@ -953,62 +924,6 @@ fn colour(hex: &str) -> gdk::RGBA {
     gdk::RGBA::new(red as f32, green as f32, blue as f32, 1.0)
 }
 
-/// A small bar either side of a centre tick: longer to the right for words
-/// added, to the left for words removed. The delta label says the exact
-/// number; the bar makes the sign readable at a glance.
-fn delta_bar(delta: i64, largest: f64, ink: gdk::RGBA, dim: gdk::RGBA) -> gtk::DrawingArea {
-    let area = gtk::DrawingArea::new();
-    area.set_content_width(40);
-    area.set_content_height(14);
-    area.set_valign(gtk::Align::Center);
-    area.set_can_focus(false);
-    area.set_focusable(false);
-    area.set_accessible_role(gtk::AccessibleRole::Img);
-    let sign = if delta > 0 {
-        tr("access.words_added")
-    } else if delta < 0 {
-        tr("access.words_removed")
-    } else {
-        tr("history.no_change")
-    };
-    area.update_property(&[gtk::accessible::Property::Label(sign)]);
-    let largest = largest.max(1.0);
-    area.set_draw_func(move |_, context, width, height| {
-        let centre = f64::from(width) / 2.0;
-        let middle = f64::from(height) / 2.0;
-        let bar = (f64::from(height) * 0.42).max(3.0);
-        context.set_source_rgba(
-            f64::from(dim.red()),
-            f64::from(dim.green()),
-            f64::from(dim.blue()),
-            0.55,
-        );
-        context.rectangle(centre - 0.5, middle - bar / 2.0, 1.0, bar);
-        let _ = context.fill();
-        if delta == 0 {
-            return;
-        }
-        let magnitude = (delta.unsigned_abs() as f64 / largest)
-            .sqrt()
-            .clamp(0.0, 1.0);
-        let length = 3.0 + magnitude * (centre - 3.0);
-        let colour = if delta > 0 { ink } else { dim };
-        context.set_source_rgba(
-            f64::from(colour.red()),
-            f64::from(colour.green()),
-            f64::from(colour.blue()),
-            1.0,
-        );
-        if delta > 0 {
-            context.rectangle(centre + 1.0, middle - bar / 2.0, length, bar);
-        } else {
-            context.rectangle(centre - 1.0 - length, middle - bar / 2.0, length, bar);
-        }
-        let _ = context.fill();
-    });
-    area
-}
-
 /// Draw the diff the way the page reads: bold, italic, headings and quotes in
 /// their style, citations as their quiet marker, and the Markdown syntax
 /// hidden. Emphasis syntax that is itself part of a change (an added `**`)
@@ -1118,15 +1033,6 @@ mod tests {
             HistoryState::delta_label(&entry("a", 1_204, 1_204)),
             "+1,204 words"
         );
-    }
-
-    #[test]
-    fn the_list_knows_the_largest_change_for_its_bars() {
-        let mut state = HistoryState::new("draft.md");
-        state.set_versions(vec![entry("a", 86, 10), entry("b", -1_204, 10)]);
-        assert_eq!(state.largest_delta(), 1_204);
-        state.set_versions(Vec::new());
-        assert_eq!(state.largest_delta(), 1);
     }
 
     #[test]

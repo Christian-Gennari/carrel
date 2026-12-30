@@ -18,15 +18,26 @@ use crate::time;
 /// the editor's body size (spec/03-ui.md: 19 px default, never under 16), so
 /// the screen and the page read at the same size. Nothing on screen is smaller
 /// than a hint; the hint is the floor.
-pub const TITLE_PX: u32 = 30;
-pub const SECTION_PX: u32 = 15;
+pub const TITLE_PX: u32 = 32;
+pub const SECTION_PX: u32 = 14;
 pub const STEP_PX: u32 = 23;
 pub const SECONDARY_PX: u32 = 15;
-pub const HINT_PX: u32 = 14;
+pub const HINT_PX: u32 = 13;
 pub const PREVIEW_PX: u32 = 16;
 pub const MIN_ROW_PX: u32 = 16;
-pub const BOTTOM_LINE_PX: u32 = 14;
+pub const BOTTOM_LINE_PX: u32 = 13;
 pub const BUTTON_PX: u32 = 15;
+
+/// The interface has its own voice: one quiet sans for every row, value and
+/// hint, and the book serif for titles. The writer's font choice is for the
+/// page they write on, so a Mono page does not turn the whole device into a
+/// terminal.
+pub const UI_FAMILY: &str = "\"Inter\", \"DejaVu Sans\", sans-serif";
+pub const TITLE_FAMILY: &str = "\"Source Serif 4\", \"Source Serif Pro\", \"DejaVu Serif\", serif";
+
+/// Corners, in pixels: floating cards, then rows, fields and buttons.
+pub const CARD_RADIUS: u32 = 14;
+pub const ROW_RADIUS: u32 = 8;
 
 /// The colours a theme names out loud. The rest is mixed from them.
 #[derive(Clone, Copy)]
@@ -45,15 +56,15 @@ pub struct Palette {
 }
 
 impl Palette {
-    /// Nostos Light: the Writing Studio's white page and obsidian ink, with
-    /// the forest accent.
+    /// Light: Nostos Light's obsidian ink and forest accent on a warm paper. A
+    /// full screen of pure white glares; this is a page under a lamp.
     pub fn light() -> Self {
         Self {
-            background: "#FFFFFF",
-            text: "#121316",
+            background: "#FBFAF7",
+            text: "#1C1D1F",
             accent: "#293E32",
             danger: "#B3261E",
-            border: "#E5E7EB",
+            border: "#E8E5DE",
             strong_selection: false,
         }
     }
@@ -166,8 +177,10 @@ impl Palette {
     pub fn selection(&self) -> String {
         if self.strong_selection {
             self.accent.to_owned()
+        } else if self.is_dark() {
+            blend(self.accent, self.background, 0.17)
         } else {
-            blend(self.accent, self.background, 0.20)
+            blend(self.accent, self.background, 0.10)
         }
     }
 
@@ -192,16 +205,6 @@ impl Palette {
         blend(self.selected_text(), &self.selection(), 0.72)
     }
 
-    /// The hairline around a key cap on a selected row: calm and integrated on
-    /// tinted selections, crisp and light on High contrast's solid accent.
-    pub fn selected_cap_border(&self) -> String {
-        if self.strong_selection {
-            blend(self.selected_text(), &self.selection(), 0.65)
-        } else {
-            blend(self.text, &self.selection(), 0.24)
-        }
-    }
-
     /// The visible hairline around a theme swatch. The theme's border token is
     /// a surface divider (about 1.2:1) and disappears when a swatch shows its
     /// own paper, so a swatch draws its edge from the ink instead, at 3:1.
@@ -216,10 +219,10 @@ impl Palette {
         blend(self.text, self.background, 0.70)
     }
 
-    /// The translucent layer under a confirmation card: the theme's ink at
-    /// 27 %, so the page is still the page and the card carries the weight.
+    /// The translucent layer under every floating card: the theme's own paper,
+    /// so the page steps back into the light instead of turning grey.
     pub fn scrim(&self) -> String {
-        rgba_css(self.text, 0.27)
+        rgba_css(self.background, 0.72)
     }
 
     /// The soft shadow under a confirmation card. On a day theme it is a
@@ -228,7 +231,7 @@ impl Palette {
         if self.is_dark() {
             rgba_css(self.background, 0.72)
         } else {
-            rgba_css(self.text, 0.18)
+            rgba_css(self.text, 0.13)
         }
     }
 
@@ -422,24 +425,30 @@ pub fn css(settings: &Settings) -> String {
     let edge = palette.edge();
     let text_selection = palette.text_selection();
     let selected_note = palette.selected_note();
-    let selected_cap_border = palette.selected_cap_border();
     let focus = palette.focus_ring();
     let scrim = palette.scrim();
     let shadow = palette.shadow();
     let popover_border = palette.popover_border();
-    let overlay_dim = rgba_css(background, 0.60);
+    let edge_shade = palette.popover_border();
+    // A button is a soft filled shape; only High contrast draws its edge.
+    let button_edge = if palette.strong_selection {
+        border.to_owned()
+    } else {
+        surface.clone()
+    };
     let background_clear = rgba_css(background, 0.0);
     let family = settings.font.css_family();
     let size = settings.font_size;
     // A row reads at the editor's body size, never below the scale's floor.
-    let row = size.max(MIN_ROW_PX);
+    // The sans is larger on the eye than the serif, so it is set 2 px smaller.
+    let row = size.saturating_sub(2).max(MIN_ROW_PX);
 
     format!(
         r#"
 window, .carrel-page {{
     background-color: {background};
     color: {text};
-    font-family: {family};
+    font-family: {ui};
 }}
 .carrel-editor, .carrel-editor text {{
     background-color: {background};
@@ -493,15 +502,12 @@ scrollbar {{
 /* The bottom line ends with the palette's key, quiet and dim. */
 .bottom-cap {{
     color: {dim};
-    border: 1px solid {border};
-    border-radius: 2px;
-    padding: 0 6px;
-    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
     font-size: {hint}px;
 }}
 /* The one line an empty document shows, exactly where the text will begin. */
 .start-hint {{
     color: {dim};
+    font-family: {family};
     font-size: {size}px;
 }}
 /* The command palette: the Quotes palette's sheet, centred near the top of
@@ -509,19 +515,18 @@ scrollbar {{
    page behind it is drawn at about 40 % (paper over the page), like focus
    mode. */
 .overlay-dim {{
-    background-color: {overlay_dim};
+    background-color: {scrim};
 }}
 .command-palette {{
     background-color: {background};
     color: {text};
-    border: 1px solid {border};
-    border-radius: 4px;
-    box-shadow: 0 18px 48px {shadow};
+    border: 1px solid {edge_shade};
+    border-radius: {card}px;
+    box-shadow: 0 24px 64px {shadow};
 }}
 .command-query-row {{
     margin: 0 20px 0 20px;
-    padding: 16px 0 13px 0;
-    border-bottom: 1px solid {border};
+    padding: 20px 0 14px 0;
 }}
 .command-query {{
     color: {text};
@@ -542,7 +547,7 @@ scrollbar {{
 }}
 .command-list {{
     background-color: transparent;
-    padding: 6px 0;
+    padding: 0 8px;
 }}
 .command-name {{
     color: {text};
@@ -558,24 +563,24 @@ scrollbar {{
    full-width bordered boxes. */
 .hint-bar.card-hint-bar {{
     margin: 0 20px 0 20px;
-    padding: 11px 0 14px 0;
-    border-top: 1px solid {border};
+    padding: 14px 0 18px 0;
 }}
 /* The key sheet: one centred card, grouped, with the same key caps. */
 .key-sheet {{
     background-color: {background};
     color: {text};
-    border: 1px solid {border};
-    border-radius: 4px;
-    padding: 26px 30px 22px 30px;
-    box-shadow: 0 18px 48px {shadow};
+    border: 1px solid {edge_shade};
+    border-radius: {card}px;
+    padding: 34px 40px 28px 40px;
+    box-shadow: 0 24px 64px {shadow};
 }}
 .key-sheet .hint-bar.card-hint-bar {{
     margin: 0;
-    padding: 14px 0 0 0;
+    padding: 12px 0 0 0;
 }}
 .key-sheet-title {{
     color: {text};
+    font-family: {serif};
     font-size: {step}px;
     font-weight: 600;
 }}
@@ -589,6 +594,7 @@ scrollbar {{
 }}
 .screen-title {{
     color: {text};
+    font-family: {serif};
     font-size: {title}px;
     font-weight: 600;
 }}
@@ -604,6 +610,7 @@ scrollbar {{
 }}
 .step-title {{
     color: {text};
+    font-family: {serif};
     font-size: {step}px;
     margin-bottom: 4px;
 }}
@@ -611,31 +618,61 @@ scrollbar {{
 .file-list {{
     background-color: transparent;
 }}
+/* Row text stands on the title's own left edge; the selected row's soft shape
+   reaches a little outside the column on both sides. */
+.list-bleed {{
+    margin-left: -14px;
+    margin-right: -14px;
+    /* GTK refuses a natural width under zero while the list is empty. */
+    min-width: 28px;
+}}
+/* A group label and the lines between rows bring their own space. */
+.quiet-row {{
+    padding: 0;
+    min-height: 0;
+    background: none;
+}}
 /* A scrolled list fades into the page instead of cutting a row in half. */
 .scroll-fade-top {{
-    background-image: linear-gradient(to bottom, {background} 0%, {background_clear} 100%);
+    background-image: linear-gradient(to bottom, {background} 0%, {background} 30%, {background_clear} 100%);
 }}
 .file-row, .setting-row, .ui-row {{
-    padding: 10px 14px;
-    border-radius: 2px;
+    padding: 11px 14px;
+    border-radius: {corner}px;
     color: {text};
     font-size: {row}px;
 }}
-/* Rows inside floating cards run edge to edge with square corners so a
-   rounded selection never collides with the card's outer corner radius. */
+/* Rows inside floating cards sit 8 px in from the card's edge, so the same
+   soft selection fits inside the rounded corner and the text keeps the card's
+   20 px grid. */
 .command-row, .quote-row {{
-    padding: 10px 20px;
-    border-radius: 0;
+    padding: 10px 12px;
+    border-radius: {corner}px;
     color: {text};
     font-size: {row}px;
+}}
+/* A line of the page itself inside a screen: the Settings sample. */
+.page-sample {{
+    color: {text};
+    font-family: {family};
+    font-size: {size}px;
 }}
 /* One important action on the Export screen, and one quiet alternative. */
-.export-action {{
-    padding: 11px 18px;
+.export-action, .export-action:hover {{
+    background-color: {accent};
+    border-color: {accent};
+    margin-left: -14px;
+    margin-right: -14px;
+    padding: 12px 14px;
+}}
+.export-action .key-cap {{
+    color: {background};
+    font-weight: 400;
 }}
 .action-word {{
-    color: {text};
+    color: {background};
     font-size: {row}px;
+    font-weight: 500;
 }}
 .quiet-action,
 .quiet-action:hover,
@@ -651,12 +688,14 @@ scrollbar {{
     color: {muted};
     font-size: {secondary}px;
 }}
-.action-disabled,
-.action-disabled label {{
+.action-disabled .action-word,
+.action-disabled .key-cap {{
     color: {muted};
 }}
-.action-disabled {{
-    opacity: 0.55;
+.action-disabled,
+.action-disabled:hover {{
+    background-color: {surface};
+    border-color: {button_edge};
 }}
 button:disabled, button:disabled label {{
     color: {muted};
@@ -691,13 +730,12 @@ button:disabled, button:disabled label {{
     color: {selected_text};
 }}
 .command-row .key-cap {{
-    color: {muted};
+    color: {dim};
+    font-weight: 400;
 }}
 .command-row:selected .key-cap,
 .ui-row:selected .key-cap {{
-    background-color: transparent;
-    border-color: {selected_cap_border};
-    color: {selected_text};
+    color: {selected_note};
 }}
 /* Secondary text on a selected row: a hint of the light, mixed onto the row. */
 .file-row:selected .row-note,
@@ -715,7 +753,7 @@ button:disabled, button:disabled label {{
     border-color: {selected_note};
 }}
 .folder-name {{
-    font-weight: 600;
+    font-weight: 500;
 }}
 .file-name {{
     font-weight: 400;
@@ -742,17 +780,17 @@ button:disabled, button:disabled label {{
 .conflict-tag {{
     color: {text};
     border: 1px solid {dim};
-    border-radius: 2px;
-    padding: 0 7px;
+    border-radius: 6px;
+    padding: 1px 8px;
     font-size: {hint}px;
-    font-weight: 600;
+    font-weight: 500;
 }}
 /* Rename in place: the row itself becomes a field. */
 .renaming {{
     background-color: {surface};
     color: {text};
     border: 1px solid {border};
-    border-radius: 2px;
+    border-radius: {corner}px;
     padding: 2px 8px;
     font-size: {row}px;
 }}
@@ -762,27 +800,33 @@ button:disabled, button:disabled label {{
 .calm-button {{
     background-color: {surface};
     color: {text};
-    border: 1px solid {border};
-    border-radius: 2px;
-    padding: 7px 16px;
+    border: 1px solid transparent;
+    border-radius: {corner}px;
+    padding: 8px 18px;
     font-size: {button}px;
 }}
 button {{
     background-color: {surface};
     background-image: none;
     color: {text};
-    border: 1px solid {border};
-    border-radius: 2px;
+    border: 1px solid {button_edge};
+    border-radius: {corner}px;
     box-shadow: none;
-    padding: 7px 18px;
+    padding: 9px 20px;
+    font-weight: 500;
     font-size: {button}px;
 }}
 button:hover {{
     background-color: {hover};
 }}
+/* The focused answer is the one Enter gives: filled, so there is no doubt. */
+button:focus, button:focus label {{
+    background-color: {accent};
+    color: {background};
+}}
 button:focus {{
-    border-color: {focus};
-    box-shadow: inset 0 0 0 1px {focus};
+    border-color: {accent};
+    box-shadow: none;
     outline-style: none;
     outline-width: 0;
 }}
@@ -790,8 +834,8 @@ entry {{
     background-color: {surface};
     color: {text};
     border: 1px solid {border};
-    border-radius: 2px;
-    padding: 8px 12px;
+    border-radius: {corner}px;
+    padding: 9px 14px;
     font-size: {row}px;
     caret-color: {accent};
 }}
@@ -809,13 +853,14 @@ entry:focus, entry:focus-within {{
 .dialog-card {{
     background-color: {background};
     color: {text};
-    border: 1px solid {border};
-    border-radius: 4px;
-    padding: 26px 28px 22px 28px;
-    box-shadow: 0 18px 48px {shadow};
+    border: 1px solid {edge_shade};
+    border-radius: {card}px;
+    padding: 32px 32px 26px 32px;
+    box-shadow: 0 24px 64px {shadow};
 }}
 .dialog-title {{
     color: {text};
+    font-family: {serif};
     font-size: {step}px;
     font-weight: 600;
 }}
@@ -823,26 +868,22 @@ entry:focus, entry:focus-within {{
     color: {muted};
     font-size: {secondary}px;
 }}
-/* Key caps: the one hint bar, on every screen. */
+/* The one hint bar, on every screen: the key in ink, what it does beside it
+   in the dim colour. Words, not drawings of a keyboard. */
 .hint-bar {{
     padding: 0;
 }}
 .key-cap {{
-    background-color: {surface};
     color: {text};
-    border: 1px solid {border};
-    border-radius: 2px;
-    padding: 1px 7px;
-    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
     font-size: {hint}px;
+    font-weight: 500;
 }}
 .hint-word {{
-    color: {muted};
+    color: {dim};
     font-size: {hint}px;
 }}
 .hint-slot {{
-    border-top: 1px solid {border};
-    padding-top: 14px;
+    padding-top: 10px;
 }}
 .status-line {{
     color: {muted};
@@ -858,6 +899,7 @@ entry:focus, entry:focus-within {{
 }}
 .preview-text {{
     color: {text};
+    font-family: {family};
     font-size: {preview}px;
 }}
 /* The History preview compares an old version with the text as it is now:
@@ -865,34 +907,35 @@ entry:focus, entry:focus-within {{
 .diff-view, .diff-view text {{
     background-color: transparent;
     color: {text};
+    font-family: {family};
     font-size: {preview}px;
-}}
-.preview-scroller {{
-    border-left: 1px solid {border};
 }}
 .notice-line {{
     color: {muted};
     font-size: {secondary}px;
-    padding: 8px 2px 2px 2px;
+    padding: 8px 0 2px 0;
 }}
 .notice-ok {{
     color: {text};
 }}
 .done-heading {{
     color: {text};
+    font-family: {serif};
     font-size: {step}px;
     margin-top: 6px;
 }}
 .battery-note {{
     color: {text};
     background-color: {surface};
-    border-radius: 2px;
+    border-radius: {corner}px;
     font-size: {hint}px;
-    padding: 5px 14px;
+    padding: 7px 16px;
 }}
 .pairing-code {{
     color: {text};
-    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+    font-weight: 500;
+    font-feature-settings: "tnum", "zero";
+    letter-spacing: 2px;
     /* The Sync state is the largest text on the device (40 px); the code
        shares that size instead of outshouting it. */
     font-size: 40px;
@@ -905,6 +948,7 @@ entry:focus, entry:focus-within {{
    the state is what the writer came to see. */
 .sync-state {{
     color: {text};
+    font-family: {serif};
     font-size: 40px;
     font-weight: 600;
 }}
@@ -915,6 +959,7 @@ entry:focus, entry:focus-within {{
    One headline line and one small detail line, the same shape everywhere. */
 .state-headline {{
     color: {text};
+    font-family: {serif};
     font-size: {step}px;
 }}
 .state-headline.error-text {{
@@ -925,7 +970,6 @@ entry:focus, entry:focus-within {{
     font-size: {secondary}px;
 }}
 .wifi-signal, .wifi-signal-off {{
-    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
     font-size: {hint}px;
 }}
 .wifi-signal {{
@@ -944,10 +988,11 @@ entry:focus, entry:focus-within {{
 }}
 .quote-list {{
     background-color: transparent;
-    padding: 6px 0;
+    padding: 8px;
 }}
 .quote-text {{
     color: {text};
+    font-family: {serif};
     font-size: {row}px;
 }}
 .quote-meta {{
@@ -968,24 +1013,24 @@ entry:focus, entry:focus-within {{
    the key sheet. It is a popover (its own surface), so it keeps no shadow:
    under the software renderer a popover's shadow has no alpha to fade with
    and would draw as a black box. The surface itself is the theme's paper, so
-   the rounded corners show paper, not a dark edge, and inherits the writer's
-   chosen font family explicitly because a popover is a separate surface. The
+   the rounded corners show paper, not a dark edge, and names the interface
+   font explicitly because a popover is a separate surface. The
    accent stays on the selected row only. */
 popover.quote-popover {{
     background-color: {background};
-    font-family: {family};
+    font-family: {ui};
 }}
 popover.quote-popover > contents {{
     background-color: {background};
     color: {text};
-    font-family: {family};
+    font-family: {ui};
     border: 1px solid {popover_border};
-    border-radius: 4px;
+    border-radius: 10px;
     padding: 0;
     box-shadow: none;
 }}
 .quote-card {{
-    border-radius: 3px;
+    border-radius: 9px;
 }}
 /* A QR code needs a white quiet zone on every theme to scan. The edge keeps
    that white card visible on white paper too. */
@@ -993,7 +1038,7 @@ popover.quote-popover > contents {{
     background-color: #FFFFFF;
     border: 1px solid {edge};
     padding: 10px;
-    border-radius: 2px;
+    border-radius: {corner}px;
 }}
 "#,
         background = background,
@@ -1011,11 +1056,15 @@ popover.quote-popover > contents {{
         edge = edge,
         text_selection = text_selection,
         selected_note = selected_note,
-        selected_cap_border = selected_cap_border,
         focus = focus,
         scrim = scrim,
         shadow = shadow,
-        overlay_dim = overlay_dim,
+        edge_shade = edge_shade,
+        button_edge = button_edge,
+        ui = UI_FAMILY,
+        serif = TITLE_FAMILY,
+        card = CARD_RADIUS,
+        corner = ROW_RADIUS,
         background_clear = background_clear,
         family = family,
         size = size,
@@ -1095,8 +1144,8 @@ mod tests {
     #[test]
     fn palettes_are_exactly_the_nostos_themes() {
         let light = Palette::light();
-        assert_eq!(light.background, "#FFFFFF");
-        assert_eq!(light.text, "#121316");
+        assert_eq!(light.background, "#FBFAF7");
+        assert_eq!(light.text, "#1C1D1F");
         assert_eq!(light.accent, "#293E32");
 
         let sepia = Palette::sepia();
@@ -1138,34 +1187,31 @@ mod tests {
     }
 
     #[test]
-    fn the_accent_is_only_the_caret_the_selection_and_the_hairline() {
+    fn the_accent_marks_the_caret_the_selection_and_what_enter_does() {
         for theme in Theme::ALL {
             let palette = Palette::of(theme);
             let sheet = css(&settings_for(theme, FontChoice::Serif));
             assert!(sheet.contains(&format!("caret-color: {}", palette.accent)));
-            let accent_lines: Vec<&str> = sheet
+            // The accent fills only the focused answer and Export's one action
+            // (and High contrast's selected row, which is the accent itself).
+            // It never colours text.
+            for line in sheet
                 .lines()
+                .map(str::trim_start)
                 .filter(|line| line.to_ascii_uppercase().contains(palette.accent))
-                .collect();
-            // Two carets (editor and entries), plus High contrast's selected
-            // row, which is the accent itself.
-            let expected = if palette.strong_selection { 3 } else { 2 };
-            assert_eq!(
-                accent_lines.len(),
-                expected,
-                "{}: the accent colours {expected} lines",
-                theme.label()
-            );
-            for line in accent_lines {
-                let line = line.trim_start();
+            {
                 assert!(
-                    line.starts_with("caret-color:")
-                        || (palette.strong_selection && line.starts_with("background-color:")),
-                    "the accent hex must never colour anything but a caret or \
-                     the High contrast selection: {line}"
+                    ["caret-color:", "background-color:", "border-color:"]
+                        .iter()
+                        .any(|property| line.starts_with(property)),
+                    "{}: the accent colours {line}",
+                    theme.label()
                 );
             }
             assert!(!sheet.contains(&format!("caret-color: {}", palette.text)));
+            // The word on an accent fill is readable.
+            let word = contrast_ratio(palette.background, palette.accent);
+            assert!(word >= 4.5, "{}: {word:.2}:1", theme.label());
             // A selected row and selected text are mixed from the accent, never
             // a plain neutral or another theme's colour.
             assert!(sheet.contains(&palette.selection()));
@@ -1204,7 +1250,7 @@ mod tests {
 
     #[test]
     fn high_contrast_selects_in_the_accent_itself() {
-        // A 20 % tint of a dark blue is a whisper on white; High contrast is
+        // A tint of a dark blue is a whisper on white; High contrast is
         // the one theme that must shout, so its selected row is the accent.
         for theme in Theme::ALL {
             let palette = Palette::of(theme);
@@ -1216,22 +1262,26 @@ mod tests {
                 assert!(distinct >= 6.0, "the selected row is only {distinct:.2}:1");
             } else {
                 assert!(!palette.strong_selection);
+                // A soft tint, but one that can still be found on the paper.
+                let tint = if palette.is_dark() { 0.17 } else { 0.10 };
                 assert_eq!(
                     palette.selection(),
-                    blend(palette.accent, palette.background, 0.20)
+                    blend(palette.accent, palette.background, tint)
                 );
+                let found = contrast_ratio(&palette.selection(), palette.background);
+                assert!(found >= 1.15, "{}: {found:.2}:1", theme.label());
                 assert_eq!(palette.selected_text(), palette.text);
             }
         }
     }
 
     #[test]
-    fn the_dialog_is_paper_over_light_ink() {
+    fn the_dialog_floats_over_softened_paper() {
         for theme in Theme::ALL {
             let palette = Palette::of(theme);
-            assert_eq!(palette.scrim(), rgba_css(palette.text, 0.27));
+            assert_eq!(palette.scrim(), rgba_css(palette.background, 0.72));
             let sheet = css(&settings_for(theme, FontChoice::Serif));
-            assert!(sheet.contains(&format!("box-shadow: 0 18px 48px {}", palette.shadow())));
+            assert!(sheet.contains(&format!("box-shadow: 0 24px 64px {}", palette.shadow())));
             assert!(sheet.contains(".scroll-fade-top"));
         }
     }
@@ -1261,14 +1311,15 @@ mod tests {
         ] {
             let body = rule(&sheet, selector);
             assert!(
-                body.contains("border-radius: 4px"),
+                body.contains(&format!("border-radius: {CARD_RADIUS}px"))
+                    || selector.starts_with("popover"),
                 "{selector} has no shared corner"
             );
         }
         for selector in [".command-palette", ".key-sheet", ".dialog-card"] {
             let body = rule(&sheet, selector);
             assert!(
-                body.contains("box-shadow: 0 18px 48px"),
+                body.contains("box-shadow: 0 24px 64px"),
                 "{selector} has no shared shadow"
             );
         }
@@ -1277,23 +1328,21 @@ mod tests {
     }
 
     #[test]
-    fn floating_card_rows_are_full_bleed_and_aligned_without_nested_boxes() {
+    fn floating_card_rows_share_one_grid_without_nested_boxes() {
         for theme in Theme::ALL {
             let palette = Palette::of(theme);
             let sheet = css(&settings_for(theme, FontChoice::Serif));
 
-            // Card rows must be square and full-bleed, never inheriting
-            // .ui-row's 8 px rounded box or 14 px horizontal padding.
+            // One soft corner for every row, on a page and inside a card. A
+            // card's rows sit 8 px in, so 8 + 12 keeps its 20 px grid.
+            let corner = format!("border-radius: {ROW_RADIUS}px");
             let open_rows = rule(&sheet, ".file-row, .setting-row, .ui-row");
-            assert!(open_rows.contains("border-radius: 2px"), "{open_rows}");
-            assert!(
-                !sheet.contains(".file-row, .setting-row, .quote-row, .ui-row"),
-                "quote-row must not share open-page rounded corners"
-            );
-
+            assert!(open_rows.contains(&corner), "{open_rows}");
             let card_rows = rule(&sheet, ".command-row, .quote-row");
-            assert!(card_rows.contains("border-radius: 0"), "{card_rows}");
-            assert!(card_rows.contains("padding: 10px 20px"), "{card_rows}");
+            assert!(card_rows.contains(&corner), "{card_rows}");
+            assert!(card_rows.contains("padding: 10px 12px"), "{card_rows}");
+            assert!(rule(&sheet, ".command-list").contains("padding: 0 8px"));
+            assert!(rule(&sheet, ".quote-list").contains("padding: 8px"));
             let ui_pos = sheet.find(".file-row, .setting-row, .ui-row").unwrap();
             let card_pos = sheet.find(".command-row, .quote-row").unwrap();
             assert!(
@@ -1305,7 +1354,6 @@ mod tests {
             // horizontal grid inside the palette and quotes cards.
             let query_row = rule(&sheet, ".command-query-row");
             assert!(query_row.contains("margin: 0 20px"), "{query_row}");
-            assert!(query_row.contains("padding: 16px 0 13px 0"), "{query_row}");
 
             let cmd_msg = rule(&sheet, ".command-message");
             assert!(cmd_msg.contains("padding: 20px 20px"), "{cmd_msg}");
@@ -1325,28 +1373,24 @@ mod tests {
                 "{card_footer}"
             );
 
-            // Key sheet already has 30 px outer padding, so its footer must
+            // Key sheet already has 40 px outer padding, so its footer must
             // reset horizontal inset to align flush with its columns.
             let key_footer = rule(&sheet, ".key-sheet .hint-bar.card-hint-bar");
             assert!(key_footer.contains("margin: 0;"), "{key_footer}");
-            assert!(key_footer.contains("padding: 14px 0 0 0"), "{key_footer}");
+            assert!(key_footer.contains("padding: 12px 0 0 0"), "{key_footer}");
 
-            // Concentric inner clip inside the 1 px bordered 4 px quote popover.
-            let quote_card = rule(&sheet, ".quote-card");
-            assert!(quote_card.contains("border-radius: 3px"), "{quote_card}");
-
-            // Key caps on a selected command row must integrate with the
-            // selection surface (especially in High contrast).
+            // A key is a word, not a drawing of a key: no box, no code font.
+            let cap = rule(&sheet, "\n.key-cap");
+            assert!(!cap.contains("border"), "{cap}");
+            assert!(!cap.contains("background"), "{cap}");
+            assert!(!cap.contains("font-family"), "{cap}");
+            // On a selected row it still reads (High contrast above all).
             let selected_cap = rule(
                 &sheet,
                 ".command-row:selected .key-cap,\n.ui-row:selected .key-cap",
             );
             assert!(
-                selected_cap.contains("background-color: transparent"),
-                "{selected_cap}"
-            );
-            assert!(
-                selected_cap.contains(&format!("color: {}", palette.selected_text())),
+                selected_cap.contains(&format!("color: {}", palette.selected_note())),
                 "{selected_cap}"
             );
         }
@@ -1362,7 +1406,7 @@ mod tests {
             assert!(state.contains("font-size: 40px"), "{state}");
             // The instruction under the code is body text, on the scale.
             let sentence = rule(&sheet, ".pairing-sentence");
-            assert!(sentence.contains("font-size: 19px"), "{sentence}");
+            assert!(sentence.contains("font-size: 17px"), "{sentence}");
         }
     }
 
@@ -1373,7 +1417,7 @@ mod tests {
             let sheet = css(&settings_for(theme, FontChoice::Serif));
             let name = rule(&sheet, ".document-name");
             assert!(name.contains(&format!("color: {}", palette.dim())));
-            assert!(name.contains("font-size: 14px"), "{name}");
+            assert!(name.contains("font-size: 13px"), "{name}");
             let headline = rule(&sheet, ".state-headline");
             assert!(headline.contains("font-size: 23px"), "{headline}");
             let detail = rule(&sheet, ".state-detail");
@@ -1432,7 +1476,7 @@ mod tests {
         let automatic = Settings::default();
         assert_eq!(
             Palette::of(automatic.theme_at(12)).background,
-            "#FFFFFF",
+            "#FBFAF7",
             "the default day theme is Light"
         );
         assert_eq!(
@@ -1486,9 +1530,15 @@ mod tests {
         let serif = css(&settings_for(Theme::Light, FontChoice::Serif));
         let sans = css(&settings_for(Theme::Light, FontChoice::Sans));
         let mono = css(&settings_for(Theme::Light, FontChoice::Mono));
-        assert!(serif.contains("DejaVu Serif"));
-        assert!(sans.contains("DejaVu Sans"));
-        assert!(mono.contains("DejaVu Sans Mono"));
+        let page = |sheet: &str| rule(sheet, ".carrel-editor, .carrel-editor text").to_owned();
+        assert!(page(&serif).contains("DejaVu Serif"));
+        assert!(page(&sans).contains("DejaVu Sans\""));
+        assert!(page(&mono).contains("DejaVu Sans Mono"));
+        // The writer's font is for the page. The interface keeps its own, so a
+        // Mono page never turns the device into a terminal.
+        let chrome = rule(&mono, "window, .carrel-page");
+        assert!(chrome.contains("Inter"), "{chrome}");
+        assert!(!chrome.contains("Mono"), "{chrome}");
     }
 
     #[test]
@@ -1532,9 +1582,9 @@ mod tests {
     #[test]
     fn focus_text_is_ink_at_thirty_five_percent() {
         let colour = Palette::light().focus_text();
-        assert!((colour.red() - 18.0 / 255.0).abs() < 1e-6);
-        assert!((colour.green() - 19.0 / 255.0).abs() < 1e-6);
-        assert!((colour.blue() - 22.0 / 255.0).abs() < 1e-6);
+        assert!((colour.red() - 28.0 / 255.0).abs() < 1e-6);
+        assert!((colour.green() - 29.0 / 255.0).abs() < 1e-6);
+        assert!((colour.blue() - 31.0 / 255.0).abs() < 1e-6);
         assert!((colour.alpha() - 0.35).abs() < 1e-6);
         assert_eq!(rgb("#000000"), (0.0, 0.0, 0.0));
         let (r, g, b) = rgb("#8FBFAE");

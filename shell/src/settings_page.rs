@@ -471,7 +471,7 @@ impl SettingsState {
             }
             SettingRow::Keyboard => locale::keyboard_label(&settings.keyboard).to_owned(),
             SettingRow::Language => settings.language.clone(),
-            SettingRow::TimeZone => locale::time_zone_label(&settings.time_zone).to_owned(),
+            SettingRow::TimeZone => locale::time_zone_label(&settings.time_zone),
             SettingRow::Storage => match self.storage {
                 Some(info) => info.value(),
                 None => tr("value.storage_unknown").to_owned(),
@@ -1188,12 +1188,13 @@ fn sample_row() -> gtk::ListBoxRow {
     let row = gtk::ListBoxRow::new();
     row.set_selectable(false);
     row.set_activatable(false);
+    row.add_css_class("quiet-row");
     let label = gtk::Label::new(Some(tr(SAMPLE)));
     label.set_xalign(0.0);
-    label.add_css_class("setting-label");
+    label.add_css_class("page-sample");
     label.set_margin_start(14);
-    label.set_margin_top(6);
-    label.set_margin_bottom(4);
+    label.set_margin_top(12);
+    label.set_margin_bottom(8);
     row.set_child(Some(&label));
     row
 }

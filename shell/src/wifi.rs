@@ -698,10 +698,11 @@ impl WifiPage {
         let row = gtk::ListBoxRow::new();
         row.set_selectable(false);
         row.set_activatable(false);
+        row.add_css_class("quiet-row");
         let column = gtk::Box::new(gtk::Orientation::Vertical, 6);
         column.set_margin_start(14);
         column.set_margin_end(14);
-        column.set_margin_top(2);
+        column.set_margin_top(10);
         column.set_margin_bottom(10);
         let title = gtk::Label::new(Some(label));
         title.set_xalign(0.0);
@@ -735,6 +736,8 @@ fn state_row(state: &WifiState) -> gtk::ListBoxRow {
     row.set_selectable(false);
     row.set_activatable(false);
     row.set_can_focus(false);
+    row.add_css_class("quiet-row");
+    block.widget.set_margin_start(14);
     block.widget.set_margin_bottom(10);
     row.set_child(Some(&block.widget));
     row
@@ -773,6 +776,7 @@ fn error_row(sentence: &str) -> gtk::ListBoxRow {
     row.set_selectable(false);
     row.set_activatable(false);
     row.set_can_focus(false);
+    row.add_css_class("quiet-row");
     let label = gtk::Label::new(Some(sentence));
     label.set_xalign(0.0);
     label.set_wrap(true);

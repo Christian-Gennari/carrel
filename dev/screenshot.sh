@@ -12,6 +12,8 @@
 #   CARREL_SHOT_THEME_A / CARREL_SHOT_THEME_B   theme ids (default light/study)
 #   CARREL_SHOT_ONLY='^editor-'              shoot only names matching this
 #                                            extended regex (a quick re-check)
+#   CARREL_SHOT_JOBS=6                       processes that share the set
+#                                            (default 6; 1 shoots in order)
 #   CARREL_SHOT_SCALE=2                      draw at 2x: the size stays the
 #                                            logical size, the PNG is twice it
 #                                            (the website's 2560 px shots)
@@ -39,10 +41,36 @@ else
     sizes=${CARREL_SHOT_SIZES:-"1366x768 1920x1080"}
 fi
 
-out="$PWD/out"
+# The set is shared out over several copies of this script. Each copy (a shard)
+# has its own display, writing folder and output, and takes every n-th shot.
+jobs=${CARREL_SHOT_JOBS:-6}
+shard=${CARREL_SHOT_SHARD:-}
+out="$PWD/out${shard:+/shots-shard-$shard}"
 shots="$out/shots"
 root="$out/screenshot-data"
 rm -rf "$shots" "$root"
+
+if [ -z "$shard" ] && [ "$jobs" -gt 1 ]; then
+    mkdir -p "$shots/logs"
+    pids=()
+    for ((index = 0; index < jobs; index++)); do
+        CARREL_SHOT_SHARD=$index CARREL_SHOT_JOBS=$jobs \
+            bash dev/screenshot.sh >"$shots/logs/shard-$index.log" 2>&1 &
+        pids+=($!)
+    done
+    failed=0
+    for index in "${!pids[@]}"; do
+        if ! wait "${pids[$index]}"; then
+            cat "$shots/logs/shard-$index.log" >&2
+            failed=1
+        fi
+        [ ! -d "$out/shots-shard-$index/shots" ] \
+            || cp -r "$out/shots-shard-$index/shots/." "$shots/"
+        rm -rf "$out/shots-shard-$index"
+    done
+    [ "$failed" = 0 ] || exit 1
+    sizes=
+fi
 mkdir -p "$shots/logs" "$root/.carrel" "$root/Novel"
 
 cat > "$root/The quiet morning.md" <<'EOF'
@@ -111,7 +139,7 @@ with open(f"{root}/.carrel/settings.json", "w", encoding="utf-8") as handle:
 PY
 }
 
-export XDG_RUNTIME_DIR=/tmp/carrel-xdg
+export XDG_RUNTIME_DIR=/tmp/carrel-xdg${shard:+-$shard}
 rm -rf "$XDG_RUNTIME_DIR"
 mkdir -p "$XDG_RUNTIME_DIR"
 chmod 700 "$XDG_RUNTIME_DIR"
@@ -120,7 +148,8 @@ export GTK_A11Y=none
 export GSK_RENDERER=cairo
 export GDK_BACKEND=x11
 
-display=:99
+display=:$((99 + ${shard:-0}))
+shot_count=0
 xvfb_pid=
 app_pid=
 size=
@@ -165,6 +194,9 @@ shoot() {
     battery=${6:-}
     shift 6 || true
     if [ -n "${CARREL_SHOT_ONLY:-}" ] && ! [[ "$name" =~ $CARREL_SHOT_ONLY ]]; then
+        return 0
+    fi
+    if [ -n "$shard" ] && [ $((shot_count++ % jobs)) -ne "$shard" ]; then
         return 0
     fi
     write_settings "$theme" "$first_run" "$bottom_line"
@@ -614,6 +646,12 @@ for size in $sizes; do
     shoot_all
     stop_display
 done
+
+# The parent of the shards builds the sheet from all of them.
+[ -z "$shard" ] || exit 0
+if [ -z "$sizes" ]; then
+    sizes=$(find "$shots" -mindepth 1 -maxdepth 1 -type d ! -name logs -printf '%f\n' | sort)
+fi
 
 # Contact sheet: one section per screen, images from every size, file names as
 # captions. Relative paths keep it usable from the worktree.

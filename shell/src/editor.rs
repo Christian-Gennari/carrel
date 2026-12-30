@@ -259,8 +259,11 @@ impl EditorPage {
         status.set_ellipsize(pango::EllipsizeMode::End);
         status.add_css_class("bottom-line");
 
-        // The bottom line ends with a dim Ctrl+K key cap, so the palette is
+        // The bottom line ends with a dim "Menu Ctrl+K", so the palette is
         // discoverable without a tip or a pop-up.
+        let menu = crate::ui::tr_label("editor.menu");
+        menu.add_css_class("bottom-cap");
+        menu.set_valign(gtk::Align::Center);
         let cap = gtk::Label::new(Some("Ctrl+K"));
         cap.add_css_class("bottom-cap");
         cap.set_valign(gtk::Align::Center);
@@ -268,6 +271,7 @@ impl EditorPage {
         bottom.add_css_class("bottom-line-row");
         bottom.set_halign(gtk::Align::Center);
         bottom.append(&status);
+        bottom.append(&menu);
         bottom.append(&cap);
         bottom.set_visible(settings.borrow().show_bottom_line);
 
@@ -312,7 +316,7 @@ impl EditorPage {
         // A page that is scrolled fades its top edge, so a line is never cut
         // in half under the document's name. It appears only while scrolled.
         let fade = gtk::DrawingArea::new();
-        fade.set_content_height(30);
+        fade.set_content_height(56);
         fade.set_vexpand(false);
         fade.set_valign(gtk::Align::Start);
         fade.set_halign(gtk::Align::Fill);
@@ -2676,13 +2680,11 @@ impl Tags {
         let quote = make("carrel-quote");
         // A tag's left margin replaces the view's (32 px), so add the quote
         // indent to it; wrapped lines then line up with the first line. The
-        // right margin keeps the block a little narrower than the page, and
-        // the tint makes it read as one quiet block. Italic marks the quoted
-        // voice without changing the size of the text.
+        // right margin keeps it a little narrower than the page. The indent and
+        // the italic are enough to mark the quoted voice: no tint, no rule.
         quote.set_left_margin(32 + 30);
         quote.set_right_margin(20);
         quote.set_style(pango::Style::Italic);
-        quote.set_paragraph_background(Some(&palette.surface()));
 
         let cite = make("carrel-cite");
         // Small and raised, but a full digit: at 0.72 the marker reads as a
@@ -2716,7 +2718,7 @@ impl Tags {
         for (index, scale) in scales.iter().enumerate() {
             let tag = make(&format!("carrel-heading-{}", index + 1));
             tag.set_scale(*scale);
-            tag.set_weight(700);
+            tag.set_weight(600);
             headings.push(tag);
         }
 
@@ -2768,8 +2770,6 @@ impl Tags {
         self.dim.set_foreground(Some(&palette.dim()));
         self.cite.set_foreground(Some(&palette.dim()));
         self.cite_text.set_foreground(Some(&palette.dim()));
-        self.quote
-            .set_paragraph_background(Some(&palette.surface()));
         self.focus.set_foreground_rgba(Some(&palette.focus_text()));
         self.focus.set_underline_rgba(Some(&palette.focus_text()));
         self.misspelled

@@ -641,6 +641,7 @@ impl ExportPage {
         screen.set_hints(&EXPORT_HINTS);
 
         let rows = ui::list();
+        rows.add_css_class("list-bleed");
         rows.set_selection_mode(gtk::SelectionMode::Single);
 
         let (action, action_cap, action_word) =
@@ -1500,7 +1501,7 @@ mod tests {
         );
         assert_eq!(
             state.outcome_lines(),
-            vec!["Saved in Imported/. Safe to remove.".to_owned()]
+            vec!["Saved in the Imported folder. Safe to remove.".to_owned()]
         );
         assert!(state.is_import());
         assert_eq!(

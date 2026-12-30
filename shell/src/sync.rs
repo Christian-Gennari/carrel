@@ -707,6 +707,7 @@ impl SyncPage {
         detail.add_css_class("row-note");
 
         let list = ui::list();
+        list.add_css_class("list-bleed");
         list.set_margin_top(16);
 
         let notice = gtk::Label::new(None);
@@ -1454,14 +1455,14 @@ fn group_row(text: &str) -> gtk::ListBoxRow {
     ui::group_row(text)
 }
 
-/// A QR as a GDK texture: dark modules on warm white, with the four-module
+/// A QR as a GDK texture: dark modules on white, with the four-module
 /// quiet zone scanners need. The texture always has the same 216-pixel canvas,
 /// so every pairing card is the same size; modules are drawn at an integer
 /// scale, centred, and never resampled.
 fn qr_texture(data: &str) -> gtk::gdk::Texture {
     const CANVAS: i32 = 216;
     let dark = [0x26u8, 0x22, 0x1c, 0xff];
-    let light = [0xfb, 0xf7, 0xef, 0xff];
+    let light = [0xff, 0xff, 0xff, 0xff];
     let quiet = 4i32;
 
     let Ok(code) = qrcode::QrCode::new(data.as_bytes()) else {

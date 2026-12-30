@@ -69,10 +69,9 @@ access.mark = Carrel mark
 access.swatch = Theme swatch
 access.wifi_signal = Wi-Fi signal {level} of 3
 access.locked = Locked
-access.words_added = words added
-access.words_removed = words removed
 
 # Editor
+editor.menu = Menu
 editor.start_hint = Start writing. Ctrl+K for everything else.
 editor.words.one = {count} word
 editor.words.other = {count} words
@@ -199,6 +198,8 @@ settings.sample = The quiet morning begins with a single sentence.
 
 # First run
 first.welcome = Welcome to Carrel
+first.welcome_status = A quiet place to write. Check these, then begin.
+first.sync_status = Carrel works without an account. You can also connect later, in Settings.
 first.language = Language
 first.keyboard = Keyboard
 first.time_zone = Time zone
@@ -356,7 +357,7 @@ export.plain_text = Plain text
 export.writing = Writing
 export.open_first = Open a file first.
 export.plug_in = Plug in a drive; this screen notices it as soon as it appears.
-export.import_status = Copies .md and .txt files from the USB drive into Imported/.
+export.import_status = Copies .md and .txt files from the USB drive into the Imported folder.
 export.offline = Nothing leaves the device. A USB drive needs no network or account.
 export.folder_keeps = “{folder}” keeps its structure inside the export.
 export.everything_into = Everything goes into “{folder}/”.
@@ -367,7 +368,7 @@ export.writing_files = Writing files. Do not remove the drive.
 export.exported_to = Exported to {drive}
 export.file_safe = {file}. Safe to remove.
 export.safe = Safe to remove.
-export.saved_imported = Saved in Imported/. Safe to remove.
+export.saved_imported = Saved in the Imported folder. Safe to remove.
 export.imported_none = No files imported from {drive}
 export.imported.one = Imported {count} file from {drive}
 export.imported.other = Imported {count} files from {drive}

@@ -101,14 +101,13 @@ pub fn keyboard_label(code: &str) -> &str {
         .unwrap_or(code)
 }
 
-/// A time zone as the screens write it. Zone names stay as they are; only
-/// "Local time" is a word.
-pub fn time_zone_label(zone: &str) -> &str {
+/// A time zone as the screens write it: its city ("New York"), not its
+/// database name ("America/New_York"). "Local time" is a word of its own.
+pub fn time_zone_label(zone: &str) -> String {
     if zone == "Local time" {
-        tr("timezone.local")
-    } else {
-        zone
+        return tr("timezone.local").to_owned();
     }
+    zone.rsplit('/').next().unwrap_or(zone).replace('_', " ")
 }
 
 pub fn keyboard_cycle(current: &str, delta: i32) -> String {
