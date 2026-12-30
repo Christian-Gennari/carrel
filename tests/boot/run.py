@@ -2320,6 +2320,9 @@ def scenario_typing_slow_disk(image: Path, out: Path, timeout: float) -> None:
     if "carrel-stall: typing" not in lines:
         raise BootError("the shell logged no typing; the stall log did not run")
     after = lines[lines.index("carrel-stall: typing"):]
+    # At shutdown the shell saves the file before anything else, on purpose.
+    if "Powering off..." in after:
+        after = after[:after.index("Powering off...")]
     stalls: list[int] = []
     phases: dict[str, list[int]] = {"sync off": [], "during sync": []}
     phase = "sync off"

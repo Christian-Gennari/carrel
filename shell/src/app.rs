@@ -152,8 +152,12 @@ pub fn run(application: &gtk::Application) {
     let theme_timer: Rc<std::cell::Cell<Option<glib::SourceId>>> =
         Rc::new(std::cell::Cell::new(None));
     let restyle_ref: RestyleSlot = Rc::new(RefCell::new(None));
+    let shown_theme = Rc::new(std::cell::Cell::new(theme::active_theme(
+        &settings.borrow(),
+    )));
     let restyle: Rc<dyn Fn()> = {
         let settings = Rc::clone(&settings);
+        let shown_theme = Rc::clone(&shown_theme);
         let provider = provider.clone();
         let editor = Rc::clone(&editor);
         let theme_timer = Rc::clone(&theme_timer);
@@ -161,6 +165,7 @@ pub fn run(application: &gtk::Application) {
         Rc::new(move || {
             {
                 let settings = settings.borrow();
+                shown_theme.set(theme::active_theme(&settings));
                 theme::apply(&provider, &settings);
                 if let Some(gtk_settings) = gtk::Settings::default() {
                     gtk_settings
@@ -288,7 +293,21 @@ pub fn run(application: &gtk::Application) {
         let battery = Rc::clone(&battery);
         let editor = Rc::clone(&editor);
         let sync = Rc::clone(&sync);
-        let restyle_event = Rc::clone(&restyle);
+        // The clock may have moved: change the Automatic theme if its hour has
+        // come, and re-arm its timer. Styling the whole text again holds the
+        // main loop, so it must not happen after every sync.
+        let clock_changed = {
+            let settings = Rc::clone(&settings);
+            let theme_timer = Rc::clone(&theme_timer);
+            let restyle = Rc::clone(&restyle);
+            move || {
+                if theme::active_theme(&settings.borrow()) == shown_theme.get() {
+                    arm_theme_timer(&settings, &theme_timer, &restyle);
+                } else {
+                    restyle();
+                }
+            }
+        };
         client.subscribe(move |event| match event {
             DaemonEvent::Battery(status) => {
                 battery.set(status);
@@ -303,9 +322,8 @@ pub fn run(application: &gtk::Application) {
                 }
                 if info.state != "syncing" {
                     editor.look_at_disk();
-                    // A sync may have corrected the clock; re-evaluate the
-                    // Automatic theme and re-arm its one-shot boundary timer.
-                    restyle_event();
+                    // A sync may have corrected the clock.
+                    clock_changed();
                 }
                 sync.on_sync(info);
             }
@@ -314,7 +332,7 @@ pub fn run(application: &gtk::Application) {
                 editor.idle.on_wake();
                 // Monotonic GLib timers pause during suspend and wall-clock
                 // steps move the Automatic boundary; re-read and re-arm.
-                restyle_event();
+                clock_changed();
             }
             DaemonEvent::Pair {
                 state,
