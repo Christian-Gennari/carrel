@@ -106,6 +106,13 @@ if [ -f /boot/grub/grubenv ]; then
             | tr -d '\000' \
             | sed -n 's/.*"rootHash":"\([0-9a-fA-F]*\)".*/\1/p')"
     fi
+    # The menu reads the slot's kernel from here too; the payload's boot entry
+    # names it.
+    kernel="$(sed -n 's|^linux /carrel/\([^/]*\)/vmlinuz.*|\1|p' \
+        "$base/payload/carrel-$other"-*.conf 2>/dev/null | head -1)"
+    if [ -n "$kernel" ] && [ -f "/boot/carrel/$kernel/vmlinuz" ]; then
+        grub-editenv /boot/grub/grubenv set "carrel_${other}_kernel=$kernel"
+    fi
     if [ -n "${roothash:-}" ]; then
         grub-editenv /boot/grub/grubenv set \
             "carrel_default=$other" "carrel_tries=3" \

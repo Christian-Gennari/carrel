@@ -468,9 +468,10 @@ def cmdline(slot: str, roothash: str, extra: str = "") -> str:
     return f"{line} {extra}".strip()
 
 
-def grub_cfg(kver: str, version: str) -> str:
-    initrd, modules = initrd_paths(version, kver)
-
+def grub_cfg(kver: str) -> str:
+    # The kernel of each slot comes from grubenv: apply-update writes the one
+    # its payload names.  Menus of older images get the same form from
+    # /usr/lib/carrel/grub-kernels.
     def entry(ident: str, title: str, slot: str, extra: str = "") -> str:
         cmd = (
             f"roothash=${{carrel_{slot}_roothash}} {BASE_CMDLINE} "
@@ -480,8 +481,9 @@ def grub_cfg(kver: str, version: str) -> str:
         ).strip()
         return (
             f'menuentry "{title}" --id {ident} {{\n'
-            f"    linux /carrel/{kver}/vmlinuz {cmd}\n"
-            f"    initrd {initrd} {modules}\n"
+            f"    linux /carrel/${{carrel_{slot}_kernel}}/vmlinuz {cmd}\n"
+            f"    initrd /carrel/${{carrel_{slot}_kernel}}/initrd "
+            f"/carrel/${{carrel_{slot}_kernel}}/kernel-modules.initrd\n"
             "}\n"
         )
 
@@ -509,9 +511,11 @@ def grub_cfg(kver: str, version: str) -> str:
         "set timeout=1\n"
         "serial --unit=0 --speed=115200\n"
         "terminal_output serial console\n"
+        f"set carrel_a_kernel={kver}\n"
+        f"set carrel_b_kernel={kver}\n"
         "if [ -f /grub/grubenv ]; then\n"
         "    load_env --file /grub/grubenv carrel_default carrel_tries "
-        "carrel_a_roothash carrel_b_roothash\n"
+        "carrel_a_roothash carrel_b_roothash carrel_a_kernel carrel_b_kernel\n"
         "fi\n"
         "set default=carrel-a\n"
         + ladder.format(slot="b")
@@ -679,7 +683,7 @@ def main() -> int:
             work, "loader.conf",
         )
 
-        esp.write(grub_cfg(kver, VERSION), "/grub/grub.cfg", work, "grub.cfg")
+        esp.write(grub_cfg(kver), "/grub/grub.cfg", work, "grub.cfg")
         env = work / "grubenv"
         run("grub-editenv", env, "create")
         run(

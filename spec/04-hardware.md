@@ -5,7 +5,7 @@ graphics.
 
 | Tier | Models | Promise |
 |---|---|---|
-| 1 | ThinkPad X230, T430, X250, T450, T480, T14 Gen 1 (Intel); Dell Latitude E7450 | Every release is tested on real hardware. |
+| 1 | ThinkPad X230, T430, X250, T450, T480, T14 Gen 1 (Intel); Dell Latitude E7450 | First choice. Built for these models. Every release passes the full test in virtual computers (`make test-boot`); laptop results come from the community and are in `docs/hardware.md`. |
 | 2 | Other laptops with Intel graphics + Intel Wi-Fi | Community reports in `docs/hardware.md`. |
 | Experimental | Intel MacBook Air (2011–2017, Broadcom Wi-Fi) | Mac image (`-mac.img.xz`: GRUB start path, device-scoped `wl` + `mbpfan`); best-effort. |
 | 3 | NVIDIA (Optimus), other unsupported Broadcom chips, Chromebooks | Not supported. May work. |
@@ -39,7 +39,8 @@ graphics.
 Per-model quirks (kernel parameters, firmware, keyboard maps) live in
 `image/quirks/<dmi-product>.conf` and are applied at boot by DMI match.
 
-Release checklist on each tier 1 laptop: boot from USB, install, cold boot
-time, resume time, lid suspend, Wi-Fi join, sync, power cut test, update +
-forced rollback, recovery menu, battery readout, brightness keys, keyboard
-layout.
+No release waits for a test on a laptop. A virtual computer covers starting,
+installing, updating with rollback, recovery, power cuts, suspend, sync and
+every keyboard layout. It cannot cover these, so they are the most useful
+reports from a real laptop: cold start and resume time, lid suspend, Wi-Fi
+join, battery readout, battery life, brightness keys and special keys.

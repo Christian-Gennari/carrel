@@ -74,6 +74,13 @@ write.
   `systemd-boot` and kernel, so Secure Boot can stay on.
 - **Wi-Fi off by default.** The Wi-Fi radio is blocked with rfkill except
   during a sync, pairing or Wi-Fi setup that you start.
+- **Regular security fixes.** Each week a check compares the newest release
+  with Debian's security archive. A fix that a Carrel device can meet, for
+  example in the kernel or in Wi-Fi, ships within a week; the others ship
+  within a month.
+- **Small attack surface.** No browser, no login, no open ports and no terminal. The
+  network is on only while a sync that you started runs, and Carrel works fully
+  without it.
 - **Known limits.** The initrd and the boot entry's `roothash=` on the FAT ESP
   are not signed by Debian's chain, so someone with physical access can
   replace them. Drafts and device state on `/data` are plain, unencrypted files

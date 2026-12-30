@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Pin the newest Debian 13 security kernel in image/kernel.env.
+
+    image/update-kernel            write the newest 6.12 kernel to kernel.env
+    image/update-kernel --check    say what is newest; exit 1 when it is not
+                                   the pinned one
+
+The SHA-256 sums come from Debian's security archive over HTTPS, and the
+download addresses from snapshot.debian.org, which keeps every version. The
+script then downloads each package once and checks its sum, so a wrong pin
+never reaches a build.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import lzma
+import re
+import sys
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+ENV = Path(__file__).resolve().parent / "kernel.env"
+INDEX = ("https://security.debian.org/debian-security/dists/trixie-security/"
+         "main/binary-amd64/Packages.xz")
+SNAPSHOT = "https://snapshot.debian.org/archive/debian-security/"
+FLAVOUR = "+deb13-amd64"
+
+
+def fetch(url: str) -> tuple[bytes, str]:
+    request = urllib.request.Request(url, headers={"User-Agent": "carrel-build"})
+    with urllib.request.urlopen(request, timeout=300) as answer:
+        return answer.read(), answer.geturl()
+
+
+def packages() -> dict[tuple[str, str], dict[str, str]]:
+    found = {}
+    for block in lzma.decompress(fetch(INDEX)[0]).decode().split("\n\n"):
+        fields = dict(re.findall(r"^([A-Za-z0-9-]+): (.*)$", block, re.MULTILINE))
+        if fields.get("Package", "").startswith("linux-"):
+            found[fields["Package"], fields["Version"]] = fields
+    return found
+
+
+def main() -> int:
+    pinned = dict(re.findall(r'^(\w+)="?([^"\n]*)"?$', ENV.read_text(), re.MULTILINE))
+    index = packages()
+    images = [
+        (tuple(int(part) for part in match.group(1).split(".")), match.group(1), version)
+        for package, version in index
+        if (match := re.fullmatch(
+            r"linux-image-(6\.12\.\d+)" + re.escape(FLAVOUR), package))
+    ]
+    _, upstream, version = max(images)
+    kernel = upstream + FLAVOUR
+    print(f"pinned {pinned['KERNEL_DEB_VERSION']}, newest {version}")
+    if version == pinned["KERNEL_DEB_VERSION"]:
+        return 0
+    if "--check" in sys.argv[1:]:
+        return 1
+
+    # snapshot redirects a moment to the newest snapshot before it.
+    now = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    _, address = fetch(f"{SNAPSHOT}{now}/")
+    stamp = address.rstrip("/").rsplit("/", 1)[1]
+
+    abi = f"{upstream}+deb13"
+    text = ENV.read_text()
+    for name, value in (("KERNEL_VERSION", kernel), ("KERNEL_ABI", abi),
+                        ("KERNEL_DEB_VERSION", version), ("KERNEL_SNAPSHOT", stamp)):
+        text = re.sub(rf"^{name}=.*$", f"{name}={value}", text, flags=re.MULTILINE)
+    for name, package in (
+        ("KERNEL_IMAGE", f"linux-image-{kernel}"),
+        ("KERNEL_HEADERS_COMMON", f"linux-headers-{abi}-common"),
+        ("KERNEL_KBUILD", f"linux-kbuild-{abi}"),
+        ("KERNEL_HEADERS_ARCH", f"linux-headers-{kernel}"),
+    ):
+        fields = index[package, version]
+        data, _ = fetch(f"{SNAPSHOT}{stamp}/{fields['Filename']}")
+        if hashlib.sha256(data).hexdigest() != fields["SHA256"]:
+            raise SystemExit(f"{package}: the snapshot differs from the security archive")
+        print(f"{package}: {len(data) // 1024} KiB, SHA-256 ok")
+        text = re.sub(rf"^{name}_SHA256=.*$", f"{name}_SHA256={fields['SHA256']}",
+                      text, flags=re.MULTILINE)
+    ENV.write_text(text)
+    print(f"{ENV.name}: {kernel}. Build the image and run the boot tests.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
