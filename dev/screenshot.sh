@@ -10,6 +10,7 @@
 #   CARREL_SHOT_SIZES="1366x768 1920x1080"   the sizes to shoot (default)
 #   CARREL_SHOT_SIZE=1440x900                one size instead (optional)
 #   CARREL_SHOT_THEME_A / CARREL_SHOT_THEME_B   theme ids (default light/study)
+#   CARREL_SHOT_LANGUAGE=Svenska             words in another language
 #   CARREL_SHOT_ONLY='^editor-'              shoot only names matching this
 #                                            extended regex (a quick re-check)
 #   CARREL_SHOT_JOBS=6                       processes that share the set
@@ -113,7 +114,7 @@ printf '{"date": "%s", "words": 312}\n' "$(date +%F)" > "$root/.carrel/stats.jso
 write_settings() {
     python3 - "$root" "$1" "$2" "$3" \
         "${CARREL_SHOT_FOCUS:-false}" "${CARREL_SHOT_GOAL:-numbers}" <<'PY'
-import json, sys
+import json, os, sys
 root, theme, first_run, bottom_line, focus, goal = sys.argv[1:7]
 settings = {
     "theme": theme,
@@ -128,7 +129,7 @@ settings = {
     "typewriter_mode": False,
     "spellcheck": False,
     "clock": False,
-    "language": "English",
+    "language": os.environ.get("CARREL_SHOT_LANGUAGE", "English"),
     "keyboard": "us",
     "time_zone": "Local time",
     "sync_at_shutdown": False,

@@ -1056,7 +1056,7 @@ def check_image(image: Path, update_dir: Path, out: Path) -> None:
     expect(any(root_file("/usr/lib/x86_64-linux-gnu").glob("libspelling-1.so.*")),
            "libspelling is not installed", failures)
     for code in ("en_US", "de_DE", "fr_FR", "es_ES", "it_IT", "pt_PT", "nl_NL",
-                 "pl_PL", "tr_TR"):
+                 "pl_PL", "tr_TR", "sv_SE"):
         for suffix in ("aff", "dic"):
             path = root_file(f"/usr/share/hunspell/{code}.{suffix}")
             expect(path.is_file() and path.stat().st_size > 1000,

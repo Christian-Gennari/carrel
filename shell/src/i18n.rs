@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 /// Language name (as in [`crate::locale::LANGUAGES`]) and its table.
-const SOURCES: [(&str, &str); 9] = [
+const SOURCES: [(&str, &str); 10] = [
     ("English", include_str!("../i18n/en.lang")),
     ("Deutsch", include_str!("../i18n/de.lang")),
     ("Français", include_str!("../i18n/fr.lang")),
@@ -19,6 +19,7 @@ const SOURCES: [(&str, &str); 9] = [
     ("Nederlands", include_str!("../i18n/nl.lang")),
     ("Polski", include_str!("../i18n/pl.lang")),
     ("Türkçe", include_str!("../i18n/tr.lang")),
+    ("Svenska", include_str!("../i18n/sv.lang")),
 ];
 
 type Table = HashMap<&'static str, &'static str>;

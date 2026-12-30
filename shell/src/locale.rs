@@ -16,6 +16,7 @@ pub const LANGUAGES: &[&str] = &[
     "Nederlands",
     "Polski",
     "Türkçe",
+    "Svenska",
 ];
 
 /// Layout code and its English name; the screens use [`keyboard_label`].

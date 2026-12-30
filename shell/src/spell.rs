@@ -14,6 +14,7 @@ pub fn dictionary_code(language: &str) -> Option<&'static str> {
         "Nederlands" => "nl_NL",
         "Polski" => "pl_PL",
         "Türkçe" => "tr_TR",
+        "Svenska" => "sv_SE",
         _ => return None,
     })
 }
@@ -203,8 +204,11 @@ mod tests {
             .collect();
         assert_eq!(
             codes,
-            ["en_US", "de_DE", "fr_FR", "es_ES", "it_IT", "pt_PT", "nl_NL", "pl_PL", "tr_TR"]
-                .map(Some)
+            [
+                "en_US", "de_DE", "fr_FR", "es_ES", "it_IT", "pt_PT", "nl_NL", "pl_PL", "tr_TR",
+                "sv_SE"
+            ]
+            .map(Some)
         );
         assert_eq!(dictionary_code("Klingon"), None);
     }

@@ -1412,6 +1412,7 @@ mod tests {
                 "Türkçe",
                 ["Bilgisayarı kapat", "Yeniden başlat", "Uyku moduna al"],
             ),
+            ("Svenska", ["Stäng av", "Starta om", "Vila"]),
         ];
         assert_eq!(wanted.map(|(name, _)| name), crate::locale::LANGUAGES);
         for (language, labels) in wanted {
