@@ -8,6 +8,8 @@
 use std::cell::Cell;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gtk::glib;
@@ -30,7 +32,52 @@ pub fn install(root: &Path) {
     }
     eprintln!("carrel-stall: watching");
     WATCHING.set(true);
+    explain();
     watch(|late| eprintln!("carrel-stall: {} ms", late.as_millis()));
+}
+
+/// Sample the main thread from a second one, and log what it waits for while
+/// it is held: the kernel function it sleeps in, and its page faults that
+/// read the disk since the last beat.
+fn explain() {
+    let beat = Arc::new(AtomicU64::new(0));
+    let ours = Arc::clone(&beat);
+    glib::timeout_add_local(TICK, move || {
+        ours.fetch_add(1, Ordering::Relaxed);
+        glib::ControlFlow::Continue
+    });
+    let Ok(task) = std::fs::read_link("/proc/thread-self") else {
+        return;
+    };
+    let task = Path::new("/proc").join(task);
+    std::thread::spawn(move || {
+        let read = |name: &str| std::fs::read_to_string(task.join(name)).unwrap_or_default();
+        let faults = || {
+            let stat = read("stat");
+            let after = stat.rsplit(") ").next().unwrap_or_default().to_owned();
+            let field = |n: usize| after.split(' ').nth(n).unwrap_or("?").to_owned();
+            (field(0), field(9))
+        };
+        let mut said = String::new();
+        let (mut last, mut before) = (0, faults().1);
+        loop {
+            std::thread::sleep(LIMIT / 2);
+            let now = beat.load(Ordering::Relaxed);
+            let (state, reads) = faults();
+            if now == last {
+                let held = format!(
+                    "state {state}, in {}, syscall {}, disk faults {before} to {reads}",
+                    read("wchan"),
+                    read("syscall").split(' ').next().unwrap_or_default().trim(),
+                );
+                if held != said {
+                    eprintln!("carrel-stall: held: {held}");
+                    said = held;
+                }
+            }
+            (last, before) = (now, reads);
+        }
+    });
 }
 
 /// Note the first edit, so start-up work can be told apart from typing.
