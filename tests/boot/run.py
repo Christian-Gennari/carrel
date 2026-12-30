@@ -1843,7 +1843,9 @@ def scenario_smart_quotes(image: Path, out: Path, timeout: float) -> None:
                 time.sleep(0.3)
             type_on_layout(qemu, layout, f"L{index} {QUOTE_SENTENCE}\n")
             time.sleep(0.5)
-        time.sleep(6)  # autosave flushes after 5 s idle
+        # Shorter than the 5 s idle save: the shutdown itself must save the
+        # last line (carreld keeps logind waiting for the editor).
+        time.sleep(1)
         qemu.screenshot(out / "screenshot-smart-quotes.png")
         qemu.powerdown()
 

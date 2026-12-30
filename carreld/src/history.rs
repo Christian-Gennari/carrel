@@ -726,7 +726,7 @@ fn remove_matching(dir: &Path, matches: impl Fn(&str) -> bool + Copy) {
         };
         if file_type.is_dir() {
             remove_matching(&path, matches);
-        } else if entry.file_name().to_str().is_some_and(&matches) {
+        } else if entry.file_name().to_str().is_some_and(matches) {
             let _ = fs::remove_file(&path);
         }
     }
