@@ -1087,10 +1087,10 @@ def check_image(image: Path, update_dir: Path, out: Path) -> None:
         expect(result.returncode == 0, "root-b is not a valid erofs image", failures)
 
     for name in (
-        "payload/carrel-root-0.3.0.raw",
-        "payload/carrel-verity-0.3.0.raw",
-        "payload/carrel-verity-sig-0.3.0.sig",
-        "payload/carrel-b-0.3.0.conf",
+        "payload/carrel-root-0.3.1.raw",
+        "payload/carrel-verity-0.3.1.raw",
+        "payload/carrel-verity-sig-0.3.1.sig",
+        "payload/carrel-b-0.3.1.conf",
         "README",
     ):
         expect((update_dir / name).exists(), f"missing update fixture {name}", failures)
