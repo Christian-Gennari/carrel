@@ -42,6 +42,8 @@ Scenarios (all run by `make test-boot`):
   release-mac  flash the Mac release .img.xz and choose Start Carrel on UEFI
   release    flash the release .img.xz onto a fresh, larger virtual external
              drive and choose Start Carrel on UEFI, UEFI Secure Boot and BIOS
+  field      install an older published release (--field-image) and update it to
+             out/release/, then to out/release-test/ with another kernel version
   actions    walk the user-facing action inventory (spec/actions.md) via QMP
              keys, checking visible OCR effects and /data files across a reboot
              (pass --swedish to also check å ä ö typing)
@@ -685,6 +687,33 @@ def expect(condition: bool, message: str, failures: list[str]) -> None:
         failures.append(message)
 
 
+def check_grub_migration(script: Path, current: str, out: Path,
+                         failures: list[str]) -> None:
+    """grub-kernels turns the menu of 0.2.10 into the menu of a new image."""
+    old = (REPO / "tests/boot/fixtures/grub-0.2.10.cfg").read_text()
+    kernel = re.search(r"linux /carrel/([^/]+)/vmlinuz", old).group(1)
+    boot = out / "test" / "grub-kernels"
+    shutil.rmtree(boot, ignore_errors=True)
+    files = boot / "carrel" / kernel
+    files.mkdir(parents=True)
+    (boot / "grub").mkdir()
+    for path in (files / "vmlinuz", files / "kernel-modules.initrd",
+                 boot / "carrel/initrd", boot / "grub/grubenv"):
+        path.write_text("x")
+    menu = boot / "grub/grub.cfg"
+    menu.write_text(old)
+    for _ in range(2):  # the second run changes nothing
+        run("sh", script, boot, stdout=subprocess.DEVNULL)
+    changed = re.sub(r"(set carrel_[ab]_kernel=).*", r"\1K", menu.read_text())
+    expect(changed == re.sub(r"(set carrel_[ab]_kernel=).*", r"\1K", current),
+           "grub-kernels does not turn the 0.2.10 menu into the current one", failures)
+    expect((files / "initrd").is_file(), "grub-kernels left no per-kernel initrd",
+           failures)
+    menu.write_text("menuentry x {\n    linux /other\n}\n")
+    run("sh", script, boot, stderr=subprocess.DEVNULL)
+    expect("/other" in menu.read_text(), "grub-kernels changed an unknown menu", failures)
+
+
 def check_image(image: Path, update_dir: Path, out: Path) -> None:
     parts = read_gpt(image)
     failures: list[str] = []
@@ -810,6 +839,7 @@ def check_image(image: Path, update_dir: Path, out: Path) -> None:
             expect(modules.stat().st_size < 20 * 1024 * 1024,
                    f"kernel-modules.initrd is {modules.stat().st_size} bytes", failures)
         grub = (boot / "grub/grub.cfg").read_text()
+        boot_grub = grub
         expect("set timeout_style=hidden" in grub, "the GRUB menu is not hidden", failures)
         expect("Carrel recovery" in grub, "GRUB menu has no recovery entry", failures)
         expect("carrel_tries" in grub and "save_env --file /grub/grubenv" in grub,
@@ -917,6 +947,8 @@ def check_image(image: Path, update_dir: Path, out: Path) -> None:
            "carreld does not call systemd-timedated", failures)
     expect(root_file("/usr/lib/systemd/systemd-timedated").exists(),
            "systemd-timedated is missing", failures)
+    check_grub_migration(root_file("/usr/lib/carrel/grub-kernels"), boot_grub, out,
+                         failures)
     installer = root_file("/usr/lib/carrel/installer").read_text()
     expect("Start Carrel" in installer and "Install Carrel" in installer,
            "installer menu does not offer Start Carrel / Install Carrel", failures)
@@ -2366,7 +2398,7 @@ def root_version(disk: Path, slot: str, out: Path) -> str:
 
 
 def scenario_online_update(disk: Path, release_dir: Path, out: Path,
-                           timeout: float, expect_version: str = "0.3.0") -> None:
+                           timeout: float, expect_version: str = "0.3.1") -> None:
     if not (release_dir / "SHA256SUMS.gpg").is_file():
         raise BootError(f"no signed release in {release_dir}; run make release")
 
@@ -2559,6 +2591,43 @@ def scenario_release_mac(archive: Path, out: Path, timeout: float) -> None:
         raise BootError("[release-mac] the data partition did not grow")
     usb.unlink()
     print("release-mac: PASS (flashed image, Start Carrel)", flush=True)
+
+
+def scenario_field(archive: Path, release_dir: Path, next_dir: Path, out: Path,
+                   timeout: float) -> None:
+    """Update a published, older Carrel to this release, then to the next one.
+
+    The next one (make release-test) has another kernel version.  The GRUB menu
+    of an older image names one fixed kernel, so BIOS computers and Macs only
+    follow when the first update changed that menu.
+    """
+    mac = "-mac" in archive.name
+    for mode in ("uefi",) if mac else ("uefi", "bios"):
+        name = f"field-{'mac' if mac else mode}"
+        disk = flash_release(archive, out)
+        grub = mac or mode == "bios"
+        for step, (directory, slot) in enumerate(((release_dir, "b"), (next_dir, "a"))):
+            version = next(directory.glob("carrel-root-*.raw")).stem.rsplit("-", 1)[1]
+            kernel = next(directory.glob("carrel-kernel-*.tar")).name[
+                len("carrel-kernel-"):-len(".tar")]
+            with serve_directory(directory) as port:
+                prepare_online_update(disk, f"http://10.0.2.2:{port}/", out)
+                with Qemu(f"{name}-{step}", out, mode,
+                          [{"path": disk, "format": "raw"}], network=True) as qemu:
+                    qemu.wait(r"CARREL-TEST-UPDATE: applying", timeout)
+                    qemu.wait(rf"CARREL-BOOT: slot {slot} marked good", timeout)
+                    time.sleep(5)
+                    qemu.screenshot(out / f"screenshot-{name}-{version}.png")
+                    text = qemu.text()
+                    qemu.powerdown()
+            if grub and step == 0 and "grub-kernels: the menu now reads" not in text:
+                raise BootError(f"[{name}] the old GRUB menu was not updated")
+            if step == 1 and grub and f"BOOT_IMAGE=/carrel/{kernel}/vmlinuz" not in text:
+                raise BootError(f"[{name}] GRUB did not start the new kernel {kernel}")
+            if root_version(disk, slot, out) != version:
+                raise BootError(f"[{name}] slot {slot} does not have {version}")
+            print(f"{name}: updated to {version}, kernel {kernel}", flush=True)
+    print("field: PASS", flush=True)
 
 
 def scenario_release(archive: Path, out: Path, timeout: float) -> None:
@@ -2963,13 +3032,17 @@ def main() -> int:
                                  "palette-power", "typing-slow-disk", "update",
                                  "online", "secureboot",
                                  "update-secureboot", "mac", "release",
-                                 "release-mac", "actions", "clock"))
+                                 "release-mac", "actions", "clock", "field"))
+    parser.add_argument("--field-image", type=Path,
+                        help="an older published .img.xz for the 'field' scenario")
+    parser.add_argument("--field-release", type=Path, default=REPO / "out/release",
+                        help="update files of this release (default out/release)")
     parser.add_argument("--swedish", action="store_true",
                         help="enable Swedish layout typing checks in the 'actions' scenario")
     parser.add_argument("--timeout", type=float, default=300.0,
                         help="seconds for one boot (default 300)")
-    parser.add_argument("--expect-version", default="0.3.0",
-                        help="version the online update must boot (default 0.3.0)")
+    parser.add_argument("--expect-version", default="0.3.1",
+                        help="version the online update must boot (default 0.3.1)")
     parser.add_argument("--memory", type=int, default=MEMORY_MIB, metavar="MIB",
                         help=f"memory of the virtual machine (default {MEMORY_MIB})")
     args = parser.parse_args()
@@ -3062,6 +3135,11 @@ def main() -> int:
         if args.scenario in ("all", "mac"):
             scenario_mac(args.image, args.update_dir, args.release_dir, args.out,
                          args.timeout, args.expect_version)
+        if args.scenario == "field":
+            if args.field_image is None or not args.field_image.is_file():
+                raise BootError("--field-image must name an older release .img.xz")
+            scenario_field(args.field_image.resolve(), args.field_release.resolve(),
+                           args.release_dir, args.out, args.timeout)
         if args.scenario in ("release", "release-mac"):
             if args.release_image is None or not args.release_image.is_file():
                 raise BootError("--release-image must name the release .img.xz")

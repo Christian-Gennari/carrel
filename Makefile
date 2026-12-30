@@ -30,7 +30,7 @@ UPDATE_PUBKEY  ?= $(ROOT)/image/keys/update-pubring.gpg
 # never ships.
 IMAGE_VERSION  ?= $(shell sed -n 's/^ImageVersion=//p' "$(CURDIR)/image/mkosi.conf")
 RELEASE_VERSION ?= $(IMAGE_VERSION)
-TEST_RELEASE_VERSION ?= 0.3.0
+TEST_RELEASE_VERSION ?= 0.3.1
 # The online-update fixture labels its kernel with this version so the boot
 # test exercises the kernel transfer and the per-kernel ESP directory even
 # when the fixture's real kernel is the image's.  It is test-only; the kernel
