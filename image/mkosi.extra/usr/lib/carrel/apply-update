@@ -135,3 +135,7 @@ sync
 
 log "update to slot $other applied; rebooting"
 systemctl reboot
+# The reboot waits a moment for carreld's shutdown inhibitor.  Do not let the
+# boot go on meanwhile: carrel-boot-complete would mark this old slot good and
+# take the default back from the new one.  The shutdown ends this sleep.
+sleep 60
