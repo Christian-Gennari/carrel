@@ -110,9 +110,16 @@ ui_ask() {
     return 2
 }
 
+# Black and grey instead of whiptail's blue and red.
+ui_colors='root=white,black window=black,lightgray border=black,lightgray
+shadow=black,black title=black,lightgray textbox=black,lightgray
+button=white,black compactbutton=black,lightgray listbox=black,lightgray
+actlistbox=white,black actsellistbox=white,black sellistbox=black,lightgray
+entry=black,white label=black,lightgray'
+
 # whiptail draws on standard output and prints the answer on standard error.
 ui_whiptail() {
-    UI_VALUE="$(TERM=linux NCURSES_NO_UTF8_ACS=1 whiptail "$@" \
+    UI_VALUE="$(TERM=linux NCURSES_NO_UTF8_ACS=1 NEWT_COLORS="$ui_colors" whiptail "$@" \
         3>&1 1>/dev/tty1 2>&3 </dev/tty1)"
 }
 

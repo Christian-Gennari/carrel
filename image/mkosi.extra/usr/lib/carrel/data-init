@@ -17,7 +17,8 @@ log() {
 
 # The first line of a boot on the serial port (the boot itself is quiet): it
 # names the slot and the boot loader.
-log "cmdline $(cat /proc/cmdline)"
+# echo reads the backslashes in the EFI loader's paths as escapes.
+log "cmdline $(tr '\\' / </proc/cmdline)"
 
 data=/data
 mkdir -p "$data/writing" "$data/var" "$data/etc" "$data/.etc-work" "$data/.carrel"

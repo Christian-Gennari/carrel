@@ -102,8 +102,9 @@ Writer or `dd`.
 **DD Image mode** writes the image byte for byte, including its partition
 layout and boot files. Carrel needs this.
 
-PHOTO NEEDED: Rufus window with the Carrel image selected, the USB stick
-selected under Device, and DD Image mode shown.
+Check these three things in the Rufus window before you click **OK** on the
+warning: **Device** names your USB stick, **Boot selection** shows the Carrel
+file, and **DD Image mode** is chosen.
 
 ### Windows, macOS or Linux: Fedora Media Writer
 
@@ -115,8 +116,8 @@ selected under Device, and DD Image mode shown.
 3. Choose your USB stick.
 4. Start writing and wait until it finishes.
 
-PHOTO NEEDED: Fedora Media Writer with the Carrel image and the USB stick
-selected.
+Before you click **Write**, check that the window names the Carrel file and
+your USB stick.
 
 ### Linux: the terminal
 
@@ -139,8 +140,14 @@ xz -dc carrel-<version>.img.xz | sudo dd of=/dev/sdX bs=4M status=progress conv=
 Replace `/dev/sdX` with your USB stick's device name. If you type the wrong
 device name, you can erase the wrong disk.
 
-PHOTO NEEDED: Linux terminal showing `lsblk` output with the USB stick's
-whole-disk device name.
+For example, in this list the USB stick is `sdb`, because its size and model
+match the stick. `nvme0n1` is the computer's own disk; never write to it:
+
+```
+NAME      SIZE MODEL
+sdb      28.7G Ultra Fit
+nvme0n1 476.9G SAMSUNG MZVLB512
+```
 
 When flashing is done, unplug the USB stick and plug it in again if you want
 to check that the computer sees it. The stick may look "empty" or show a small
@@ -184,20 +191,20 @@ the manufacturer's documentation is the final word.
 | Microsoft Surface | Hold **Volume Down** while pressing the power button | [Microsoft: boot Surface from USB](https://support.microsoft.com/en-us/surface/boot-surface-from-a-usb-device-fe7a7323-8d1d-823d-be17-9aec89c4f9f5) |
 | Intel MacBook Air (2011–2017) | Hold **Option (⌥)** at power-on, then choose **EFI Boot** | [Apple: Mac startup key combinations](https://support.apple.com/en-us/102603), [Apple: change your Mac startup disk](https://support.apple.com/guide/mac-help/change-your-mac-startup-disk-mchlp1034/mac) |
 
-PHOTO NEEDED: a ThinkPad boot menu with the USB stick entry highlighted.
+A boot menu is a plain list of disks. On a ThinkPad, for example, the USB
+stick is the line that starts with **USB HDD:** and the stick's brand name.
 
 ## 4. The Carrel start menu
 
-After the laptop starts from the USB stick, a text screen titled **Carrel**
-appears. Use the arrow keys to move and **Enter** to choose between:
+The screen stays dark for up to a minute while Carrel starts from the USB
+stick. Then a screen titled **Carrel** appears. Use the arrow keys to move and **Enter** to choose between:
 
-- **Start Carrel** — Carrel runs from the external drive and saves your writing
+- **Start Carrel**: Carrel runs from the USB stick and saves your writing
   there. Your internal disk is not changed.
-- **Install Carrel** — Carrel copies itself to an internal disk and erases that
+- **Install Carrel**: Carrel copies itself to an internal disk and erases that
   disk.
 
-PHOTO NEEDED: the Carrel installer menu with "Start Carrel" and "Install
-Carrel".
+![The first screen: Start Carrel and Install Carrel](images/install-menu.png)
 
 ### Run from the USB stick (Start Carrel)
 
@@ -211,26 +218,30 @@ unchanged.
 ### Install to the internal disk (Install Carrel)
 
 1. Choose **Install Carrel** and press Enter.
-2. Choose the internal disk to erase from the list and press Enter. The screen
-   reads **Choose the internal disk to erase and install Carrel on.**
-3. When asked, type `ERASE` in capital letters and press Enter. Nothing is
-   written until you do. The screen warns that this erases everything on the
-   chosen disk, including other operating systems and files.
-4. Wait while Carrel writes to the disk. Do not unplug the computer.
-5. When the message **Carrel is installed on /dev/...** appears, remove the
-   external drive and press Enter to reboot.
+2. Choose the disk to install on and press Enter. Each disk shows its name, its
+   size and what is on it now.
+
+   ![The list of internal disks](images/install-disk.png)
+
+3. Type `ERASE` in capital letters and press Enter. Nothing is written until
+   you do. Press Esc to go back.
+
+   ![The question that asks you to type ERASE](images/install-erase.png)
+
+4. Wait while Carrel copies itself. A line shows how far it is. Keep the
+   laptop plugged in and leave the USB stick where it is.
+5. When **Carrel is installed** appears, take the USB stick out and press Enter
+   to restart.
+
+   ![Carrel is installed](images/install-done.png)
 
 The installer checks the disk before it writes. It stops if the internal disk
-is smaller than 8 GB or smaller than the external drive it is copying from.
-Use a USB stick no larger than your internal disk, and at least 16 GB of
-internal storage for a comfortable install.
+is smaller than 8 GB or smaller than the USB stick it is copying from. Use a
+USB stick no larger than your internal disk, and at least 16 GB of internal
+storage for a comfortable install.
 
-PHOTO NEEDED: the installer disk list with an internal disk highlighted.
-
-PHOTO NEEDED: the "Type ERASE (in capitals) to continue" prompt.
-
-PHOTO NEEDED: the "Carrel is installed" message asking to remove the external
-drive and press Enter.
+On a computer where Carrel cannot use the graphics, the same questions appear
+as plain text screens. The steps are the same.
 
 ## 5. First start
 
@@ -250,10 +261,9 @@ Carrel opens with no login and no password.
 3. The editor opens with an empty page and one quiet line: **Start writing.
    Ctrl+K for everything else.** You are ready to write.
 
-PHOTO NEEDED: the "Welcome to Carrel" screen with Language, Keyboard, Time
-zone and Start writing.
+![Welcome to Carrel, with Language, Keyboard, Time zone and Start writing](images/first-welcome.png)
 
-PHOTO NEEDED: the "Connect sync?" screen with Not now selected.
+![Connect sync?, with Not now selected](images/first-sync.png)
 
 ## It did not boot
 

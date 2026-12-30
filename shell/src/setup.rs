@@ -461,6 +461,7 @@ pub fn run(application: &gtk::Application) {
     }
     let page = SetupPage::new(send);
     window.set_child(Some(&page.widget));
+    ui::rest_pointer(&window);
 
     let (sender, receiver) = async_channel::unbounded::<Request>();
     std::thread::spawn(move || {

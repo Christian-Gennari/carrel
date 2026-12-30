@@ -247,7 +247,7 @@ while true; do
     target_name="$target"
     for ((index = 0; index < ${#DISKS[@]}; index += 4)); do
         [ "${DISKS[index]}" = "$target" ] \
-            && target_name="${DISKS[index + 1]} (${DISKS[index + 2]})"
+            && target_name="${DISKS[index + 1]}, ${DISKS[index + 2]}"
     done
 
     size_bytes="$(lsblk -b -dno SIZE "/dev/$target" 2>/dev/null || echo 0)"
@@ -279,7 +279,9 @@ while true; do
 
     log "erase prompt"
     ui_word "Erase this disk?" \
-        "Everything on $target_name will be erased: programs, files and other systems. This cannot be undone.
+        "$target_name
+
+Everything on this disk will be erased: programs, files and other systems. This cannot be undone.
 
 Type ERASE to continue." ERASE || continue
     log "erase prompt answered"
