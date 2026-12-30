@@ -7,8 +7,11 @@ top wakeup sources. QEMU cannot measure laptop power use, so only real laptop
 numbers count as a baseline.
 
 The measurement tooling is in `dev/power/` and the release-cleanliness proof
-is `dev/power/check-image`. The baseline tables below are empty and ready for
-the maintainer to fill in on a real laptop.
+is `dev/power/check-image`. **No laptop has been measured yet**, so the tables
+below are empty and Carrel makes no claim about hours of battery life. What was
+done instead is a survey of every timer in the code, and the removal of all
+repeating ones that ran while nobody was typing. Anyone with a laptop can send
+measurements by opening an issue.
 
 ## Conditions for every run
 
@@ -238,8 +241,8 @@ maintainer or read the `index.tsv` rows.
 
 ## Baseline results (real hardware)
 
-Status: **not measured yet** — QEMU numbers do not count. Fill these tables
-from `index.tsv` / `run.json` after running the steps above on at least one
+Status: **not measured** — QEMU numbers do not count. To add a laptop, fill these
+tables from `index.tsv` / `run.json` after running the steps above on at least one
 tier 1 laptop (for example ThinkPad X230, T430, X250, T450, T480, T14 Gen 1 or
 Dell Latitude E7450) with Carrel's development image and a stock Debian 13
 desktop on the same machine.
@@ -269,9 +272,8 @@ cell. Keep them with the results.
 
 ### Before/after issue #117 (real hardware)
 
-Status: **not measured yet** — the before/after power and wakeup comparison
-must be filled in from physical tier 1 laptop runs; QEMU numbers do not count
-and no measurements are assumed here.
+Status: **not measured** — QEMU numbers do not count and no measurements are
+assumed here. Compare 0.2.10 or older (before) with a newer version (after).
 
 | Machine / OS | Scenario | Before #117 avg power (mW) | After #117 avg power (mW) | Before / after top wakeup | Notes |
 |---|---|---:|---:|---|---|

@@ -1,7 +1,8 @@
 # Hardware
 
-Minimum: 64-bit x86 (amd64), 4 GB RAM, 16 GB storage, Intel or AMD integrated
-graphics.
+Minimum: 64-bit x86 (amd64), 1 GB RAM (2 GB is comfortable), 16 GB storage,
+Intel or AMD integrated graphics. The RAM figure comes from virtual computers:
+`tests/boot/run.py --memory 1024` boots, writes, syncs, exports and updates.
 
 | Tier | Models | Promise |
 |---|---|---|

@@ -30,8 +30,8 @@ There are two ways to start Carrel after you flash the USB stick:
 
 ### What you need
 
-- A 64-bit x86 laptop with 4 GB of RAM and Intel or AMD graphics. If you plan
-  to install Carrel, the internal disk needs at least 16 GB.
+- A 64-bit x86 laptop with at least 1 GB of RAM (2 GB is comfortable) and Intel or
+  AMD graphics. If you plan to install Carrel, the internal disk needs at least 16 GB.
 - A USB stick of **8 GB or more**. Everything on it will be erased.
 - A computer running Windows, macOS or Linux to make the USB stick. This can
   be the laptop you want to run Carrel on; just flash the stick first, then
