@@ -280,6 +280,7 @@ pub fn run(application: &gtk::Application) {
     overlay.add_overlay(editor.idle.overlay());
     editor.idle.attach_pointer_activity(&window);
     window.set_child(Some(&overlay));
+    crate::ui::rest_pointer(&window);
 
     // Battery changes go to the bottom line and to the 10 % / 5 % notes;
     // sync and pairing signals go to the screen that shows them.

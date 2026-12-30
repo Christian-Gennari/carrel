@@ -2,14 +2,17 @@
 Description=Carrel recovery menu
 Documentation=file:///usr/share/doc/carrel
 Conflicts=graphical.target
-After=local-fs.target data.mount
+After=local-fs.target data.mount systemd-user-sessions.service systemd-logind.service
+Wants=systemd-logind.service systemd-user-sessions.service
 Before=carrel-recovery.target
 
 [Service]
 Type=oneshot
+# See carrel-installer.service.
+PAMName=login
 StandardInput=tty
-StandardOutput=tty
-StandardError=tty
+StandardOutput=journal
+StandardError=journal
 TTYPath=/dev/tty1
 TTYReset=yes
 TTYVHangup=yes

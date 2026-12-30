@@ -1,0 +1,195 @@
+# Screens for the installer and for recovery.  Sourced by both scripts.
+#
+# The questions are drawn by carrel-setup (shell/src/setup.rs), which runs in
+# cage like the writing screen.  When that does not start (no usable graphics)
+# or stops in the middle, the same question is asked again with whiptail on the
+# text console, so the script never loses its place.
+#
+# ui_menu, ui_confirm and ui_word return 1 when the writer goes back.  The
+# answer is in UI_VALUE.  Call these functions directly, never in $( ).
+
+UI_VALUE=
+ui_graphical=0
+ui_pid=
+ui_dir=
+
+# Start carrel-setup and wait until its first frame is on the screen.
+ui_try_start() {
+    local line=
+    ui_dir="$(mktemp -d /run/carrel-ui.XXXXXX)" || return 1
+    mkfifo "$ui_dir/in" "$ui_dir/out" || return 1
+    /usr/lib/carrel/session-env || return 1
+    (
+        set -a
+        . /run/carrel/session.env
+        set +a
+        exec /usr/bin/cage -d -- /usr/bin/carrel-setup
+    ) <"$ui_dir/in" >"$ui_dir/out" 2> >(systemd-cat -t carrel-setup) &
+    ui_pid=$!
+    exec {ui_to}>"$ui_dir/in" {ui_from}<"$ui_dir/out"
+    rm -rf "$ui_dir"
+    # End of file (cage exited) ends the read at once; the limit is for a
+    # driver that hangs.
+    if IFS= read -r -t 45 line <&"$ui_from" && [ "$line" = ready ]; then
+        return 0
+    fi
+    ui_close
+    return 1
+}
+
+ui_close() {
+    exec {ui_to}>&- {ui_from}<&-
+    if [ -n "$ui_pid" ]; then
+        # carrel-setup ends when its input closes; do not wait for a hang.
+        for _ in $(seq 20); do
+            kill -0 "$ui_pid" 2>/dev/null || break
+            sleep 0.1
+        done
+        kill -9 "$ui_pid" 2>/dev/null
+        wait "$ui_pid" 2>/dev/null
+        ui_pid=
+    fi
+    ui_graphical=0
+}
+
+ui_start() {
+    # A closed pipe must not end the script; it means "use text screens".
+    trap '' PIPE
+    if ui_try_start; then
+        ui_graphical=1
+        log "graphical screens"
+        return 0
+    fi
+    # The same second chance the writing screen gets: draw in software.
+    if [ ! -e /run/carrel/software-render ]; then
+        touch /run/carrel/software-render
+        if ui_try_start; then
+            ui_graphical=1
+            log "graphical screens (drawn in software)"
+            return 0
+        fi
+    fi
+    ui_text_mode
+}
+
+ui_stop() {
+    [ "$ui_graphical" = 1 ] && ui_close
+    return 0
+}
+
+ui_text_mode() {
+    [ "$ui_graphical" = 1 ] && ui_close
+    log "text screens"
+    if [ -x /usr/lib/carrel/keyboard-layout ]; then
+        /usr/lib/carrel/keyboard-layout --apply-vconsole 2>/dev/null || true
+    fi
+}
+
+ui_send() {
+    local out= field
+    for field in "$@"; do
+        field="${field//\\/\\\\}"
+        field="${field//$'\t'/ }"
+        out+="${field//$'\n'/\\n}"$'\t'
+    done
+    printf '%s\n' "${out%$'\t'}" 2>/dev/null >&"$ui_to"
+}
+
+# Send a question and wait for its answer.  Returns 0 (answered), 1 (back) or
+# 2 (the screen is gone: ask again as text).
+ui_ask() {
+    local status= value=
+    UI_VALUE=
+    if ui_send "$@" && IFS=$'\t' read -r status value <&"$ui_from"; then
+        UI_VALUE="$value"
+        [ "$status" = ok ] && return 0
+        return 1
+    fi
+    log "the graphical screen stopped"
+    ui_text_mode
+    return 2
+}
+
+# Black and grey instead of whiptail's blue and red.
+ui_colors='root=white,black window=black,lightgray border=black,lightgray
+shadow=black,black title=black,lightgray textbox=black,lightgray
+button=white,black compactbutton=black,lightgray listbox=black,lightgray
+actlistbox=white,black actsellistbox=white,black sellistbox=black,lightgray
+entry=black,white label=black,lightgray'
+
+# whiptail draws on standard output and prints the answer on standard error.
+ui_whiptail() {
+    UI_VALUE="$(TERM=linux NCURSES_NO_UTF8_ACS=1 NEWT_COLORS="$ui_colors" whiptail "$@" \
+        3>&1 1>/dev/tty1 2>&3 </dev/tty1)"
+}
+
+# ui_menu TITLE TEXT back|shut_down (KEY NAME VALUE NOTE)...
+ui_menu() {
+    local status=0
+    if [ "$ui_graphical" = 1 ]; then
+        ui_ask menu "$@" || status=$?
+        [ "$status" = 2 ] || return "$status"
+    fi
+    local title="$1" text="$2" args=()
+    shift 3
+    while [ "$#" -ge 4 ]; do
+        args+=("$1" "$2${3:+  $3}")
+        [ -n "$4" ] && text+="${text:+$'\n\n'}$2"$'\n'"  $4"
+        shift 4
+    done
+    ui_whiptail --title "$title" --notags --menu "$text" 20 74 6 "${args[@]}"
+}
+
+# ui_message TITLE TEXT [ACTION]
+ui_message() {
+    if [ "$ui_graphical" = 1 ]; then
+        ui_ask message "$1" "$2" "${3:-OK}"
+        [ "$?" = 2 ] || return 0
+    fi
+    ui_whiptail --title "$1" --ok-button "${3:-OK}" --msgbox "$2" 14 74
+    return 0
+}
+
+# ui_confirm TITLE TEXT ACTION
+ui_confirm() {
+    local status=0
+    if [ "$ui_graphical" = 1 ]; then
+        ui_ask confirm "$1" "$2" "$3" || status=$?
+        [ "$status" = 2 ] || return "$status"
+    fi
+    ui_whiptail --title "$1" --yes-button "$3" --no-button "Back" --yesno "$2" 14 74
+}
+
+# ui_word TITLE TEXT WORD: the typed word is in UI_VALUE.
+ui_word() {
+    local status=0
+    if [ "$ui_graphical" = 1 ]; then
+        ui_ask word "$1" "$2" "$3" || status=$?
+        [ "$status" = 2 ] || return "$status"
+    fi
+    ui_whiptail --title "$1" --inputbox "$2" 14 74
+}
+
+# ui_busy TITLE TEXT: stays on the screen until the next call.
+ui_busy() {
+    if [ "$ui_graphical" = 1 ]; then
+        ui_send busy "$1" "$2" && return 0
+        ui_text_mode
+    fi
+    ui_whiptail --title "$1" --infobox "$2" 10 74
+    return 0
+}
+
+# ui_progress PERCENT: under the last ui_busy.  Text screens show no bar.
+ui_progress() {
+    [ "$ui_graphical" = 1 ] && ui_send progress "$1"
+    return 0
+}
+
+# "500 GB" from a number of bytes, the way disks are sold.
+ui_size() {
+    awk -v bytes="$1" 'BEGIN {
+        if (bytes >= 1e12) printf "%.1f TB", bytes / 1e12
+        else printf "%.0f GB", bytes / 1e9
+    }'
+}

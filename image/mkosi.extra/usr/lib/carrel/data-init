@@ -15,6 +15,11 @@ log() {
     echo "CARREL-DATA: $*" >>/dev/ttyS0 2>/dev/null || true
 }
 
+# The first line of a boot on the serial port (the boot itself is quiet): it
+# names the slot and the boot loader.
+# echo reads the backslashes in the EFI loader's paths as escapes.
+log "cmdline $(tr '\\' / </proc/cmdline)"
+
 data=/data
 mkdir -p "$data/writing" "$data/var" "$data/etc" "$data/.etc-work" "$data/.carrel"
 chown 1000:1000 "$data/writing" 2>/dev/null || true

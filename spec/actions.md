@@ -332,28 +332,29 @@ Used by Files delete, Files conflict copy, Trash empty, History restore, Sync un
 
 ---
 
-## 14. Recovery Menu (`image/mkosi.extra/usr/lib/carrel/recovery`)
+## 14. Recovery (`image/mkosi.extra/usr/lib/carrel/recovery`)
 
-Booted via `Carrel recovery` (`systemd.unit=carrel-recovery.target`); `whiptail` menu on `tty1`.
+Started with `Carrel recovery` in the boot menu (`systemd.unit=carrel-recovery.target`). `carrel-setup` (`shell/src/setup.rs`) draws the menu; without usable graphics the same menu is a `whiptail` text screen.
 
-| Menu Item | Defined at | Expected effect | Persists | Status |
-|---|---|---|---|---|
-| `previous` — `Boot previous system` | `recovery:22,129` | Confirm and switch `loader.conf` / `grubenv` to inactive slot (`a`/`b`), then reboot. | `y` | `ok` |
-| `copy` — `Copy all writing to USB drive` | `recovery:55,130` | List removable/USB drives, mount first partition (ext4, FAT or exFAT), copy `/data/writing/` into timestamped folder (on FAT/exFAT, characters those drives reject become `-` and colliding names get ` (2)`), sync & unmount. | `y` | `ok` (fixed in this PR: previously hardcoded `-t ext4` and `cp -a`, breaking FAT drives) |
-| `reset` — `Reset settings (keeps writing)` | `recovery:111,131` | Confirm and remove `/data/writing/.carrel/settings.json` and `stats.json`, keeping writing & history. | `y` | `ok` (fixed in this PR: previously deleted `/data/.carrel/settings.json` instead of `/data/writing/.carrel/settings.json`) |
-| `poweroff` — `Shut down` (or `Esc`/Cancel) | `recovery:132,139` | Shut the computer down (`systemctl poweroff`). | `na` | `ok` |
+| Menu item | Expected effect | Persists | Status |
+|---|---|---|---|
+| `Start the earlier version` | Confirm, make the other slot the default in `loader.conf` / `grubenv`, restart. | `y` | `ok` |
+| `Copy your writing` | Choose a USB drive, mount its first partition (ext4, FAT or exFAT) and copy `/data/writing/` into a dated folder. On FAT and exFAT, characters those drives reject become `-` and colliding names get ` (2)`. | `y` | `ok` |
+| `Reset settings` | Confirm and remove `settings.json` and `stats.json`. Writing and history stay. | `y` | `ok` |
+| `Shut down` or `Esc` | Shut the computer down. | `na` | `ok` |
 
 ---
 
-## 15. USB Installer Menu (`image/mkosi.extra/usr/lib/carrel/installer`)
+## 15. Installer (`image/mkosi.extra/usr/lib/carrel/installer`)
 
-Runs on USB boot (`removable=1` or `TRAN=usb`) before the graphical session.
+Shown before the writing screen when Carrel starts from an external drive (`removable=1` or `TRAN=usb`). Drawn like recovery, with the same text fallback.
 
-| Menu Item | Defined at | Expected effect | Persists | Status |
-|---|---|---|---|---|
-| `try` — `Try Carrel (nothing is changed)` | `installer:95,125` | Exit installer and continue booting into the graphical Carrel session on the USB drive. | `na` | `issue #46` (boot menu wording clarity) |
-| `install` — `Install to this computer` | `installer:96,130` | Choose internal disk (>= 8 GB), require typing `ERASE`, `dd` USB image to disk, grow `/data`, register UEFI `Carrel` boot entry, prompt to remove USB & reboot. | `y` | `issue #46` |
-| Cancel / `Esc` on main menu | `installer:124` | Shut the computer down (`systemctl poweroff`). | `na` | `ok` |
+| Menu item | Expected effect | Persists | Status |
+|---|---|---|---|
+| `Start Carrel` | Continue to the writing screen. Carrel runs from the drive and saves writing on it. | `na` | `ok` |
+| `Install Carrel` | Choose an internal disk (8 GB or more, and not smaller than the drive), type `ERASE`, copy the drive to the disk with a progress line, grow `/data`, make Carrel the first UEFI entry, restart. | `y` | `ok` |
+| `Esc` on the first screen | Shut the computer down. | `na` | `ok` |
+| `Esc` on the disk list or the `ERASE` screen | Go back. Nothing is changed. | `na` | `ok` |
 
 ---
 

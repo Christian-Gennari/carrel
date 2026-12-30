@@ -548,6 +548,33 @@ impl Screen {
     }
 }
 
+/// Carrel is written with the keyboard, so the pointer is not on the screen
+/// until it moves, and a key press puts it away again.
+pub fn rest_pointer(window: &impl IsA<gtk::Widget>) {
+    window.set_cursor_from_name(Some("none"));
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed(|keys, _, _, _| {
+        if let Some(window) = keys.widget() {
+            window.set_cursor_from_name(Some("none"));
+        }
+        glib::Propagation::Proceed
+    });
+    window.add_controller(keys);
+    let motion = gtk::EventControllerMotion::new();
+    motion.set_propagation_phase(gtk::PropagationPhase::Capture);
+    // The first event only says where the pointer already is, and GTK repeats
+    // the last place when the content under it changes.
+    let last = Cell::new(None);
+    motion.connect_motion(move |motion, x, y| {
+        let moved = last.replace(Some((x, y))).is_some_and(|old| old != (x, y));
+        if let (true, Some(window)) = (moved, motion.widget()) {
+            window.set_cursor(None);
+        }
+    });
+    window.add_controller(motion);
+}
+
 /// The Carrel mark ("c|": a round c and a text cursor), drawn with Cairo from
 /// the geometry in `brand/README.md`. It is one flat colour, the text colour
 /// of the theme (dark ink on Paper, soft white on Night), so it matches
