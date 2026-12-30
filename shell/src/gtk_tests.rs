@@ -863,7 +863,7 @@ fn the_import_result_is_said_once() {
     pump(|| !shell.daemon.imported().is_empty());
     settle();
     let headline = "Imported 2 files from CARREL USB";
-    let detail = "Saved in Imported/. Safe to remove.";
+    let detail = "Saved in the Imported folder. Safe to remove.";
     assert_eq!(
         text_on_screen(shell.window.upcast_ref(), headline),
         1,
@@ -1328,7 +1328,7 @@ fn files_search_finds_a_document_in_any_folder() {
     settle();
     shell.type_search("chapter");
     assert!(
-        shell.has_label("Novel/"),
+        shell.has_label("Novel"),
         "the folder path sits dim after the name"
     );
     shell.press("Enter", gdk::Key::Return, none);
@@ -1527,7 +1527,7 @@ fn new_document_has_one_file_and_two_section_headers() {
                 (true, "Recent".to_owned()),
                 (false, "Alpha".to_owned()),
                 (true, "All files".to_owned()),
-                (false, "Novel/".to_owned()),
+                (false, "Novel".to_owned()),
                 (false, "Alpha".to_owned()),
             ]
         );
@@ -1731,7 +1731,7 @@ fn trash_restores_and_empties_from_files_and_palette() {
     shell.press("Enter", gdk::Key::Return, none);
     settle();
     assert!(shell.has_label("Chapter one"), "name without .md");
-    assert!(shell.has_label("Novel/"), "original folder");
+    assert!(shell.has_label("Novel"), "original folder");
     assert!(
         text_on_screen(shell.window.upcast_ref(), "Today") >= 1,
         "deletion date"
@@ -1761,7 +1761,7 @@ fn trash_restores_and_empties_from_files_and_palette() {
     shell.type_text("trash");
     shell.press("Enter", gdk::Key::Return, none);
     settle();
-    assert!(shell.has_label("Letters/"));
+    assert!(shell.has_label("Letters"));
     shell.press("Enter", gdk::Key::Return, none);
     settle();
     assert_eq!(

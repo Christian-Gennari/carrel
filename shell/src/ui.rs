@@ -152,7 +152,7 @@ impl Screen {
 
         let content = gtk::Box::new(gtk::Orientation::Vertical, 14);
         content.set_vexpand(true);
-        content.set_margin_top(22);
+        content.set_margin_top(28);
 
         let hint_slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
         hint_slot.add_css_class("hint-slot");
@@ -199,7 +199,7 @@ impl Screen {
 
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         actions.set_halign(gtk::Align::End);
-        actions.set_margin_top(8);
+        actions.set_margin_top(18);
         actions.append(&cancel);
         actions.append(&accept);
         let mut choices = Vec::new();
@@ -625,7 +625,7 @@ fn draw_mark(context: &gtk::cairo::Context, width: f64, height: f64) {
 /// screen and the Quotes palette footer use this same bar.
 /// Each hint is a key cap and the i18n key of its word.
 pub fn hint_bar(hints: &[(&'static str, &'static str)]) -> gtk::Box {
-    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 18);
+    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 28);
     bar.add_css_class("hint-bar");
     bar.set_halign(gtk::Align::Start);
     bar.set_valign(gtk::Align::End);
@@ -680,13 +680,37 @@ pub fn list() -> gtk::ListBox {
 pub fn scroller(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
     // A list never widens the page frame: a long line or a long file name is
     // the list's business, not the frame's. Every screen keeps one width.
-    gtk::ScrolledWindow::builder()
+    let scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vscrollbar_policy(gtk::PolicyType::Automatic)
         .propagate_natural_width(false)
         .vexpand(true)
         .child(child)
-        .build()
+        .build();
+    if let Some(list) = child.dynamic_cast_ref::<gtk::ListBox>() {
+        follow_selection(&scroller, list);
+    }
+    scroller
+}
+
+/// When the room for a list changes (the page is measured, a status line
+/// appears, a row grows its hint), bring the selected row back into view. A
+/// pointer that scrolls the list changes neither, so it is left alone.
+fn follow_selection(scroller: &gtk::ScrolledWindow, list: &gtk::ListBox) {
+    let weak_scroller = scroller.downgrade();
+    let weak_list = list.downgrade();
+    scroller.vadjustment().connect_changed(move |_| {
+        let (weak_scroller, weak_list) = (weak_scroller.clone(), weak_list.clone());
+        glib::idle_add_local_once(move || {
+            let (Some(scroller), Some(list)) = (weak_scroller.upgrade(), weak_list.upgrade())
+            else {
+                return;
+            };
+            if let Some(row) = list.selected_row() {
+                scroll_now(&scroller, &list, &row);
+            }
+        });
+    });
 }
 
 /// Put a short fade over the top edge of a list. It appears only while the
@@ -694,12 +718,13 @@ pub fn scroller(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
 /// being cut in half under the title.
 pub fn fade_top(scroller: &gtk::ScrolledWindow) -> gtk::Overlay {
     let overlay = gtk::Overlay::new();
+    overlay.add_css_class("list-bleed");
     overlay.set_hexpand(true);
     overlay.set_vexpand(true);
     overlay.set_child(Some(scroller));
 
     let fade = gtk::DrawingArea::new();
-    fade.set_content_height(24);
+    fade.set_content_height(36);
     fade.set_vexpand(false);
     fade.set_valign(gtk::Align::Start);
     fade.set_halign(gtk::Align::Fill);
@@ -803,7 +828,7 @@ pub fn automatic_swatch(day: Theme, night: Theme) -> gtk::DrawingArea {
 /// Big enough to read as a small page, small enough to sit in a row.
 const SWATCH_WIDTH: i32 = 28;
 const SWATCH_HEIGHT: i32 = 18;
-const SWATCH_RADIUS: f64 = 1.5;
+const SWATCH_RADIUS: f64 = 4.0;
 
 fn swatch(theme: Theme, night: Option<Theme>) -> gtk::DrawingArea {
     let area = gtk::DrawingArea::new();
@@ -944,6 +969,22 @@ fn rounded_rect(
     context.close_path();
 }
 
+/// A folder's place in the writing root, in words: "Novel / Part one", the
+/// same form as the document's name over the page. Never a path.
+pub fn folder_path(dir: &std::path::Path) -> String {
+    dir.iter()
+        .map(|part| part.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
+/// The small mark at the end of a folder's row: there is more inside.
+pub fn folder_mark() -> gtk::Label {
+    let mark = gtk::Label::new(Some("›"));
+    mark.add_css_class("row-note");
+    mark
+}
+
 pub fn plain_row(name: &str) -> gtk::ListBoxRow {
     let row = gtk::ListBoxRow::new();
     row.add_css_class("ui-row");
@@ -977,12 +1018,13 @@ pub fn group_row(text: &str) -> gtk::ListBoxRow {
     row.set_selectable(false);
     row.set_activatable(false);
     row.set_can_focus(false);
+    row.add_css_class("quiet-row");
     let label = gtk::Label::new(Some(text));
     label.set_xalign(0.0);
     label.add_css_class("section-title");
     label.set_margin_start(14);
-    label.set_margin_top(10);
-    label.set_margin_bottom(2);
+    label.set_margin_top(20);
+    label.set_margin_bottom(4);
     row.set_child(Some(&label));
     row
 }
@@ -1073,6 +1115,7 @@ pub fn form_row(name: &str, value: &str, dim: bool, changeable: bool) -> gtk::Li
     let arrows = gtk::Label::new(Some("‹ ›"));
     arrows.add_css_class("row-note");
     arrows.set_visible(changeable);
+    arrows.add_css_class("change-mark");
     line.append(&label);
     line.append(&value);
     line.append(&arrows);

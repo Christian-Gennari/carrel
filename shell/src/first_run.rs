@@ -108,7 +108,7 @@ impl FirstRunState {
             ),
             (
                 tr("first.time_zone"),
-                locale::time_zone_label(&settings.time_zone).to_owned(),
+                locale::time_zone_label(&settings.time_zone),
             ),
             (tr("first.start"), String::new()),
         ]
@@ -129,7 +129,7 @@ impl FirstRunState {
                 .collect(),
             FirstStep::TimeZone => locale::TIME_ZONES
                 .iter()
-                .map(|item| locale::time_zone_label(item).to_owned())
+                .map(|item| locale::time_zone_label(item))
                 .collect(),
             FirstStep::Sync => SYNC_CHOICES.iter().map(|key| tr(key).to_owned()).collect(),
         }
@@ -278,7 +278,7 @@ impl FirstRunPage {
 
         let list = ui::list();
         let scroller = ui::scroller(&list);
-        screen.content.append(&scroller);
+        screen.content.append(&ui::fade_top(&scroller));
 
         let page = Rc::new(Self {
             widget: screen.root.clone(),
@@ -437,6 +437,11 @@ impl FirstRunPage {
         let state = self.state.borrow();
         let step = state.step();
         self.screen.set_title(step.title());
+        self.screen.set_status(match step {
+            FirstStep::Welcome => tr("first.welcome_status"),
+            FirstStep::Sync => tr("first.sync_status"),
+            _ => "",
+        });
         if step == FirstStep::Welcome {
             if state.selected == START_WRITING {
                 self.screen.set_hints(&START_HINTS);
@@ -454,8 +459,15 @@ impl FirstRunPage {
             }
         } else {
             self.screen.set_hints(&HINTS);
-            for option in state.options() {
-                let row = ui::plain_row(&option);
+            for (index, option) in state.options().iter().enumerate() {
+                // A service says what connecting it gives the writer, as on Sync.
+                let promise = match (step, index) {
+                    (FirstStep::Sync, 1) => tr("sync.promise_nostos"),
+                    (FirstStep::Sync, 2) => tr("sync.promise_self"),
+                    (FirstStep::Sync, 3) => tr("sync.promise_google"),
+                    _ => "",
+                };
+                let row = ui::value_row(option, "", promise);
                 self.list.append(&row);
             }
         }
@@ -503,7 +515,7 @@ mod tests {
         let rows = state.welcome_options(&settings);
         assert_eq!(rows[0], ("Language", "Deutsch".to_owned()));
         assert_eq!(rows[1], ("Keyboard", "German".to_owned()));
-        assert_eq!(rows[2], ("Time zone", "Europe/Berlin".to_owned()));
+        assert_eq!(rows[2], ("Time zone", "Berlin".to_owned()));
         assert_eq!(rows[3], ("Start writing", String::new()));
         assert_eq!(state.choice_count(), 4);
     }

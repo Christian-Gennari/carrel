@@ -697,7 +697,9 @@ impl FilesPage {
         row.set_selectable(false);
         row.set_activatable(false);
         row.set_can_focus(false);
+        state.widget.set_margin_start(14);
         state.widget.set_margin_bottom(10);
+        row.add_css_class("quiet-row");
         row.set_child(Some(&state.widget));
         self.push_row(row, None);
     }
@@ -816,7 +818,7 @@ impl FilesPage {
             return (row, Some(field));
         }
         let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        let label = gtk::Label::new(Some(&format!("{name}/")));
+        let label = gtk::Label::new(Some(name));
         label.set_xalign(0.0);
         label.set_ellipsize(pango::EllipsizeMode::End);
         label.add_css_class("folder-name");
@@ -824,6 +826,7 @@ impl FilesPage {
         let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
         line.append(&spacer);
+        line.append(&ui::folder_mark());
         row.set_child(Some(&line));
         (row, None)
     }
@@ -834,12 +837,9 @@ impl FilesPage {
         let name = if dir.as_os_str().is_empty() {
             tr("files.writing").to_owned()
         } else {
-            format!(
-                "{}/",
-                dir.file_name()
-                    .map(|name| name.to_string_lossy().to_string())
-                    .unwrap_or_default()
-            )
+            dir.file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default()
         };
         let label = gtk::Label::new(Some(&name));
         label.set_xalign(0.0);
@@ -1540,11 +1540,7 @@ fn collect_dirs(store: &Store, dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn folder_label(dir: &Path) -> String {
-    if dir.as_os_str().is_empty() {
-        String::new()
-    } else {
-        format!("{}/", dir.display())
-    }
+    ui::folder_path(dir)
 }
 
 /// The printable character a key press means, or `None` for a command chord,

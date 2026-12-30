@@ -256,7 +256,7 @@ impl TrashPage {
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_default();
         let shown = if entry.is_dir {
-            format!("{name}/")
+            name
         } else {
             display_name(&name)
         };
@@ -272,7 +272,7 @@ impl TrashPage {
         line.append(&label);
 
         let folder = match entry.rel.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => format!("{}/", parent.display()),
+            Some(parent) if !parent.as_os_str().is_empty() => ui::folder_path(parent),
             _ => tr("files.writing").to_owned(),
         };
         let folder_label = gtk::Label::new(Some(&folder));
@@ -300,7 +300,9 @@ impl TrashPage {
         row.set_selectable(false);
         row.set_activatable(false);
         row.set_can_focus(false);
+        state.widget.set_margin_start(14);
         state.widget.set_margin_bottom(10);
+        row.add_css_class("quiet-row");
         row.set_child(Some(&state.widget));
         self.rows.borrow_mut().push(None);
         self.list.append(&row);

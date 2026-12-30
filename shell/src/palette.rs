@@ -382,6 +382,7 @@ impl CommandPalette {
             .propagate_natural_height(true)
             .max_content_height(LIST_MAX_HEIGHT)
             .child(&list)
+            .margin_bottom(6)
             .build();
         scroller.set_can_focus(false);
 
@@ -816,7 +817,10 @@ fn row_widget(row: &PaletteRow) -> gtk::ListBoxRow {
         Action::Open(path) => {
             let path = display_path(path);
             match path.rsplit_once('/') {
-                Some((folder, name)) => (name.to_string(), Some(format!("{folder}/"))),
+                Some((folder, name)) => (
+                    name.to_string(),
+                    Some(ui::folder_path(std::path::Path::new(folder))),
+                ),
                 None => (path.clone(), None),
             }
         }
@@ -1133,7 +1137,7 @@ impl KeySheet {
         widget.add_css_class("key-sheet");
         widget.set_halign(gtk::Align::Center);
         widget.set_valign(gtk::Align::Center);
-        widget.set_width_request(780);
+        widget.set_width_request(820);
         widget.append(&title);
         widget.append(&columns);
         widget.append(&hint);
@@ -1197,8 +1201,8 @@ fn group(
     column.append(&heading);
 
     let grid = gtk::Grid::new();
-    grid.set_row_spacing(8);
-    grid.set_column_spacing(14);
+    grid.set_row_spacing(10);
+    grid.set_column_spacing(20);
     for (index, (keys, word)) in rows.iter().enumerate() {
         let cap = gtk::Label::new(Some(keys));
         cap.add_css_class("key-cap");
