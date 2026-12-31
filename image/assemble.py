@@ -296,7 +296,7 @@ def entry_conf(
     sort_key: str, extra: str = "",
 ) -> str:
     """A Boot Loader Specification Type #1 entry for systemd-boot."""
-    initrd, modules = initrd_paths(version, kver)
+    initrd, modules = initrd_paths(kver)
     return (
         f"title {title}\n"
         f"version {version}\n"
@@ -308,13 +308,18 @@ def entry_conf(
     )
 
 
-# Every 0.x release before 0.3.0 must use the shared /carrel/initrd: a
-# 0.1.0/0.2.0 device's update code installs only the root, verity, signature
-# and entry, so it never receives /carrel/<kernel-version>/initrd, and those
-# devices update straight to the newest release.  0.3.0 and later install the
-# initrd in the kernel archive (kernel.transfer) and name the per-kernel copy,
-# which leaves the previous slot's initrd untouched.
-FIRST_PER_KERNEL_INITRD = (0, 3, 0)
+# A boot entry with this kernel must name the shared /carrel/initrd.  0.1.0 and
+# 0.2.0 carry the kernel, but their update code installs only the root, verity,
+# signature and entry: they never receive /carrel/<kernel-version>/initrd, and
+# systemd-boot then stops at the firmware instead of trying the other slot.
+# Entries with a newer kernel name the per-kernel copy, which comes with the
+# kernel archive (kernel.transfer) and leaves the previous slot's initrd alone.
+SHARED_INITRD_KERNEL = "6.12.116+deb13-amd64"
+
+# 0.2.1 shipped this kernel without a per-kernel initrd and without the kernel
+# transfer, so an entry that names it has the same fault there.  release.py
+# refuses it.
+UNSAFE_KERNEL = "6.12.117+deb13-amd64"
 
 
 INITRD_EXTRA = Path(__file__).resolve().parent / "initrd-extra"
@@ -444,18 +449,11 @@ def finalize_initrd(initrd: Path, microcode: Path | None) -> None:
     initrd.write_bytes(head + packed + extra)
 
 
-def uses_shared_initrd(version: str) -> bool:
-    try:
-        parts = tuple(int(part) for part in version.split(".")[:3])
-    except ValueError:
-        return False
-    return parts < FIRST_PER_KERNEL_INITRD
-
-
-def initrd_paths(version: str, kver: str) -> tuple[str, str]:
-    if uses_shared_initrd(version):
-        return "/carrel/initrd", f"/carrel/{kver}/kernel-modules.initrd"
-    return f"/carrel/{kver}/initrd", f"/carrel/{kver}/kernel-modules.initrd"
+def initrd_paths(kver: str) -> tuple[str, str]:
+    modules = f"/carrel/{kver}/kernel-modules.initrd"
+    if kver == SHARED_INITRD_KERNEL:
+        return "/carrel/initrd", modules
+    return f"/carrel/{kver}/initrd", modules
 
 
 def cmdline(slot: str, roothash: str, extra: str = "") -> str:
@@ -625,10 +623,9 @@ def main() -> int:
     with tempfile.TemporaryDirectory(dir=out) as tmp:
         work = Path(tmp)
 
-        # Keep a per-kernel copy of the shared initrd.  Releases from 0.3.0
-        # name it in their entries and install it with the kernel transfer;
-        # the copy in the image lets the offline 0.3.0 fixture and an
-        # unchanged-kernel update boot without downloading it again.
+        # Keep a per-kernel copy of the shared initrd: the GRUB menu names
+        # it, and so do the entries of releases with a newer kernel
+        # (initrd_paths).
         shared_initrd = work / "initrd"
         esp.copy_out("/carrel/initrd", shared_initrd)
         microcode = None

@@ -273,10 +273,15 @@ the kernel version, not the release version, so `carreld update` and
 `apply-update` run a second `systemd-sysupdate` pass for it and unpack it into
 `/carrel/<kernel-version>/` on the ESP (a directory transfer; systemd 257
 asserts on a wildcard followed by a slash in `MatchPattern`). The kernel pass
-runs before the root/entry pass. 0.3.0 and later entries (and the GRUB menu)
-name `/carrel/<kernel-version>/initrd`; every release before 0.3.0 (0.2.2,
-0.2.3, 0.2.4, 0.2.5, 0.2.6, 0.2.7, 0.2.8, 0.2.9, 0.2.10) keeps the shared `/carrel/initrd` because a 0.1.0/0.2.0
-device cannot install a new initrd and updates straight to the newest release.
+runs before the root/entry pass. The initrd in a boot entry follows the
+kernel, not the release: an entry with `6.12.116+deb13-amd64` names the shared
+`/carrel/initrd`, because a 0.1.0/0.2.0 device has that kernel but never
+receives a per-kernel initrd, and systemd-boot stops at the firmware when an
+entry's initrd is missing. An entry with a newer kernel names
+`/carrel/<kernel-version>/initrd` (`initrd_paths` in `assemble.py`).
+`release.py` refuses `6.12.117+deb13-amd64` for a real release: 0.2.1 has that
+kernel without its initrd. The `field` scenario tests this with the published
+0.1.0 image.
 0.2.1 shipped 6.12.117 without the kernel transfer, so it cannot boot a 0.2.2
 payload and stays on 0.2.1 safely.
 

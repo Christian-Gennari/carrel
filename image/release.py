@@ -220,6 +220,11 @@ def main() -> int:
     esp = assemble.Esp(image, esp_part["first"] * 512)
     kver = assemble.kernel_versions(esp)
     current_kernel = args.kernel_version or kver
+    if kver == assemble.UNSAFE_KERNEL:
+        print(f"release: refusing {kver}: a computer with 0.2.1 has this kernel "
+              "without its\ninitrd and would stop at the firmware.  Use a newer "
+              "one (image/update-kernel).", file=sys.stderr)
+        return 2
 
     previous_kernel = args.previous_kernel
     if previous_kernel is None:
