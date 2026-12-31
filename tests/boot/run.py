@@ -26,7 +26,8 @@ Scenarios (all run by `make test-boot`):
   typing-slow-disk  start Carrel from a USB drive that writes like a slow stick,
              type across autosaves, a new file's naming and two sync rounds
              against a local server, and fail when the shell's stall log shows
-             a main-loop stall over 250 ms, or over 500 ms of stalls in all
+             a main-loop stall over 250 ms, or over 500 ms of stalls in all; it
+             measures milliseconds, so run it alone on a quiet computer
   update     stage the offline update fixture, apply it with sysupdate, make
              the new slot fail to reach boot-complete three times and assert
              that the previous slot boots
