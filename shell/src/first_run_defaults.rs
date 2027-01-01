@@ -111,6 +111,7 @@ fn language_from_locale(locale: Option<&str>) -> &'static str {
         "nl" => "Nederlands",
         "pl" => "Polski",
         "tr" => "Türkçe",
+        "sv" => "Svenska",
         _ => "English",
     }
 }

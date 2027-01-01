@@ -78,6 +78,9 @@ if [ -d /sys/firmware/efi ] && [ -d /boot/loader/entries ]; then
     fi
 fi
 
+# A GRUB menu from an older image cannot follow a kernel change: update it.
+/usr/lib/carrel/grub-kernels /boot 2>&1 | while read -r line; do log "$line"; done
+
 # GRUB (BIOS) has no EFI variables; mark this slot's boot good.
 if [ -f /boot/grub/grubenv ]; then
     grub-editenv /boot/grub/grubenv set \

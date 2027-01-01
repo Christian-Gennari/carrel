@@ -15,6 +15,7 @@ pub mod files_conflict;
 pub mod first_run;
 pub mod first_run_defaults;
 pub mod focus;
+pub mod fonts;
 pub mod goal;
 #[cfg(test)]
 mod gtk_tests;

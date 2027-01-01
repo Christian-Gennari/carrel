@@ -593,7 +593,18 @@ impl DaemonCore {
             .await
     }
 
+    /// The shell saves the open file when logind announces the power off, and
+    /// the session ends as soon as the inhibitor is gone. So the inhibitor
+    /// stays for the shell's moment also when there is nothing to sync.
     async fn sync_before_shutdown_with(&self, timing: ShutdownTiming) -> ShutdownSync {
+        let (outcome, ()) = tokio::join!(
+            self.run_shutdown_sync(timing),
+            tokio::time::sleep(timing.flush_grace)
+        );
+        outcome
+    }
+
+    async fn run_shutdown_sync(&self, timing: ShutdownTiming) -> ShutdownSync {
         if !sync_at_shutdown_enabled(&self.writing_dir) {
             return ShutdownSync::Off;
         }
@@ -2840,6 +2851,25 @@ mod tests {
         assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
         assert!(harness.rfkill.calls.lock().unwrap().is_empty());
         assert!(harness.events.events().is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_the_shell_to_save_without_a_sync() {
+        let harness = shutdown_harness(FakeRunner::new(false));
+        set_sync_at_shutdown(&harness, false);
+        let grace = Duration::from_millis(120);
+        let started = std::time::Instant::now();
+
+        let outcome = harness
+            .core
+            .sync_before_shutdown_with(ShutdownTiming {
+                flush_grace: grace,
+                ..QUICK
+            })
+            .await;
+
+        assert_eq!(outcome, ShutdownSync::Off);
+        assert!(started.elapsed() >= grace);
     }
 
     #[tokio::test]

@@ -48,6 +48,18 @@ def write_os_release(root: Path, version: str) -> None:
     marker.write_text(version + "\n")
 
 
+def debian_packages(root: Path) -> str:
+    """ "package version" lines from the image's dpkg database."""
+    lines = []
+    for block in (root / "var/lib/dpkg/status").read_text().split("\n\n"):
+        fields = dict(re.findall(r"^(Package|Status|Version): (.*)$", block, re.MULTILINE))
+        if fields.get("Status", "").endswith(" installed"):
+            lines.append(f"{fields['Package']} {fields['Version']}\n")
+    if not lines:
+        raise SystemExit("the image has no dpkg database")
+    return "".join(sorted(lines))
+
+
 def sign_manifest(manifest: Path, secret: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="carrel-release-gpg-") as home:
         os.chmod(home, 0o700)
@@ -208,6 +220,11 @@ def main() -> int:
     esp = assemble.Esp(image, esp_part["first"] * 512)
     kver = assemble.kernel_versions(esp)
     current_kernel = args.kernel_version or kver
+    if kver == assemble.UNSAFE_KERNEL:
+        print(f"release: refusing {kver}: a computer with 0.2.1 has this kernel "
+              "without its\ninitrd and would stop at the firmware.  Use a newer "
+              "one (image/update-kernel).", file=sys.stderr)
+        return 2
 
     previous_kernel = args.previous_kernel
     if previous_kernel is None:
@@ -238,6 +255,7 @@ def main() -> int:
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         write_os_release(root, args.version)
+        packages = debian_packages(root)
         root_image = work / "carrel-root.raw"
         run(
             "mkfs.erofs", "-zlz4hc,9", "-L", "carrel-root",
@@ -288,6 +306,8 @@ def main() -> int:
     # kernel of this release so the next release's guard and support can read
     # it from the GitHub assets.
     (out / "KERNEL").write_text(current_kernel + "\n")
+    # Read by the weekly security check (image/security-check).
+    (out / "PACKAGES").write_text(packages)
 
     (out / "README").write_text(
         f"""Carrel {args.version} online update
@@ -307,6 +327,7 @@ Files:
   carrel-kernel-{current_kernel}.tar       kernel, module initrd and initrd
                                           (unpacks into /carrel/{current_kernel}/)
   KERNEL                                  kernel version (metadata, not downloaded)
+  PACKAGES                                Debian packages in the image (metadata)
 
 The root hash is {roothash}.  The kernel is {current_kernel}.
 """

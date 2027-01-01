@@ -74,6 +74,13 @@ write.
   `systemd-boot` and kernel, so Secure Boot can stay on.
 - **Wi-Fi off by default.** The Wi-Fi radio is blocked with rfkill except
   during a sync, pairing or Wi-Fi setup that you start.
+- **Regular security fixes.** Each week a check compares the newest release
+  with Debian's security archive. A fix that a Carrel device can meet, for
+  example in the kernel or in Wi-Fi, ships within a week; the others ship
+  within a month.
+- **Small attack surface.** No browser, no login, no open ports and no terminal. The
+  network is on only while a sync that you started runs, and Carrel works fully
+  without it.
 - **Known limits.** The initrd and the boot entry's `roothash=` on the FAT ESP
   are not signed by Debian's chain, so someone with physical access can
   replace them. Drafts and device state on `/data` are plain, unencrypted files
@@ -127,10 +134,12 @@ Download the image from [carrel.nostos.page](https://carrel.nostos.page) or from
    (Carrel copies itself to an internal disk and erases that disk; type
    `ERASE`).
 
-**Hardware.** Any 64-bit x86 laptop with 4 GB of RAM, 16 GB of storage and Intel
-or AMD graphics. Tested and supported first: ThinkPad X230, T430, X250, T450,
-T480 and T14 Gen 1, and Dell Latitude E7450. Other laptops with Intel graphics
-and Intel Wi-Fi should work. NVIDIA Optimus and Chromebooks are not supported.
+**Hardware.** A 64-bit x86 laptop with 1 GB of RAM (2 GB is comfortable), 16 GB of
+storage and Intel or AMD graphics. Built first for the ThinkPad X230, T430, X250,
+T450, T480 and T14 Gen 1, and the Dell Latitude E7450. Other laptops with Intel
+graphics and Intel Wi-Fi should work. NVIDIA Optimus and Chromebooks are not
+supported. [Which laptops people have tried, and which netbooks can run
+it](docs/hardware.md).
 
 - **Intel MacBook Air (2011–2017, experimental):** Use
   `carrel-<version>-mac.img.xz`. On the 2011 13-inch model (MacBookAir4,2) the
@@ -172,9 +181,9 @@ and more on [YouTube (@nostosapp)](https://www.youtube.com/@nostosapp).
 Carrel OS 0.2.10 is a preview release. The whole system is tested automatically
 in QEMU: boot on UEFI, Secure Boot and BIOS, install to a blank disk, power
 cut, update with rollback, recovery menu, and the signed release images
-(standard and Mac). Real-laptop testing is underway (with Intel MacBook Air
-2011–2017 experimental), so expect rough edges and keep a copy of anything
-important. Installed devices check
+(standard and Mac). Those tests run in virtual computers. Few real laptops have
+been tried yet ([reports](docs/hardware.md)), so start from the USB stick first,
+and keep a copy of anything important. Installed devices check
 [GitHub Releases](https://github.com/Christian-Gennari/carrel/releases) for
 signed updates.
 

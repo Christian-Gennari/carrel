@@ -1,0 +1,46 @@
+# Once a week: does the newest release miss a Debian security fix?
+# Keeps one open issue with the list, and closes it when a release has them.
+name: Security check
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+  issues: write
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare the newest release with Debian's security archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: "Security: ship newer Debian packages"
+        run: |
+          tag="$(gh release view --json tagName -q .tagName)"
+          if ! gh release download "$tag" -p PACKAGES; then
+            echo "$tag has no PACKAGES file"
+            exit 0
+          fi
+          number="$(gh issue list --state open --search "in:title \"$TITLE\"" --json number -q '.[0].number // empty')"
+          status=0
+          image/security-check PACKAGES > list.md || status=$?
+          cat list.md
+          if [ "$status" = 0 ]; then
+            [ -z "$number" ] || gh issue close "$number" -c "$tag has these fixes."
+            exit 0
+          fi
+          grep -q '^| Package' list.md || exit 1
+          {
+            echo "Debian has security fixes that $tag does not have:"
+            echo
+            cat list.md
+            echo
+            echo 'To ship them: see "Security updates" in `image/README.md`.'
+          } > body.md
+          if [ -n "$number" ]; then
+            gh issue edit "$number" -F body.md
+          else
+            gh issue create -t "$TITLE" -F body.md
+          fi

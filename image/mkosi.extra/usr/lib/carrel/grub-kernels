@@ -1,0 +1,72 @@
+#!/bin/sh
+# Let the GRUB menu follow a kernel change (BIOS computers and Macs).
+#
+#   grub-kernels BOOT-DIR
+#
+# An update brings its own boot entry for systemd-boot, but the GRUB menu on
+# the ESP is written once, by the image.  Up to 0.2.10 that menu names one
+# kernel directory for both slots, so a new root would start with the old
+# kernel and find no modules.  The current menu reads the kernel of each slot
+# from grubenv (carrel_a_kernel, carrel_b_kernel; image/assemble.py).
+#
+# boot-complete runs this after a healthy start.  It rewrites an old menu in
+# place, once, and leaves everything else alone.
+set -eu
+
+boot="${1:?usage: grub-kernels BOOT-DIR}"
+cfg="$boot/grub/grub.cfg"
+[ -f "$cfg" ] && [ -f "$boot/grub/grubenv" ] || exit 0
+grep -q 'carrel_a_kernel' "$cfg" && exit 0
+
+kernel="$(sed -n 's|^ *linux /carrel/\([^/ ]*\)/vmlinuz .*|\1|p' "$cfg" | sort -u)"
+# One kernel for every entry, and its files are there: anything else is not a
+# menu this script knows.
+case "$kernel" in ''|*"
+"*) echo "grub-kernels: unknown menu; not changed" >&2; exit 0 ;; esac
+dir="$boot/carrel/$kernel"
+[ -f "$dir/vmlinuz" ] && [ -f "$dir/kernel-modules.initrd" ] || exit 0
+if [ ! -f "$dir/initrd" ]; then
+    # Installed by 0.1.0 or 0.2.0: only the shared initrd exists.
+    [ -f "$boot/carrel/initrd" ] || exit 0
+    cp "$boot/carrel/initrd" "$dir/initrd.new"
+    sync
+    mv "$dir/initrd.new" "$dir/initrd"
+fi
+
+awk -v kernel="$kernel" '
+    /^menuentry / {
+        slot = ($0 ~ /--id carrel-b /) ? "b" : "a"
+    }
+    /^if \[ -f \/grub\/grubenv \]/ && !done {
+        print "set carrel_a_kernel=" kernel
+        print "set carrel_b_kernel=" kernel
+        done = 1
+    }
+    /load_env --file \/grub\/grubenv/ {
+        $0 = $0 " carrel_a_kernel carrel_b_kernel"
+    }
+    /^ *linux \/carrel\// {
+        sub(/\/carrel\/[^\/ ]*\/vmlinuz/, "/carrel/${carrel_" slot "_kernel}/vmlinuz")
+        if ($0 !~ / quiet /) {
+            sub(/ systemd\.getty_auto=no/, " quiet loglevel=3 systemd.show_status=false vt.global_cursor_default=0 systemd.getty_auto=no")
+        }
+    }
+    /^ *initrd \/carrel\// {
+        dir = "/carrel/${carrel_" slot "_kernel}"
+        $0 = "    initrd " dir "/initrd " dir "/kernel-modules.initrd"
+    }
+    { print }
+' "$cfg" >"$cfg.new"
+
+# Both slots and recovery, or the menu stays as it was.
+if [ "$(grep -c 'linux /carrel/${carrel_[ab]_kernel}/vmlinuz' "$cfg.new")" != 3 ] ||
+        [ "$(grep -c 'carrel_a_kernel carrel_b_kernel$' "$cfg.new")" != 1 ] ||
+        [ "$(grep -c '^set carrel_[ab]_kernel=' "$cfg.new")" != 2 ]; then
+    rm -f "$cfg.new"
+    echo "grub-kernels: unknown menu; not changed" >&2
+    exit 0
+fi
+sync
+mv "$cfg.new" "$cfg"
+sync
+echo "grub-kernels: the menu now reads the kernel of each slot"

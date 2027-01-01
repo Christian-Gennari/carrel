@@ -33,7 +33,7 @@ systemd-repart creates the table from `mkosi.repart/`:
 | data | ≥ 2 GiB | ext4 | grows to fill the disk |
 
 The two root slots are labelled `carrel-root-<version>`
-(`carrel-root-0.2.10` and `carrel-root-0` in a fresh image). The version in the
+(`carrel-root-0.3.0` and `carrel-root-0` in a fresh image). The version in the
 label is what systemd-sysupdate compares; both slots deliberately share the
 same label prefix so sysupdate can pick the older one. The data and hash
 partition UUIDs are fixed (`1111…`/`2222…` for roots, `5555…`/`6666…` for
@@ -191,10 +191,6 @@ Updates use `systemd-sysupdate` (transfer files in
    the previous slot. systemd-boot 257 does not remove a `+0-N` entry by
    itself, so this last step is deliberately done by the OS.
 
-The kernel and initrd in `carrel/` are shared by both slots (as for BIOS): a
-release that changes the kernel must also update those files; the current
-release pipeline changes the root filesystem and the entries.
-
 GRUB (BIOS) has no EFI boot counter. `grub.cfg` reads `carrel_default`,
 `carrel_<slot>_tries` and `carrel_<slot>_roothash` from `grubenv`, decrements
 the counter on each boot and switches to the other slot when it reaches zero.
@@ -229,7 +225,7 @@ Private keys never enter git:
   slots, writes `SHA256SUMS` and signs it as `SHA256SUMS.gpg` with the update
   key. It also builds the file users flash (next section). `make
   release-test` builds a fixture one version higher (`out/release-test/`,
-  `TEST_RELEASE_VERSION`, default 0.3.0) that only the online-update boot test
+  `TEST_RELEASE_VERSION`, default 0.3.1) that only the online-update boot test
   serves; it is never published.
 
 The daemon checks and downloads updates only inside a sync session's radio
@@ -277,16 +273,58 @@ the kernel version, not the release version, so `carreld update` and
 `apply-update` run a second `systemd-sysupdate` pass for it and unpack it into
 `/carrel/<kernel-version>/` on the ESP (a directory transfer; systemd 257
 asserts on a wildcard followed by a slash in `MatchPattern`). The kernel pass
-runs before the root/entry pass. 0.3.0 and later entries (and the GRUB menu)
-name `/carrel/<kernel-version>/initrd`; every release before 0.3.0 (0.2.2,
-0.2.3, 0.2.4, 0.2.5, 0.2.6, 0.2.7, 0.2.8, 0.2.9, 0.2.10) keeps the shared `/carrel/initrd` because a 0.1.0/0.2.0
-device cannot install a new initrd and updates straight to the newest release.
+runs before the root/entry pass. The initrd in a boot entry follows the
+kernel, not the release: an entry with `6.12.116+deb13-amd64` names the shared
+`/carrel/initrd`, because a 0.1.0/0.2.0 device has that kernel but never
+receives a per-kernel initrd, and systemd-boot stops at the firmware when an
+entry's initrd is missing. An entry with a newer kernel names
+`/carrel/<kernel-version>/initrd` (`initrd_paths` in `assemble.py`).
+`release.py` refuses `6.12.117+deb13-amd64` for a real release: 0.2.1 has that
+kernel without its initrd. The `field` scenario tests this with the published
+0.1.0 image.
 0.2.1 shipped 6.12.117 without the kernel transfer, so it cannot boot a 0.2.2
 payload and stays on 0.2.1 safely.
+
+The GRUB menu (BIOS computers and Macs) is on the ESP and no update replaces
+it. It reads the kernel directory of each slot from `grubenv`
+(`carrel_a_kernel`, `carrel_b_kernel`), and `apply-update` writes there the
+kernel that its payload names. Up to 0.2.10 the menu named one fixed directory
+for both slots. After the first healthy start of a newer release,
+`/usr/lib/carrel/grub-kernels` rewrites such a menu once, to exactly the text a
+new image has. **So the first release with `grub-kernels` must keep the kernel
+in `image/previous-release-kernel`.** Releases after it can change the kernel.
+A BIOS computer or Mac that skips that release boots the old kernel with the new
+root, fails three times and goes back to its old version; it needs a new
+installation from USB.
 
 `image/kernel.env` is the single pinned kernel manifest sourced by both
 `image/mkosi.prepare` (final kernel + build-overlay headers) and
 `image/mkosi.build.chroot`.
+
+## Security updates
+
+Carrel ships Debian 13's packages, so Debian's security fixes reach a device
+with the next Carrel release.
+
+- **Cadence.** Every Monday, `.github/workflows/security-check.yml` compares
+  the newest release (its `PACKAGES` file) with Debian's security archive and
+  keeps one open issue that lists what is missing. A release goes out within a
+  week for a fix that a Carrel device can meet: the kernel, Wi-Fi firmware and
+  drivers, `wpa_supplicant`, NetworkManager, TLS, file systems and USB. Other
+  fixes go out with the next planned release, at the latest once a month.
+- **Userland.** `make image` always installs the newest Debian packages. A
+  rebuild is enough.
+- **Kernel.** `image/update-kernel` pins the newest 6.12 kernel in
+  `image/kernel.env` (`--check` only reports), with checksums from Debian's
+  security archive. Broadcom's `wl` is compiled for it in the same build.
+- **Gate.** Build, then run `make test-boot`. It covers Secure Boot, a kernel
+  change on UEFI, BIOS and the Mac image, and rollback.
+- **Field test.** `tests/boot/run.py --scenario field --field-image
+  carrel-<older version>.img.xz` installs an older published release and updates
+  it twice: to `out/release/`, then to `out/release-test/`, which has another
+  kernel version. Run it for the standard image and the Mac image.
+- **Record.** After the release, put its kernel in
+  `image/previous-release-kernel`.
 
 ## Broadcom Wi-Fi & Intel MacBook Air support (experimental)
 
@@ -337,8 +375,7 @@ differs:
   only if neither variable is usable.
 - `grub/grub.cfg` is the BIOS A/B menu without the serial console. Updates,
   boot counting and rollback use `grubenv`, as on BIOS. GRUB writes the boot
-  counter to the ESP through the firmware. As on BIOS, the menu names one
-  kernel directory, so it does not follow a kernel change in an update.
+  counter to the ESP through the firmware.
 - `carrel/mac-image` is the marker. With it, the installer's firmware boot
   entry starts `\EFI\BOOT\BOOTX64.EFI` (this GRUB) instead of shim. Without
   an entry, Apple firmware starts the installed disk only from the Option
