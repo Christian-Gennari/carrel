@@ -198,7 +198,7 @@ impl FontChoice {
     }
 }
 
-/// Body text is measured in pixels (spec/03-ui.md): 19 px by default, and
+/// Body text is measured in pixels (spec/03-ui.md): 21 px by default, and
 /// Ctrl+= / Ctrl+- walk one pixel at a time from 16 to 24.
 pub const MIN_FONT_SIZE: u32 = 16;
 pub const MAX_FONT_SIZE: u32 = 24;
@@ -281,7 +281,7 @@ impl Default for Settings {
             day_theme: Theme::Light,
             night_theme: Theme::Dark,
             font: FontChoice::Serif,
-            font_size: 19,
+            font_size: 21,
             daily_goal: 500,
             goal_display: GoalDisplay::Numbers,
             focus_mode: false,
@@ -426,7 +426,7 @@ mod tests {
         assert_eq!(settings.day_theme, Theme::Light);
         assert_eq!(settings.night_theme, Theme::Dark);
         assert_eq!(settings.font, FontChoice::Serif);
-        assert_eq!(settings.font_size, 19);
+        assert_eq!(settings.font_size, 21);
         assert_eq!(settings.daily_goal, 500);
         assert_eq!(settings.goal_display, GoalDisplay::Numbers);
         assert!(!settings.focus_mode);
@@ -546,7 +546,7 @@ mod tests {
     fn font_size_steps_and_stops() {
         let mut settings = Settings::default();
         assert!(settings.larger_font());
-        assert_eq!(settings.font_size, 20);
+        assert_eq!(settings.font_size, 22);
         for _ in 0..20 {
             settings.larger_font();
         }

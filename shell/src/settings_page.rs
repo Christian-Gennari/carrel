@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gtk::prelude::*;
-use gtk::{gdk, glib};
+use gtk::{gdk, glib, pango};
 
 use crate::backlight::{clamp_percent, step_percent, Backlight, MAX_BRIGHTNESS_PERCENT};
 use crate::daemon::Client;
@@ -20,7 +20,7 @@ use crate::idle::IdleController;
 use crate::locale;
 use crate::nav::Navigator;
 use crate::settings::{
-    FontChoice, Settings, Theme, DAILY_GOAL_STEP, MAX_DAILY_GOAL, MIN_DAILY_GOAL,
+    FontChoice, Settings, Theme, ThemeChoice, DAILY_GOAL_STEP, MAX_DAILY_GOAL, MIN_DAILY_GOAL,
 };
 use crate::storage::{self, StorageInfo, StorageProbe};
 use crate::ui;
@@ -540,41 +540,31 @@ fn cycle_theme(list: &[Theme], current: Theme, delta: i32) -> Theme {
     list[((index + delta).rem_euclid(len)) as usize]
 }
 
-/// The keys that work on the selected row: a value moves with Left/Right, a
-/// screen opens with Enter, and Esc always goes back. Enter leads when Enter
-/// does something, and Esc is always last, on every screen.
+/// The keys that work on the selected row: a value moves with Left/Right and a
+/// screen opens with Enter. A row that only tells something has none.
 fn hints_for(state: &SettingsState, settings: &Settings) -> Vec<(&'static str, &'static str)> {
     match state.row(settings) {
         SettingRow::Wifi | SettingRow::SyncBackends | SettingRow::Storage => {
-            vec![
-                ("Enter", "hint.open"),
-                ("↑ ↓", "hint.move"),
-                ("Esc", "hint.back"),
-            ]
+            vec![("Enter", "hint.open")]
         }
-        SettingRow::Update if state.update.ready() => {
-            vec![
-                ("Enter", "hint.update"),
-                ("↑ ↓", "hint.move"),
-                ("Esc", "hint.back"),
-            ]
-        }
+        SettingRow::Update if state.update.ready() => vec![("Enter", "hint.update")],
         SettingRow::Keyboard if state.keyboard_restart_needed(settings) => {
-            vec![
-                ("Enter", "hint.apply"),
-                ("← →", "hint.change"),
-                ("↑ ↓", "hint.move"),
-                ("Esc", "hint.back"),
-            ]
+            vec![("Enter", "hint.apply"), ("← →", "hint.change")]
         }
-        SettingRow::Update | SettingRow::About => {
-            vec![("↑ ↓", "hint.move"), ("Esc", "hint.back")]
-        }
-        _ => vec![
-            ("← →", "hint.change"),
-            ("↑ ↓", "hint.move"),
-            ("Esc", "hint.back"),
-        ],
+        SettingRow::Update | SettingRow::About => Vec::new(),
+        _ => vec![("← →", "hint.change")],
+    }
+}
+
+/// A row that is on or off. It shows a switch, and Enter turns it too.
+fn switch_state(row: SettingRow, settings: &Settings) -> Option<bool> {
+    match row {
+        SettingRow::FocusMode => Some(settings.focus_mode),
+        SettingRow::Typewriter => Some(settings.typewriter_mode),
+        SettingRow::Spellcheck => Some(settings.spellcheck),
+        SettingRow::Clock => Some(settings.clock),
+        SettingRow::SyncAtShutdown => Some(settings.sync_at_shutdown),
+        _ => None,
     }
 }
 
@@ -654,12 +644,9 @@ impl SettingsPage {
         idle: Rc<IdleController>,
     ) -> Rc<Self> {
         let screen = ui::Screen::new(tr("settings.title"));
-        screen.set_hints(&[
-            ("← →", "hint.change"),
-            ("↑ ↓", "hint.move"),
-            ("Esc", "hint.back"),
-        ]);
+        screen.set_hints(&[("← →", "hint.change")]);
         let list = ui::list();
+        list.set_activate_on_single_click(true);
         let scroller = ui::scroller(&list);
         screen.content.append(&ui::fade_top(&scroller));
 
@@ -715,6 +702,8 @@ impl SettingsPage {
                     .copied()
                     .flatten();
                 if let Some(index) = index {
+                    // The first click chooses a row; on a screen or a switch it
+                    // is also the whole action.
                     let settings = page.settings.borrow();
                     page.state.borrow_mut().select(&settings, index);
                     drop(settings);
@@ -980,7 +969,18 @@ impl SettingsPage {
             self.state.borrow_mut().activate(&settings)
         };
         match effect {
-            SettingsEffect::None => self.refresh(),
+            SettingsEffect::None => {
+                let on_off = {
+                    let settings = self.settings.borrow();
+                    let row = self.state.borrow().row(&settings);
+                    switch_state(row, &settings).is_some()
+                };
+                if on_off {
+                    self.change(1);
+                } else {
+                    self.refresh();
+                }
+            }
             SettingsEffect::OpenWifi => self.nav.show("wifi"),
             SettingsEffect::OpenSync => self.nav.show("sync"),
             SettingsEffect::OpenTrash => self.nav.show("trash"),
@@ -1085,7 +1085,7 @@ impl SettingsPage {
             {
                 match item {
                     SettingsItem::Group(name) => {
-                        self.list.append(&group_row(tr(name)));
+                        self.list.append(&ui::group_row(tr(name)));
                         index_map.push(None);
                     }
                     SettingsItem::Sample => {
@@ -1104,25 +1104,12 @@ impl SettingsPage {
                         } else {
                             String::new()
                         };
-                        let widget = match row {
-                            SettingRow::Theme | SettingRow::DayTheme | SettingRow::NightTheme => {
-                                theme_value_row(*row, &settings, &note)
-                            }
+                        let widget = if *row == SettingRow::Update && top_update {
                             // An update ready is one clear sentence at the top,
                             // not a value on the right.
-                            SettingRow::Update if top_update => {
-                                action_row(&state.update.top_label(), &note)
-                            }
-                            SettingRow::About => ui::marked_value_row(
-                                setting_name(*row),
-                                &state.value(*row, &settings),
-                                &note,
-                            ),
-                            _ => ui::value_row(
-                                setting_name(*row),
-                                &state.value(*row, &settings),
-                                &note,
-                            ),
+                            action_row(&state.update.top_label(), &note)
+                        } else {
+                            self.value_widget(*row, row_index, selected, &settings, &state, &note)
                         };
                         // The day and night pickers belong to Automatic:
                         // indent them so they read as part of the Theme row.
@@ -1151,6 +1138,181 @@ impl SettingsPage {
     }
 }
 
+impl SettingsPage {
+    /// One setting with the control that fits its value: pages for the themes,
+    /// letters for the fonts, a switch for on and off, an arrow to a screen of
+    /// its own, and ‹ › around everything else.
+    fn value_widget(
+        self: &Rc<Self>,
+        row: SettingRow,
+        index: usize,
+        selected: bool,
+        settings: &Settings,
+        state: &SettingsState,
+        note: &str,
+    ) -> gtk::ListBoxRow {
+        let name = setting_name(row);
+        if let Some(on) = switch_state(row, settings) {
+            return ui::control_row(name, &[ui::switch(on).upcast()], note);
+        }
+        let value = ui::value_label(&state.value(row, settings));
+        let stepper = |value: &gtk::Widget| {
+            let weak = Rc::downgrade(self);
+            ui::stepper(value, selected, move |delta| {
+                if let Some(page) = weak.upgrade() {
+                    page.change_soon(index, delta);
+                }
+            })
+        };
+        match row {
+            SettingRow::Theme => self.theme_row(name, index, settings, note),
+            SettingRow::Font => ui::control_row(
+                name,
+                &[self.font_tiles(index, settings.font).upcast()],
+                note,
+            ),
+            SettingRow::DayTheme | SettingRow::NightTheme => {
+                let theme = if row == SettingRow::DayTheme {
+                    settings.day_theme
+                } else {
+                    settings.night_theme
+                };
+                let pair = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+                pair.append(&ui::theme_swatch(theme));
+                pair.append(&value);
+                ui::control_row(name, &[stepper(pair.upcast_ref()).upcast()], note)
+            }
+            SettingRow::Wifi | SettingRow::SyncBackends => {
+                ui::control_row(name, &[ui::row_arrow().upcast()], note)
+            }
+            SettingRow::Storage => {
+                ui::control_row(name, &[value.upcast(), ui::row_arrow().upcast()], note)
+            }
+            SettingRow::About => {
+                ui::control_row(name, &[ui::mark(16).upcast(), value.upcast()], note)
+            }
+            SettingRow::Update => ui::control_row(name, &[value.upcast()], note),
+            _ => ui::control_row(name, &[stepper(value.upcast_ref()).upcast()], note),
+        }
+    }
+
+    /// Every theme as a small page with its name, in the order Left and Right
+    /// walk them.
+    fn theme_row(
+        self: &Rc<Self>,
+        name: &str,
+        index: usize,
+        settings: &Settings,
+        note: &str,
+    ) -> gtk::ListBoxRow {
+        let tiles = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        tiles.set_homogeneous(true);
+        let current = ThemeChoice::ALL
+            .iter()
+            .position(|choice| *choice == settings.theme)
+            .unwrap_or(0) as i32;
+        for (place, choice) in ThemeChoice::ALL.into_iter().enumerate() {
+            let chosen = place as i32 == current;
+            let page = match choice.theme() {
+                Some(theme) => ui::theme_tile(theme, None),
+                None => ui::theme_tile(settings.day_theme, Some(settings.night_theme)),
+            };
+            let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            frame.add_css_class("tile");
+            frame.set_halign(gtk::Align::Center);
+            frame.append(&page);
+            let label = gtk::Label::new(Some(choice.label()));
+            label.set_ellipsize(pango::EllipsizeMode::End);
+            label.add_css_class("tile-name");
+            if chosen {
+                frame.add_css_class("chosen");
+                label.add_css_class("chosen");
+            }
+            let tile = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            tile.append(&frame);
+            tile.append(&label);
+            self.choose_on_click(&tile, index, place as i32 - current);
+            tiles.append(&tile);
+        }
+        let row = gtk::ListBoxRow::new();
+        row.add_css_class("ui-row");
+        row.add_css_class("setting-row");
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        let label = gtk::Label::new(Some(name));
+        label.set_xalign(0.0);
+        label.add_css_class("setting-label");
+        column.append(&label);
+        // The tiles' own rings stand a little outside the text's edge.
+        tiles.add_css_class("theme-tiles");
+        tiles.set_margin_bottom(4);
+        column.append(&tiles);
+        row.set_child(Some(&ui::with_note(&column, note)));
+        row
+    }
+
+    /// The three fonts, each in its own letters.
+    fn font_tiles(self: &Rc<Self>, index: usize, font: FontChoice) -> gtk::Box {
+        const FONTS: [(FontChoice, &str); 3] = [
+            (FontChoice::Serif, "font-serif"),
+            (FontChoice::Sans, "font-sans"),
+            (FontChoice::Mono, "font-mono"),
+        ];
+        let current = FONTS.iter().position(|(choice, _)| *choice == font);
+        let current = current.unwrap_or(0) as i32;
+        let tiles = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        for (place, (choice, class)) in FONTS.into_iter().enumerate() {
+            let tile = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            tile.add_css_class("tile");
+            tile.add_css_class("font-tile");
+            let letters = gtk::Label::new(Some("Aa"));
+            letters.add_css_class("font-letters");
+            letters.add_css_class(class);
+            let label = gtk::Label::new(Some(choice.label()));
+            label.add_css_class("tile-name");
+            if place as i32 == current {
+                tile.add_css_class("chosen");
+                label.add_css_class("chosen");
+            }
+            tile.append(&letters);
+            tile.append(&label);
+            self.choose_on_click(&tile, index, place as i32 - current);
+            tiles.append(&tile);
+        }
+        tiles
+    }
+
+    /// A click on a tile walks to it, `steps` places from the chosen one.
+    fn choose_on_click(self: &Rc<Self>, tile: &gtk::Box, index: usize, steps: i32) {
+        let weak = Rc::downgrade(self);
+        ui::on_click(tile, move || {
+            if let Some(page) = weak.upgrade() {
+                page.change_soon(index, steps);
+            }
+        });
+    }
+
+    /// Change a row from the pointer. The list is drawn again by the change,
+    /// so it waits until the click is over.
+    fn change_soon(self: &Rc<Self>, index: usize, steps: i32) {
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            let Some(page) = weak.upgrade() else {
+                return;
+            };
+            {
+                let settings = page.settings.borrow();
+                page.state.borrow_mut().select(&settings, index);
+            }
+            for _ in 0..steps.abs() {
+                page.change(steps.signum());
+            }
+            if steps == 0 {
+                page.refresh();
+            }
+        });
+    }
+}
+
 /// The ready-update row: one sentence, in the same row shape as a setting,
 /// with the selected row's hint under it.
 fn action_row(text: &str, note: &str) -> gtk::ListBoxRow {
@@ -1176,12 +1338,6 @@ fn action_row(text: &str, note: &str) -> gtk::ListBoxRow {
     row
 }
 
-/// A small, quiet group label. It takes no cursor: Up and Down step over it.
-/// The shared row keeps every screen's group titles on the same edge.
-fn group_row(name: &str) -> gtk::ListBoxRow {
-    ui::group_row(name)
-}
-
 /// The sample line under Look: body text at the current font and size, in the
 /// page's own colour.
 fn sample_row() -> gtk::ListBoxRow {
@@ -1197,26 +1353,6 @@ fn sample_row() -> gtk::ListBoxRow {
     label.set_margin_bottom(8);
     row.set_child(Some(&label));
     row
-}
-
-/// A theme row: its name, a swatch of its paper, ink and accent, then the
-/// theme's name again as the value (spec/03-ui.md).
-fn theme_value_row(row: SettingRow, settings: &Settings, note: &str) -> gtk::ListBoxRow {
-    let swatch = match row {
-        SettingRow::Theme => match settings.theme.theme() {
-            Some(theme) => ui::theme_swatch(theme),
-            None => ui::automatic_swatch(settings.day_theme, settings.night_theme),
-        },
-        SettingRow::DayTheme => ui::theme_swatch(settings.day_theme),
-        SettingRow::NightTheme => ui::theme_swatch(settings.night_theme),
-        _ => ui::theme_swatch(Theme::Light),
-    };
-    let value = match row {
-        SettingRow::DayTheme => settings.day_theme.label(),
-        SettingRow::NightTheme => settings.night_theme.label(),
-        _ => settings.theme.label(),
-    };
-    ui::swatch_row(setting_name(row), &swatch, value, note)
 }
 
 fn setting_name(row: SettingRow) -> &'static str {
@@ -1363,7 +1499,7 @@ mod tests {
         assert_eq!(state.value(SettingRow::DayTheme, &settings), "Light");
         assert_eq!(state.value(SettingRow::NightTheme, &settings), "Dark");
         assert_eq!(state.value(SettingRow::Font, &settings), "Serif");
-        assert_eq!(state.value(SettingRow::Size, &settings), "19");
+        assert_eq!(state.value(SettingRow::Size, &settings), "21");
         assert_eq!(state.value(SettingRow::DailyGoal, &settings), "500 words");
         assert_eq!(state.value(SettingRow::GoalProgress, &settings), "Numbers");
         assert_eq!(state.value(SettingRow::FocusMode, &settings), "Off");
@@ -1851,14 +1987,7 @@ mod tests {
         assert!(!state.change(&mut settings, 1));
         assert_eq!(settings.brightness, Some(100));
 
-        assert_eq!(
-            hints_for(&state, &settings),
-            vec![
-                ("← →", "hint.change"),
-                ("↑ ↓", "hint.move"),
-                ("Esc", "hint.back"),
-            ]
-        );
+        assert_eq!(hints_for(&state, &settings), vec![("← →", "hint.change"),]);
         assert!(!hints_for(&state, &settings)
             .iter()
             .any(|(key, _)| *key == "Enter"));

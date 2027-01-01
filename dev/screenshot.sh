@@ -121,7 +121,7 @@ settings = {
     "day_theme": "light",
     "night_theme": "dark",
     "font": "serif",
-    "font_size": 19,
+    "font_size": 21,
     "daily_goal": 500,
     "goal_display": goal,
     "focus_mode": focus == "true",

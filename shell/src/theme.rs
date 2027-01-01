@@ -14,12 +14,13 @@ use std::time::Duration;
 use crate::settings::{Settings, Theme, DAY_END_HOUR, DAY_START_HOUR};
 use crate::time;
 
-/// The one type scale for the whole interface, in pixels. Body rows follow
-/// the editor's body size (spec/03-ui.md: 19 px default, never under 16), so
-/// the screen and the page read at the same size. Nothing on screen is smaller
+/// The one type scale for the whole interface, in pixels. Rows follow the
+/// editor's body size (spec/03-ui.md: 21 px default), a step under it and
+/// never under 16, so a writer who needs larger text gets it everywhere. Nothing on screen is smaller
 /// than a hint; the hint is the floor.
-pub const TITLE_PX: u32 = 32;
+pub const TITLE_PX: u32 = 34;
 pub const SECTION_PX: u32 = 14;
+pub const CARD_NAME_PX: u32 = 15;
 pub const STEP_PX: u32 = 23;
 pub const SECONDARY_PX: u32 = 15;
 pub const HINT_PX: u32 = 13;
@@ -166,6 +167,25 @@ impl Palette {
         blend(self.text, self.background, 0.06)
     }
 
+    /// A sheet of paper lying on the page: the small pages on "Your writing".
+    /// A little lighter than the page it lies on, in every theme.
+    pub fn sheet(&self) -> String {
+        if self.is_dark() {
+            blend(self.text, self.background, 0.055)
+        } else {
+            blend("#FFFFFF", self.background, 0.75)
+        }
+    }
+
+    /// The edge of that sheet: seen, and nothing more.
+    pub fn sheet_edge(&self) -> String {
+        if self.strong_selection {
+            self.border.to_owned()
+        } else {
+            blend(self.text, self.background, 0.13)
+        }
+    }
+
     /// The row under the pointer. A hover is not a selection, so it stays
     /// neutral.
     pub fn hover(&self) -> String {
@@ -232,6 +252,16 @@ impl Palette {
             rgba_css(self.background, 0.72)
         } else {
             rgba_css(self.text, 0.13)
+        }
+    }
+
+    /// The light a small page blocks. Nothing on a night theme, where a shadow
+    /// cannot be seen, and nothing on High contrast, which has edges.
+    pub fn sheet_shadow(&self) -> String {
+        if self.is_dark() || self.strong_selection {
+            rgba_css(self.background, 0.0)
+        } else {
+            rgba_css(self.text, 0.05)
         }
     }
 
@@ -436,12 +466,15 @@ pub fn css(settings: &Settings) -> String {
     } else {
         surface.clone()
     };
+    let sheet = palette.sheet();
+    let sheet_edge = palette.sheet_edge();
+    let sheet_clear = rgba_css(&sheet, 0.0);
     let background_clear = rgba_css(background, 0.0);
     let family = settings.font.css_family();
     let size = settings.font_size;
     // A row reads at the editor's body size, never below the scale's floor.
-    // The sans is larger on the eye than the serif, so it is set 2 px smaller.
-    let row = size.saturating_sub(2).max(MIN_ROW_PX);
+    // The sans is larger on the eye than the serif, so it is set 4 px smaller.
+    let row = size.saturating_sub(4).max(MIN_ROW_PX);
 
     format!(
         r#"
@@ -486,11 +519,10 @@ scrollbar {{
     font-size: {bottom_line}px;
     padding: 0;
 }}
-/* The bottom line and the document's name step back while the writer types.
-   A dim, not an animation: nothing moves and nothing appears. */
+/* While the writer types there is the text and nothing else. */
 .bottom-line-row.typing,
 .document-name.typing {{
-    opacity: 0.42;
+    opacity: 0;
 }}
 /* The open document's name, quiet above the page. Never a bar or a tab. It is
    the dim colour at hint size, the same small voice as the bottom line. */
@@ -499,7 +531,7 @@ scrollbar {{
     font-size: {hint}px;
     padding: 0;
 }}
-/* The bottom line ends with the palette's key, quiet and dim. */
+/* The bottom line ends with the way to everything else, quiet and dim. */
 .bottom-cap {{
     color: {dim};
     font-size: {hint}px;
@@ -525,8 +557,8 @@ scrollbar {{
     box-shadow: 0 24px 64px {shadow};
 }}
 .command-query-row {{
-    margin: 0 20px 0 20px;
-    padding: 20px 0 14px 0;
+    margin: 0 24px 0 24px;
+    padding: 24px 0 14px 0;
 }}
 .command-query {{
     color: {text};
@@ -547,7 +579,139 @@ scrollbar {{
 }}
 .command-list {{
     background-color: transparent;
-    padding: 0 8px;
+    padding: 0 12px 12px 12px;
+}}
+.command-group {{
+    color: {dim};
+    font-size: {hint}px;
+}}
+/* Icons are quieter than the words they stand beside. */
+.icon {{
+    color: {dim};
+}}
+.ui-row:selected .icon,
+.file-row:selected .icon,
+.command-row:selected .icon {{
+    color: {selected_note};
+}}
+.stepper {{
+    margin-right: -16px;
+}}
+.theme-tiles {{
+    margin: 0 -5px;
+}}
+.step-arrow {{
+    padding: 1px;
+}}
+.row-arrow {{
+    margin-right: -6px;
+}}
+.switch {{
+    color: {edge};
+}}
+.switch.switch-on {{
+    color: {accent};
+}}
+.setting-row:selected .switch {{
+    color: {selected_note};
+}}
+.setting-row:selected .switch.switch-on {{
+    color: {switch_selected};
+}}
+/* Where Esc goes, in words, above the title of every screen. */
+.back-link {{
+    margin: 0 0 20px -5px;
+    padding: 4px 8px 4px 0;
+}}
+.back-name {{
+    color: {muted};
+    font-size: {secondary}px;
+}}
+.back-link:hover .back-name,
+.hint-item:hover .hint-word {{
+    color: {text};
+}}
+/* The last documents, as small pages lying on the desk. */
+.paper {{
+    background-color: {sheet};
+    border: 1px solid {sheet_edge};
+    border-radius: 6px;
+    box-shadow: 0 1px 2px {sheet_shadow}, 0 8px 20px {sheet_shadow};
+}}
+.card.chosen .paper {{
+    border-color: {accent};
+    box-shadow: 0 0 0 1px {accent}, 0 8px 20px {sheet_shadow};
+}}
+.paper-text {{
+    padding: 18px 18px 0 18px;
+}}
+.paper-heading {{
+    color: {text};
+    font-family: {family};
+    font-size: 16px;
+    font-weight: 600;
+}}
+.paper-body {{
+    color: {muted};
+    font-family: {family};
+    font-size: 13px;
+    line-height: 1.4;
+}}
+.paper-fade {{
+    background-image: linear-gradient(to bottom, {sheet_clear} 0%, {sheet} 90%);
+}}
+.card-name {{
+    color: {text};
+    font-size: {card_name}px;
+    font-weight: 500;
+}}
+.card-note {{
+    color: {dim};
+    font-size: {hint}px;
+    margin-top: 3px;
+}}
+.card .renaming {{
+    font-size: {card_name}px;
+    min-height: 0;
+}}
+/* One theme as a page, one font as its own letters. */
+.tile {{
+    border: 2px solid transparent;
+    border-radius: 10px;
+    padding: 3px;
+}}
+.tile.chosen {{
+    border-color: {accent};
+}}
+.setting-row:selected .tile.chosen {{
+    border-color: {switch_selected};
+}}
+.tile-name {{
+    color: {muted};
+    font-size: {hint}px;
+}}
+.tile-name.chosen {{
+    color: {text};
+}}
+.font-tile {{
+    padding: 2px 12px;
+}}
+.font-letters {{
+    color: {text};
+    font-size: 20px;
+}}
+.font-serif {{
+    font-family: {serif};
+}}
+.font-sans {{
+    font-family: {ui};
+}}
+.font-mono {{
+    font-family: {mono};
+}}
+.setting-row:selected .tile-name,
+.setting-row:selected .font-letters {{
+    color: {selected_text};
 }}
 .command-name {{
     color: {text};
@@ -556,7 +720,7 @@ scrollbar {{
 .command-message {{
     color: {muted};
     font-size: {secondary}px;
-    padding: 20px 20px;
+    padding: 20px 24px;
 }}
 /* The footer of every floating card: palette, Quotes, key sheet. The inset
    hairline keeps every card's edges on one grid instead of stacking
@@ -636,17 +800,20 @@ scrollbar {{
 .scroll-fade-top {{
     background-image: linear-gradient(to bottom, {background} 0%, {background} 30%, {background_clear} 100%);
 }}
+.scroll-fade-bottom {{
+    background-image: linear-gradient(to top, {background} 0%, {background_clear} 100%);
+}}
 .file-row, .setting-row, .ui-row {{
-    padding: 11px 14px;
+    padding: 12px 14px;
     border-radius: {corner}px;
     color: {text};
     font-size: {row}px;
 }}
-/* Rows inside floating cards sit 8 px in from the card's edge, so the same
+/* Rows inside floating cards sit 12 px in from the card's edge, so the same
    soft selection fits inside the rounded corner and the text keeps the card's
-   20 px grid. */
+   24 px grid. */
 .command-row, .quote-row {{
-    padding: 10px 12px;
+    padding: 8px 12px;
     border-radius: {corner}px;
     color: {text};
     font-size: {row}px;
@@ -730,8 +897,11 @@ button:disabled, button:disabled label {{
     color: {selected_text};
 }}
 .command-row .key-cap {{
-    color: {dim};
+    opacity: 0;
     font-weight: 400;
+}}
+.command-row:selected .key-cap {{
+    opacity: 1;
 }}
 .command-row:selected .key-cap,
 .ui-row:selected .key-cap {{
@@ -1062,6 +1232,19 @@ popover.quote-popover > contents {{
         text = text,
         accent = accent,
         danger = palette.danger,
+        sheet = sheet,
+        sheet_edge = sheet_edge,
+        sheet_clear = sheet_clear,
+        sheet_shadow = palette.sheet_shadow(),
+        // High contrast selects with the accent itself, so a control on the
+        // selected row takes the paper's light.
+        switch_selected = if palette.strong_selection {
+            background
+        } else {
+            accent
+        },
+        card_name = CARD_NAME_PX,
+        mono = crate::settings::FontChoice::Mono.css_family(),
         dim = dim,
         muted = muted,
         border = border,
@@ -1211,16 +1394,25 @@ mod tests {
             assert!(sheet.contains(&format!("caret-color: {}", palette.accent)));
             // The accent fills only the focused answer and Export's one action
             // (and High contrast's selected row, which is the accent itself).
-            // It never colours text.
-            for line in sheet
+            // It never colours text. A switch that is on is drawn with it, and
+            // a ring marks the page, theme or font that is chosen.
+            let sheet_without_switch = sheet
+                .replace(rule(&sheet, ".switch.switch-on"), "")
+                .replace(rule(&sheet, ".setting-row:selected .switch.switch-on"), "");
+            for line in sheet_without_switch
                 .lines()
                 .map(str::trim_start)
                 .filter(|line| line.to_ascii_uppercase().contains(palette.accent))
             {
                 assert!(
-                    ["caret-color:", "background-color:", "border-color:"]
-                        .iter()
-                        .any(|property| line.starts_with(property)),
+                    [
+                        "caret-color:",
+                        "background-color:",
+                        "border-color:",
+                        "box-shadow:"
+                    ]
+                    .iter()
+                    .any(|property| line.starts_with(property)),
                     "{}: the accent colours {line}",
                     theme.label()
                 );
@@ -1351,14 +1543,14 @@ mod tests {
             let sheet = css(&settings_for(theme, FontChoice::Serif));
 
             // One soft corner for every row, on a page and inside a card. A
-            // card's rows sit 8 px in, so 8 + 12 keeps its 20 px grid.
+            // card's rows sit 12 px in, so 12 + 12 keeps its 24 px grid.
             let corner = format!("border-radius: {ROW_RADIUS}px");
             let open_rows = rule(&sheet, ".file-row, .setting-row, .ui-row");
             assert!(open_rows.contains(&corner), "{open_rows}");
             let card_rows = rule(&sheet, ".command-row, .quote-row");
             assert!(card_rows.contains(&corner), "{card_rows}");
-            assert!(card_rows.contains("padding: 10px 12px"), "{card_rows}");
-            assert!(rule(&sheet, ".command-list").contains("padding: 0 8px"));
+            assert!(card_rows.contains("padding: 8px 12px"), "{card_rows}");
+            assert!(rule(&sheet, ".command-list").contains("padding: 0 12px"));
             assert!(rule(&sheet, ".quote-list").contains("padding: 8px"));
             let ui_pos = sheet.find(".file-row, .setting-row, .ui-row").unwrap();
             let card_pos = sheet.find(".command-row, .quote-row").unwrap();
@@ -1367,13 +1559,13 @@ mod tests {
                 "card row rule must come after open-page .ui-row"
             );
 
-            // Query header, messages, headings, and card footer share one 20 px
-            // horizontal grid inside the palette and quotes cards.
+            // The menu's query, messages and rows share one 24 px grid; the
+            // smaller quotes card keeps its parts on 20 px.
             let query_row = rule(&sheet, ".command-query-row");
-            assert!(query_row.contains("margin: 0 20px"), "{query_row}");
+            assert!(query_row.contains("margin: 0 24px"), "{query_row}");
 
             let cmd_msg = rule(&sheet, ".command-message");
-            assert!(cmd_msg.contains("padding: 20px 20px"), "{cmd_msg}");
+            assert!(cmd_msg.contains("padding: 20px 24px"), "{cmd_msg}");
 
             let quote_msg = rule(&sheet, ".quote-message");
             assert!(quote_msg.contains("padding: 20px 20px"), "{quote_msg}");
@@ -1477,7 +1669,7 @@ mod tests {
                 "{}: no pure black",
                 theme.label()
             );
-            assert!(sheet.contains("font-size: 19px"));
+            assert!(sheet.contains("font-size: 21px"));
             assert!(sheet.contains("dejavu serif"));
             assert!(sheet.contains(&Palette::of(theme).background.to_ascii_lowercase()));
             assert!(sheet.contains(&Palette::of(theme).border.to_ascii_lowercase()));

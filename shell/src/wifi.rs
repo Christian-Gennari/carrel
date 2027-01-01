@@ -22,12 +22,10 @@ use crate::i18n::{self, tr, trf};
 use crate::nav::Navigator;
 use crate::ui;
 
-const HINTS: [(&str, &str); 5] = [
+const HINTS: [(&str, &str); 3] = [
     ("Enter", "hint.connect"),
     ("F", "hint.forget"),
     ("R", "hint.scan"),
-    ("↑ ↓", "hint.move"),
-    ("Esc", "hint.back"),
 ];
 const PASSWORD_HINTS: [(&str, &str); 2] = [("Enter", "hint.connect"), ("Esc", "hint.cancel")];
 /// An i18n key.
@@ -675,6 +673,15 @@ impl WifiPage {
             self.screen.set_status(tr(RADIO_NOTE));
         }
         self.screen.set_title(tr("wifi.title"));
+        // A password field closes back to the list; from Sync, one step back is
+        // Sync; otherwise it is the text.
+        self.screen.set_back(if mode != WifiMode::List {
+            Some(tr("wifi.title"))
+        } else if self.handoff.is_asked() {
+            Some(tr("sync.title"))
+        } else {
+            None
+        });
         if mode == WifiMode::List {
             self.screen.set_hints(&HINTS);
         } else {

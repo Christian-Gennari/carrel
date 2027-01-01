@@ -10,7 +10,7 @@
 
 use std::rc::Rc;
 
-use gtk::prelude::DisplayExtManual;
+use gtk::prelude::*;
 use gtk::{gdk, glib};
 
 use crate::editor::EditorPage;
@@ -82,6 +82,31 @@ impl Keys {
             key_sheet,
             rename_sheet,
         })
+    }
+
+    /// Let a click do what a key does: the way back and the hints on every
+    /// screen, "Menu" on the bottom line, and the page behind an open card.
+    pub fn wire_pointer(self: &Rc<Self>, behind: &gtk::Box) {
+        let editor = Rc::downgrade(&self.editor);
+        let keys = Rc::downgrade(self);
+        crate::ui::set_pointer(crate::ui::Pointer {
+            document: Box::new(move || {
+                editor
+                    .upgrade()
+                    .map(|editor| editor.document_title())
+                    .unwrap_or_default()
+            }),
+            press: Box::new(move |keyval, state| {
+                if let Some(keys) = keys.upgrade() {
+                    keys.handle(keyval, state);
+                }
+            }),
+        });
+        let click = gtk::GestureClick::new();
+        click.connect_released(|_, _, _, _| {
+            crate::ui::press(gdk::Key::Escape, gdk::ModifierType::empty());
+        });
+        behind.add_controller(click);
     }
 
     /// The name of the visible page: `editor`, `files`, `first_run`, …

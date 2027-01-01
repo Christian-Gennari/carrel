@@ -24,14 +24,9 @@ use crate::ui;
 /// Everything else on the wide frame belongs to the diff.
 const HISTORY_LIST_WIDTH: i32 = 340;
 
-const HINTS: [(&str, &str); 4] = [
-    ("Enter", "hint.restore"),
-    ("↑ ↓", "hint.versions"),
-    ("PgUp PgDn", "hint.scroll"),
-    ("Esc", "hint.back"),
-];
+const HINTS: [(&str, &str); 2] = [("Enter", "hint.restore"), ("PgUp PgDn", "hint.scroll")];
 
-const EMPTY_HINTS: [(&str, &str); 1] = [("Esc", "hint.back")];
+const EMPTY_HINTS: [(&str, &str); 0] = [];
 
 fn hints_for_versions(has_versions: bool) -> &'static [(&'static str, &'static str)] {
     if has_versions {
@@ -1170,7 +1165,7 @@ mod tests {
 
     #[test]
     fn empty_state_only_hints_back() {
-        assert_eq!(hints_for_versions(false), &[("Esc", "hint.back")]);
+        assert!(hints_for_versions(false).is_empty());
         assert!(hints_for_versions(true)
             .iter()
             .any(|(key, word)| *key == "Enter" && *word == "hint.restore"));

@@ -8,6 +8,7 @@ use gtk::prelude::*;
 use gtk::{gdk, glib, pango};
 
 use crate::i18n::{tr, trf};
+use crate::icons::{icon, Icon};
 use crate::settings::Theme;
 use crate::theme::{self, Palette};
 
@@ -27,19 +28,117 @@ pub const COLUMN_WIDTH: i32 = 720;
 /// the default body size, and the measure does not change with the window.
 pub const WIDE_COLUMN_WIDTH: i32 = 860;
 
+/// The pointer's way to the keyboard's actions. Every screen keeps one set of
+/// keys; a click on the way back or on a hint presses the same key, so the two
+/// can never disagree.
+pub struct Pointer {
+    /// The name of the document that Esc returns to.
+    pub document: Box<dyn Fn() -> String>,
+    pub press: Box<dyn Fn(gdk::Key, gdk::ModifierType)>,
+}
+
+thread_local! {
+    static POINTER: RefCell<Option<Rc<Pointer>>> = const { RefCell::new(None) };
+    static MOTION: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Wire the pointer to the window's key dispatcher (`Keys::wire_pointer`).
+pub fn set_pointer(pointer: Pointer) {
+    POINTER.with(|slot| *slot.borrow_mut() = Some(Rc::new(pointer)));
+}
+
+fn pointer() -> Option<Rc<Pointer>> {
+    POINTER.with(|slot| slot.borrow().clone())
+}
+
+/// Press a key for the pointer, once the click has ended: the screen under it
+/// may be rebuilt by the action.
+pub fn press(keyval: gdk::Key, state: gdk::ModifierType) {
+    glib::idle_add_local_once(move || {
+        if let Some(pointer) = pointer() {
+            (pointer.press)(keyval, state);
+        }
+    });
+}
+
+/// Run `action` when `widget` is clicked, with the hand pointer over it.
+pub fn on_click(widget: &impl IsA<gtk::Widget>, action: impl Fn() + 'static) {
+    widget.set_cursor_from_name(Some("pointer"));
+    let click = gtk::GestureClick::new();
+    click.connect_released(move |click, _, x, y| {
+        let inside = click.widget().is_some_and(|widget| {
+            x >= 0.0
+                && y >= 0.0
+                && x <= f64::from(widget.width())
+                && y <= f64::from(widget.height())
+        });
+        if inside {
+            click.set_state(gtk::EventSequenceState::Claimed);
+            action();
+        }
+    });
+    widget.add_controller(click);
+}
+
+/// The key a hint's cap names, when one press is the whole action.
+fn hint_key(caps: &str) -> Option<(gdk::Key, gdk::ModifierType)> {
+    let script = match caps {
+        "Enter" => "Return",
+        "Esc" => "Escape",
+        "Del" => "Delete",
+        other => other,
+    };
+    match crate::keys::parse_script(script).as_slice() {
+        [only] => Some(*only),
+        _ => None,
+    }
+}
+
+/// How long a screen or a card takes to appear, where motion is on.
+const FADE_MS: f64 = 160.0;
+
+/// Let screens and cards appear with a short fade. The app turns this on only
+/// where a GPU draws the frames; on a computer that draws with its processor
+/// every frame costs battery and time, so a screen is simply there.
+pub fn allow_motion(on: bool) {
+    MOTION.with(|motion| motion.set(on));
+}
+
+/// Fade `widget` in from nothing, or do nothing when motion is off.
+pub fn fade_in(widget: &impl IsA<gtk::Widget>) {
+    if !MOTION.with(Cell::get) {
+        return;
+    }
+    let widget = widget.upcast_ref::<gtk::Widget>();
+    let started = Cell::new(None);
+    widget.set_opacity(0.0);
+    widget.add_tick_callback(move |widget, clock| {
+        let now = clock.frame_time();
+        let start = started.get().unwrap_or(now);
+        started.set(Some(start));
+        let part = ((now - start) as f64 / 1000.0 / FADE_MS).clamp(0.0, 1.0);
+        // Quick at first and soft at the end.
+        widget.set_opacity(1.0 - (1.0 - part).powi(3));
+        if part < 1.0 {
+            glib::ControlFlow::Continue
+        } else {
+            glib::ControlFlow::Break
+        }
+    });
+}
+
 /// The confirmation card's width. One width for every card, so a delete, a
 /// restore and an unpair all look like the same object.
 pub const DIALOG_WIDTH: i32 = 460;
 
-/// The page frame's top margin, in proportion to the window: 64 px at
-/// 1366×768 and 90 at 1920×1080. The editor keeps its first line at the same
-/// proportion, so the screens follow it instead of hugging the top of a
-/// taller page.
+/// The page frame's top margin, in proportion to the window: 38 px at
+/// 1366×768 and 54 at 1920×1080. The way back stands there, and the title
+/// under it, so a taller page gets more air and not a longer list.
 pub fn frame_top(height: i32) -> i32 {
     if height <= 0 {
-        return 56;
+        return 36;
     }
-    (height / 12).clamp(56, 96)
+    (height / 20).clamp(32, 64)
 }
 
 /// The left margin that puts a column on the centred 720 px frame's edge. A
@@ -94,6 +193,7 @@ pub fn tr_label(key: &'static str) -> gtk::Label {
 pub fn title(text: &str) -> gtk::Label {
     let label = gtk::Label::new(Some(text));
     label.set_xalign(0.0);
+    label.set_ellipsize(pango::EllipsizeMode::End);
     label.add_css_class("screen-title");
     label
 }
@@ -107,6 +207,13 @@ pub struct Screen {
     pub content: gtk::Box,
     page: gtk::Box,
     column: gtk::Box,
+    /// "‹ The quiet morning": where Esc goes, in words, and a click away.
+    back: gtk::Box,
+    back_label: gtk::Label,
+    /// A step inside a screen names the step before it; `None` is the open
+    /// document.
+    back_to: RefCell<Option<String>>,
+    has_back: Cell<bool>,
     title: gtk::Label,
     status: gtk::Label,
     hint_slot: gtk::Box,
@@ -158,6 +265,20 @@ impl Screen {
         hint_slot.add_css_class("hint-slot");
         hint_slot.set_margin_top(18);
 
+        let back_label = gtk::Label::new(None);
+        back_label.set_ellipsize(pango::EllipsizeMode::End);
+        back_label.set_max_width_chars(44);
+        back_label.add_css_class("back-name");
+        let back = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        back.add_css_class("back-link");
+        back.set_halign(gtk::Align::Start);
+        back.append(&icon(Icon::Back, 16));
+        back.append(&back_label);
+        back.set_opacity(0.0);
+        on_click(&back, || {
+            press(gdk::Key::Escape, gdk::ModifierType::empty())
+        });
+
         let title = title(title_text);
         let column = column(if wide {
             WIDE_COLUMN_WIDTH
@@ -167,6 +288,7 @@ impl Screen {
         if wide {
             column.set_halign(gtk::Align::Start);
         }
+        column.append(&back);
         column.append(&title);
         column.append(&status);
         column.append(&content);
@@ -241,6 +363,10 @@ impl Screen {
             content,
             page,
             column,
+            back,
+            back_label,
+            back_to: RefCell::new(None),
+            has_back: Cell::new(true),
             title,
             status,
             hint_slot,
@@ -277,6 +403,8 @@ impl Screen {
                 return;
             };
             screen.resize(&mapped);
+            screen.sync_back();
+            fade_in(&screen.column);
             // The first allocation can land just after the map; one idle is
             // enough to catch it.
             let page = mapped.clone();
@@ -331,6 +459,35 @@ impl Screen {
                     screen.accept_choice(index);
                 }
             });
+        }
+    }
+
+    /// Name the step Esc goes back to inside this screen ("Sync" from the
+    /// pairing step); `None` is the open document.
+    pub fn set_back(&self, step: Option<&str>) {
+        *self.back_to.borrow_mut() = step.map(str::to_owned);
+        self.sync_back();
+    }
+
+    /// The first run has nothing behind it.
+    pub fn without_back(&self) {
+        self.has_back.set(false);
+        self.sync_back();
+    }
+
+    fn sync_back(&self) {
+        let pointer = pointer();
+        // Its room stays, so every title stands at the same height.
+        let shown = self.has_back.get() && pointer.is_some();
+        self.back.set_opacity(if shown { 1.0 } else { 0.0 });
+        self.back.set_can_target(shown);
+        let name = self.back_to.borrow().clone().unwrap_or_else(|| {
+            pointer
+                .map(|pointer| (pointer.document)())
+                .unwrap_or_default()
+        });
+        if self.back_label.text() != name {
+            self.back_label.set_text(&name);
         }
     }
 
@@ -410,6 +567,7 @@ impl Screen {
         self.cancel.set_visible(true);
         self.accept.set_visible(true);
         self.scrim.set_visible(true);
+        fade_in(&self.scrim);
         // Cancel is the safe button: Enter alone never destroys anything.
         self.cancel.grab_focus();
     }
@@ -443,6 +601,7 @@ impl Screen {
         self.cancel.set_visible(false);
         self.accept.set_visible(false);
         self.scrim.set_visible(true);
+        fade_in(&self.scrim);
         self.focus_choice(self.choice_focus.get());
     }
 
@@ -673,6 +832,9 @@ pub fn hint_bar(hints: &[(&'static str, &'static str)]) -> gtk::Box {
         word.set_valign(gtk::Align::Center);
         item.append(&cap);
         item.append(&word);
+        if let Some((keyval, state)) = hint_key(keys) {
+            on_click(&item, move || press(keyval, state));
+        }
         bar.append(&item);
     }
     bar
@@ -740,31 +902,45 @@ fn follow_selection(scroller: &gtk::ScrolledWindow, list: &gtk::ListBox) {
     });
 }
 
-/// Put a short fade over the top edge of a list. It appears only while the
-/// list is scrolled, so a row at the edge dissolves into the page instead of
-/// being cut in half under the title.
-pub fn fade_top(scroller: &gtk::ScrolledWindow) -> gtk::Overlay {
+/// Put a short fade over an edge of a list while there is more past it, so a
+/// row dissolves into the page instead of being cut in half, and the writer
+/// sees that the list goes on.
+pub fn fade_edges(scroller: &gtk::ScrolledWindow) -> gtk::Overlay {
     let overlay = gtk::Overlay::new();
-    overlay.add_css_class("list-bleed");
     overlay.set_hexpand(true);
-    overlay.set_vexpand(true);
     overlay.set_child(Some(scroller));
-
-    let fade = gtk::DrawingArea::new();
-    fade.set_content_height(36);
-    fade.set_vexpand(false);
-    fade.set_valign(gtk::Align::Start);
-    fade.set_halign(gtk::Align::Fill);
-    fade.set_can_target(false);
-    fade.set_focusable(false);
-    fade.add_css_class("scroll-fade-top");
-    fade.set_visible(false);
-    overlay.add_overlay(&fade);
-
+    let fade = |class: &str, edge: gtk::Align| {
+        let fade = gtk::DrawingArea::new();
+        fade.set_content_height(36);
+        fade.set_vexpand(false);
+        fade.set_valign(edge);
+        fade.set_halign(gtk::Align::Fill);
+        fade.set_can_target(false);
+        fade.set_focusable(false);
+        fade.add_css_class(class);
+        fade.set_visible(false);
+        overlay.add_overlay(&fade);
+        fade
+    };
+    let top = fade("scroll-fade-top", gtk::Align::Start);
+    let bottom = fade("scroll-fade-bottom", gtk::Align::End);
+    let sync = move |adjustment: &gtk::Adjustment| {
+        top.set_visible(adjustment.value() > 1.0);
+        let rest = adjustment.upper() - adjustment.page_size() - adjustment.value();
+        bottom.set_visible(rest > 1.0);
+    };
     let adjustment = scroller.vadjustment();
-    adjustment.connect_value_changed(move |adjustment| {
-        fade.set_visible(adjustment.value() > 1.0);
-    });
+    adjustment.connect_value_changed(sync.clone());
+    adjustment.connect_changed(sync);
+    overlay
+}
+
+/// A screen's list: the same fades, and room for the selected row's shape to
+/// reach a little outside the column.
+pub fn fade_top(scroller: &gtk::ScrolledWindow) -> gtk::Overlay {
+    let overlay = fade_edges(scroller);
+    overlay.add_css_class("list-bleed");
+    overlay.set_vexpand(true);
     overlay
 }
 
@@ -772,31 +948,115 @@ pub fn fade_top(scroller: &gtk::ScrolledWindow) -> gtk::Overlay {
 /// `note` sits under them, aligned with the label: Settings shows the hint on
 /// the selected row only (spec/03-ui.md).
 pub fn value_row(name: &str, value: &str, note: &str) -> gtk::ListBoxRow {
-    setting_row(name, value, note, None, false)
+    let value = (!value.is_empty()).then(|| value_label(value));
+    let value: Vec<gtk::Widget> = value.into_iter().map(|label| label.upcast()).collect();
+    control_row(name, &value, note)
 }
 
-/// A value row whose note is led by the Carrel mark: the About row.
-pub fn marked_value_row(name: &str, value: &str, note: &str) -> gtk::ListBoxRow {
-    setting_row(name, value, note, None, true)
+/// The quiet value at the right edge of a row.
+pub fn value_label(text: &str) -> gtk::Label {
+    let value = gtk::Label::new(Some(text));
+    value.set_xalign(1.0);
+    value.set_ellipsize(pango::EllipsizeMode::End);
+    value.add_css_class("setting-value");
+    value
 }
 
-/// A value row with a theme swatch between the name and the value.
-pub fn swatch_row(
-    name: &str,
-    swatch: &gtk::DrawingArea,
-    value: &str,
-    note: &str,
-) -> gtk::ListBoxRow {
-    setting_row(name, value, note, Some(swatch), false)
+/// A value with its two arrows. They show on the selected row, where Left and
+/// Right change it, and a click on one does the same. Their room is kept on
+/// every row, so no value moves when the selection passes.
+pub fn stepper(value: &gtk::Widget, selected: bool, step: impl Fn(i32) + 'static) -> gtk::Box {
+    let line = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    let step = Rc::new(step);
+    let arrow = |which: Icon, delta: i32| {
+        let arrow = icon(which, 14);
+        arrow.add_css_class("step-arrow");
+        if selected {
+            arrow.set_can_target(true);
+            let step = Rc::clone(&step);
+            on_click(&arrow, move || step(delta));
+        } else {
+            arrow.set_opacity(0.0);
+        }
+        arrow
+    };
+    line.append(&arrow(Icon::Back, -1));
+    line.append(value);
+    line.append(&arrow(Icon::Forward, 1));
+    // The right arrow stands in the row's own margin, so a value ends on the
+    // same edge as everything else.
+    line.add_css_class("stepper");
+    line
 }
 
-fn setting_row(
-    name: &str,
-    value: &str,
-    note: &str,
-    swatch: Option<&gtk::DrawingArea>,
-    mark: bool,
-) -> gtk::ListBoxRow {
+/// The arrow at the end of a row that opens something. Its point, not its box,
+/// ends on the edge of the column.
+pub fn row_arrow() -> gtk::DrawingArea {
+    let arrow = icon(Icon::Forward, 18);
+    arrow.add_css_class("row-arrow");
+    arrow
+}
+
+/// The size of a switch.
+const SWITCH_WIDTH: i32 = 38;
+const SWITCH_HEIGHT: i32 = 22;
+
+/// A drawn switch: filled with the knob at the right when it is on, an outline
+/// with the knob at the left when it is off. Shape and place say it, not only
+/// colour.
+pub fn switch(on: bool) -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::new();
+    area.set_content_width(SWITCH_WIDTH);
+    area.set_content_height(SWITCH_HEIGHT);
+    area.set_valign(gtk::Align::Center);
+    area.set_can_target(false);
+    area.add_css_class("switch");
+    if on {
+        area.add_css_class("switch-on");
+    }
+    area.set_accessible_role(gtk::AccessibleRole::Img);
+    area.update_property(&[gtk::accessible::Property::Label(tr(if on {
+        "value.on"
+    } else {
+        "value.off"
+    }))]);
+    area.set_draw_func(move |area, context, width, height| {
+        let color = area.color();
+        context.set_source_rgba(
+            f64::from(color.red()),
+            f64::from(color.green()),
+            f64::from(color.blue()),
+            f64::from(color.alpha()),
+        );
+        let (width, height) = (f64::from(width), f64::from(height));
+        let middle = height / 2.0;
+        if on {
+            rounded_rect(context, 0.0, 0.0, width, height, middle);
+            // The knob is cut out, so it is always the paper of the row.
+            context.new_sub_path();
+            context.arc(
+                width - middle,
+                middle,
+                middle - 3.5,
+                0.0,
+                std::f64::consts::TAU,
+            );
+            context.set_fill_rule(gtk::cairo::FillRule::EvenOdd);
+            let _ = context.fill();
+        } else {
+            rounded_rect(context, 0.8, 0.8, width - 1.6, height - 1.6, middle - 0.8);
+            context.set_line_width(1.6);
+            let _ = context.stroke();
+            context.arc(middle, middle, middle - 5.0, 0.0, std::f64::consts::TAU);
+            let _ = context.fill();
+        }
+    });
+    area
+}
+
+/// A setting: its name at the left, whatever shows its value at the right, and
+/// under them the one-line note of the selected row.
+pub fn control_row(name: &str, controls: &[gtk::Widget], note: &str) -> gtk::ListBoxRow {
     let row = gtk::ListBoxRow::new();
     row.add_css_class("ui-row");
     row.add_css_class("setting-row");
@@ -806,37 +1066,28 @@ fn setting_row(
     label.set_hexpand(true);
     label.set_ellipsize(pango::EllipsizeMode::End);
     label.add_css_class("setting-label");
-    let value = gtk::Label::new(Some(value));
-    value.set_xalign(1.0);
-    value.set_ellipsize(pango::EllipsizeMode::End);
-    value.add_css_class("setting-value");
     line.append(&label);
-    if let Some(swatch) = swatch {
-        line.append(swatch);
+    for control in controls {
+        line.append(control);
     }
-    // The About mark signs the version, beside it, so the row's one-line
-    // hint keeps the same left edge as every other row's.
-    if mark {
-        line.append(&self::mark(16));
-    }
-    line.append(&value);
+    row.set_child(Some(&with_note(&line, note)));
+    row
+}
 
+/// `line` with a note under it, or `line` alone when there is none.
+pub fn with_note(line: &impl IsA<gtk::Widget>, note: &str) -> gtk::Widget {
+    let line = line.upcast_ref::<gtk::Widget>().clone();
     if note.is_empty() {
-        row.set_child(Some(&line));
-        return row;
+        return line;
     }
-
     let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
     column.append(&line);
-    let note_line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    let note = gtk::Label::new(Some(note));
-    note.set_xalign(0.0);
-    note.set_wrap(true);
-    note.add_css_class("row-note");
-    note_line.append(&note);
-    column.append(&note_line);
-    row.set_child(Some(&column));
-    row
+    let label = gtk::Label::new(Some(note));
+    label.set_xalign(0.0);
+    label.set_wrap(true);
+    label.add_css_class("row-note");
+    column.append(&label);
+    column.upcast()
 }
 
 /// A theme in miniature: its paper, a 1 px edge in its border colour, a 2 px
@@ -856,6 +1107,68 @@ pub fn automatic_swatch(day: Theme, night: Theme) -> gtk::DrawingArea {
 const SWATCH_WIDTH: i32 = 28;
 const SWATCH_HEIGHT: i32 = 18;
 const SWATCH_RADIUS: f64 = 4.0;
+
+/// A theme's tile in Settings: a small page with a few lines of ink.
+pub const TILE_WIDTH: i32 = 84;
+pub const TILE_HEIGHT: i32 = 58;
+const TILE_RADIUS: f64 = 7.0;
+
+/// The page a theme makes, as a tile: its paper, a heading and lines in its
+/// ink, its accent on the caret. Automatic shows the day page on the left half
+/// and the night page on the right.
+pub fn theme_tile(theme: Theme, night: Option<Theme>) -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::new();
+    area.set_content_width(TILE_WIDTH);
+    area.set_content_height(TILE_HEIGHT);
+    area.set_halign(gtk::Align::Center);
+    area.set_can_focus(false);
+    area.set_accessible_role(gtk::AccessibleRole::Presentation);
+    area.set_draw_func(move |_, context, width, height| {
+        let (width, height) = (f64::from(width), f64::from(height));
+        let edge = |context: &gtk::cairo::Context| {
+            rounded_rect(context, 0.5, 0.5, width - 1.0, height - 1.0, TILE_RADIUS);
+        };
+        let day = Palette::of(theme);
+        edge(context);
+        let _ = context.save();
+        context.clip();
+        match night {
+            Some(night) => {
+                let half = width / 2.0;
+                draw_page(context, 0.0, half, height, day);
+                draw_page(context, half, half, height, Palette::of(night));
+            }
+            None => draw_page(context, 0.0, width, height, day),
+        }
+        let _ = context.restore();
+        edge(context);
+        set_source(context, &theme::blend(day.text, day.background, 0.22));
+        context.set_line_width(1.0);
+        let _ = context.stroke();
+    });
+    area
+}
+
+fn draw_page(context: &gtk::cairo::Context, x: f64, width: f64, height: f64, palette: Palette) {
+    set_source(context, palette.background);
+    context.rectangle(x, 0.0, width, height);
+    let _ = context.fill();
+    let left = x + width * 0.17;
+    let full = width * 0.66;
+    let bar = |y: f64, part: f64, thick: f64, colour: &str| {
+        set_source(context, colour);
+        rounded_rect(context, left, height * y, full * part, thick, thick / 2.0);
+        let _ = context.fill();
+    };
+    bar(0.22, 0.56, 4.0, palette.text);
+    let quiet = theme::blend(palette.text, palette.background, 0.45);
+    bar(0.43, 1.0, 2.0, &quiet);
+    bar(0.55, 0.92, 2.0, &quiet);
+    bar(0.67, 0.44, 2.0, &quiet);
+    set_source(context, palette.accent);
+    context.rectangle(left + full * 0.44 + 3.0, height * 0.67 - 4.0, 2.0, 9.0);
+    let _ = context.fill();
+}
 
 fn swatch(theme: Theme, night: Option<Theme>) -> gtk::DrawingArea {
     let area = gtk::DrawingArea::new();
@@ -1005,13 +1318,6 @@ pub fn folder_path(dir: &std::path::Path) -> String {
         .join(" / ")
 }
 
-/// The small mark at the end of a folder's row: there is more inside.
-pub fn folder_mark() -> gtk::Label {
-    let mark = gtk::Label::new(Some("›"));
-    mark.add_css_class("row-note");
-    mark
-}
-
 pub fn plain_row(name: &str) -> gtk::ListBoxRow {
     let row = gtk::ListBoxRow::new();
     row.add_css_class("ui-row");
@@ -1050,8 +1356,8 @@ pub fn group_row(text: &str) -> gtk::ListBoxRow {
     label.set_xalign(0.0);
     label.add_css_class("section-title");
     label.set_margin_start(14);
-    label.set_margin_top(20);
-    label.set_margin_bottom(4);
+    label.set_margin_top(30);
+    label.set_margin_bottom(6);
     row.set_child(Some(&label));
     row
 }
@@ -1194,12 +1500,44 @@ fn scroll_now(scroller: &gtk::ScrolledWindow, list: &gtk::ListBox, row: &gtk::Li
     let value = adjustment.value();
     let page = adjustment.page_size();
     // A small margin means the selected row never sits against the edge.
-    const MARGIN: f64 = 14.0;
+    // Further than the fade at the edge, so the selected row is never under it.
+    const MARGIN: f64 = 40.0;
     if top - MARGIN < value {
         adjustment.set_value((top - MARGIN).max(0.0));
     } else if bottom + MARGIN > value + page {
         adjustment.set_value(bottom + MARGIN - page);
     }
+}
+
+/// The day a document was last changed, for a list: "Today", "Yesterday" or
+/// "11 Nov", with the year only when it is not this one.
+pub fn format_day(time: std::time::SystemTime) -> String {
+    let unix = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_secs() as i64)
+        .unwrap_or(0);
+    let Some((date, today, yesterday)) = moment(unix) else {
+        return String::new();
+    };
+    if today {
+        return tr("date.day_today").to_owned();
+    }
+    if yesterday {
+        return tr("date.day_yesterday").to_owned();
+    }
+    let this_year = glib::DateTime::now_local().is_ok_and(|now| now.year() == date.year());
+    trf(
+        if this_year {
+            "date.day"
+        } else {
+            "date.day_year"
+        },
+        &[
+            ("day", &date.day_of_month().to_string()),
+            ("month", month_name(&date)),
+            ("year", &date.year().to_string()),
+        ],
+    )
 }
 
 /// Local time for history and sync. Unix 0 means "never".
@@ -1230,20 +1568,23 @@ fn worded(date: &glib::DateTime, today: bool, yesterday: bool, older: &'static s
     if yesterday {
         return trf("date.yesterday", &[("time", &time)]);
     }
-    const MONTHS: [&str; 12] = [
-        "month.1", "month.2", "month.3", "month.4", "month.5", "month.6", "month.7", "month.8",
-        "month.9", "month.10", "month.11", "month.12",
-    ];
-    let month = MONTHS[(date.month().clamp(1, 12) - 1) as usize];
     trf(
         older,
         &[
             ("day", &date.day_of_month().to_string()),
-            ("month", tr(month)),
+            ("month", month_name(date)),
             ("year", &date.year().to_string()),
             ("time", &time),
         ],
     )
+}
+
+fn month_name(date: &glib::DateTime) -> &'static str {
+    const MONTHS: [&str; 12] = [
+        "month.1", "month.2", "month.3", "month.4", "month.5", "month.6", "month.7", "month.8",
+        "month.9", "month.10", "month.11", "month.12",
+    ];
+    tr(MONTHS[(date.month().clamp(1, 12) - 1) as usize])
 }
 
 fn never(unix: i64) -> String {

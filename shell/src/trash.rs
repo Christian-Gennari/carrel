@@ -15,19 +15,15 @@ use gtk::{gdk, glib, pango};
 
 use crate::editor::EditorPage;
 use crate::i18n::{tr, trf};
+use crate::icons::{icon, Icon};
 use crate::nav::Navigator;
 use crate::store::trash::TrashEntry;
 use crate::store::{display_name, display_path, Store};
 use crate::ui;
 
-const LIST_HINTS: [(&str, &str); 4] = [
-    ("Enter", "hint.restore"),
-    ("E", "hint.empty_trash"),
-    ("↑ ↓", "hint.move"),
-    ("Esc", "hint.back"),
-];
-const LEFTOVER_HINTS: [(&str, &str); 2] = [("E", "hint.empty_trash"), ("Esc", "hint.back")];
-const EMPTY_HINTS: [(&str, &str); 1] = [("Esc", "hint.back")];
+const LIST_HINTS: [(&str, &str); 2] = [("Enter", "hint.restore"), ("E", "hint.empty_trash")];
+const LEFTOVER_HINTS: [(&str, &str); 1] = [("E", "hint.empty_trash")];
+const EMPTY_HINTS: [(&str, &str); 0] = [];
 
 static NEXT_EMPTY_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -260,7 +256,15 @@ impl TrashPage {
         } else {
             display_name(&name)
         };
-        let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        line.append(&icon(
+            if entry.is_dir {
+                Icon::Folder
+            } else {
+                Icon::Document
+            },
+            18,
+        ));
         let label = gtk::Label::new(Some(&shown));
         label.set_xalign(0.0);
         label.set_ellipsize(pango::EllipsizeMode::End);
