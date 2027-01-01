@@ -38,11 +38,23 @@ The hardware brightness keys (`MonBrightnessUp` / `MonBrightnessDown`) are handl
 
 ---
 
+### 1.1 Pointer (`shell/src/ui.rs`, `Keys::wire_pointer`)
+
+| Action / Key | Defined at | Expected effect | Persists | Status |
+|---|---|---|---|---|
+| Click the way back (`‹ name`) | `shell/src/ui.rs` (`Screen`) | The same as `Esc`. | `na` | `ok` |
+| Click a hint | `shell/src/ui.rs` (`hint_key`) | The same as its key. | `na` | `ok` |
+| Click `Menu` on the bottom line | `shell/src/editor.rs` | The same as `Ctrl+K`. | `na` | `ok` |
+| Click a menu row, a switch, an arrow, a theme or a font | `shell/src/palette.rs`, `shell/src/settings_page.rs` | Run or change it. | as its key | `ok` |
+| Click beside an open card | `shell/src/keys.rs` | The same as `Esc`. | `na` | `ok` |
+
+---
+
 ## 2. Editor (`shell/src/editor.rs`, `shell/src/quotes.rs`)
 
 | Action / Key | Defined at | Expected effect | Persists | Status |
 |---|---|---|---|---|
-| Plain typing | `shell/src/editor.rs:500` | Insert text, update inline Markdown styling, dim bottom line & title during typing, journal & autosave to `/data/writing/`. | `y` | `ok` (`issue #49` for non-US layouts like Swedish `å ä ö`) |
+| Plain typing | `shell/src/editor.rs:500` | Insert text, update inline Markdown styling, rest the bottom line & title during typing (back 2 s after the last key), journal & autosave to `/data/writing/`. | `y` | `ok` (`issue #49` for non-US layouts like Swedish `å ä ö`) |
 | Low-space quiet line | `shell/src/editor.rs` (`refresh_storage`) | One quiet line above the bottom line when the data partition has under 500 MB free (`<free> free. Free space in Trash.`) or a save fails with ENOSPC (`Storage is full. Your text is kept; free space in Trash.`); no pop-up, never steals focus, disappears once space returns. | `na` | `ok` |
 | `Ctrl+O` | `shell/src/keys.rs:181`, `shell/src/editor.rs:461` | Open the Files screen. | `na` | `ok` |
 | `Ctrl+N` | `shell/src/editor.rs:465` | Create a new untitled `.md` document and open it (auto-named from its first line). | `y` | `ok` |
@@ -60,16 +72,17 @@ The hardware brightness keys (`MonBrightnessUp` / `MonBrightnessDown`) are handl
 
 ## 3. Files Screen (`shell/src/files.rs`)
 
-Note: new documents can appear duplicated between Recent and the folder tree (`issue #48`).
+On screen it is called “Your writing”: the last three documents as small pages, then “All files”.
 
 ### 3.1 Normal & Search Mode
 
 | Action / Key | Defined at | Expected effect | Persists | Status |
 |---|---|---|---|---|
 | `Up` / `Down` | `shell/src/files.rs:231-238` | Move selection up / down through visible rows. | `na` | `ok` |
+| `Left` / `Right` | `shell/src/files.rs` (`select_card`) | On the pages: choose the page before / after; nothing past either end. | `na` | `ok` |
 | `Home` / `End` | `shell/src/files.rs:239-246` | Jump to first / last row. | `na` | `ok` |
-| `Enter` / `KP_Enter` | `shell/src/files.rs:213` | Open selected document in editor, enter selected folder, go up on `..`, or open conflict resolution dialog on a conflict copy. | `y` (updates `state.json` `last_file`/`recent`) | `ok` (`issue #48` duplicate Recent display) |
-| `Esc` | `shell/src/files.rs:205` | Clear active search query if non-empty; otherwise return to the editor. | `na` | `ok` |
+| `Enter` / `KP_Enter` | `shell/src/files.rs:213` | Open selected document in editor, enter selected folder, or open conflict resolution dialog on a conflict copy. | `y` (updates `state.json` `last_file`/`recent`) | `ok` |
+| `Esc` | `shell/src/files.rs:205` | One step back: clear the search, else go up one folder, else return to the editor. | `na` | `ok` |
 | `Backspace` | `shell/src/files.rs:225` | Delete last search character if query non-empty; otherwise go to parent folder. | `na` | `ok` |
 | Plain letters / digits | `shell/src/files.rs:254` | Filter documents fuzzy across all folders under `/data/writing`. | `na` | `ok` |
 | `F2` | `shell/src/files.rs:221` | Start inline rename of the selected file or folder (extension hidden for documents). | `na` | `ok` (#47 closed by PR #59) |
@@ -219,7 +232,7 @@ Entries displayed on the Key Sheet (`palette.rs:807-832`):
 | `Up` / `Down` | `shell/src/settings_page.rs:837-852` | Move between setting rows (steps over group headings and sample line). | `na` | `ok` |
 | `Home` / `End` | `shell/src/settings_page.rs:853-868` | Jump to first / last setting row. | `na` | `ok` |
 | `Left` / `Right` | `shell/src/settings_page.rs:869-873` | Change value of selected setting in place and save `.carrel/settings.json`. | `y` | `ok` (per-row status below) |
-| `Enter` / `KP_Enter` | `shell/src/settings_page.rs:874-877` | Open sub-screen on `Wi-Fi networks` / `Sync` / `Storage` (Trash), or restart & apply on ready `Update`. | `na` | `ok` |
+| `Enter` / `KP_Enter` | `shell/src/settings_page.rs:874-877` | Open sub-screen on `Wi-Fi networks` / `Sync` / `Storage` (Trash), or restart & apply on ready `Update`; turn an on/off row. | `na` | `ok` |
 | `Esc` | `shell/src/settings_page.rs:825-836` | Return to the editor. | `na` | `ok` |
 
 ### 8.2 Every Settings Row
