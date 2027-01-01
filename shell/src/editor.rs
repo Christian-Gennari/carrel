@@ -45,8 +45,8 @@ const EDITOR_TOP_MARGIN_MAX: i32 = 152;
 const DOCUMENT_NAME_BAND: i32 = 54;
 /// The caret line rests here once it is past the middle of the page.
 const TYPEWRITER_LINE: f64 = 0.5;
-/// How long the bottom line and the document name stay dim after a key.
-const TYPING_DIM: Duration = Duration::from_millis(1400);
+/// How long the bottom line and the document name stay away after a key.
+const TYPING_REST: Duration = Duration::from_millis(2000);
 /// The one quiet line an empty document shows, where the text will begin.
 /// Its i18n key.
 pub const START_HINT: &str = "editor.start_hint";
@@ -270,9 +270,15 @@ impl EditorPage {
         let bottom = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         bottom.add_css_class("bottom-line-row");
         bottom.set_halign(gtk::Align::Center);
+        let menu_link = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        menu_link.add_css_class("menu-link");
+        menu_link.append(&menu);
+        menu_link.append(&cap);
+        crate::ui::on_click(&menu_link, || {
+            crate::ui::press(gdk::Key::k, gdk::ModifierType::CONTROL_MASK)
+        });
         bottom.append(&status);
-        bottom.append(&menu);
-        bottom.append(&cap);
+        bottom.append(&menu_link);
         bottom.set_visible(settings.borrow().show_bottom_line);
 
         // The document's name, quiet, in the page's top margin. The band is
@@ -776,7 +782,7 @@ impl EditorPage {
     fn note_edit(self: &Rc<Self>) {
         crate::stall::edited();
         self.last_edit_at.set(Instant::now());
-        self.dim_chrome();
+        self.rest_chrome();
         self.schedule_restyle();
         self.schedule_status();
         self.schedule_naming_timer();
@@ -866,10 +872,10 @@ impl EditorPage {
         }));
     }
 
-    /// The bottom line and the document's name step back while the writer
-    /// types, and come back once the keys pause. A dim, not an animation:
-    /// the page never moves and nothing fades in or out of existence.
-    fn dim_chrome(self: &Rc<Self>) {
+    /// The bottom line and the document's name leave while the writer types,
+    /// and come back once the keys pause. Their room stays, so the page never
+    /// moves.
+    fn rest_chrome(self: &Rc<Self>) {
         let generation = self.typing_generation.get().wrapping_add(1);
         self.typing_generation.set(generation);
         if !self.bottom.has_css_class("typing") {
@@ -879,11 +885,13 @@ impl EditorPage {
             self.document_name.add_css_class("typing");
         }
         let weak = Rc::downgrade(self);
-        glib::timeout_add_local_once(TYPING_DIM, move || {
+        glib::timeout_add_local_once(TYPING_REST, move || {
             if let Some(page) = weak.upgrade() {
                 if page.typing_generation.get() == generation {
                     page.bottom.remove_css_class("typing");
                     page.document_name.remove_css_class("typing");
+                    crate::ui::fade_in(&page.bottom);
+                    crate::ui::fade_in(&page.document_name);
                 }
             }
         });
@@ -1753,6 +1761,15 @@ impl EditorPage {
 
     pub fn has_document(&self) -> bool {
         self.doc.borrow().is_some()
+    }
+
+    /// The open document's name alone, for the way back on every screen.
+    pub(crate) fn document_title(&self) -> String {
+        self.current
+            .borrow()
+            .as_deref()
+            .map(crate::files::editable_name)
+            .unwrap_or_else(|| tr("palette.back").to_owned())
     }
 
     /// The document's name, without its extension, plus its folder when it

@@ -275,6 +275,7 @@ impl FirstRunPage {
 
         let screen = ui::Screen::new(FirstStep::Welcome.title());
         screen.set_hints(&WELCOME_HINTS);
+        screen.without_back();
 
         let list = ui::list();
         let scroller = ui::scroller(&list);

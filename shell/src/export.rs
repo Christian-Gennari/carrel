@@ -20,30 +20,13 @@ use crate::nav::Navigator;
 use crate::store::{display_path, write_later, Store};
 use crate::ui;
 
-const EXPORT_HINTS: [(&str, &str); 4] = [
-    ("Enter", "hint.export"),
-    ("← →", "hint.change"),
-    ("↑ ↓", "hint.move"),
-    ("Esc", "hint.back"),
-];
-const EXPORT_NO_DRIVE_HINTS: [(&str, &str); 3] = [
-    ("← →", "hint.change"),
-    ("↑ ↓", "hint.move"),
-    ("Esc", "hint.back"),
-];
-const IMPORT_HINTS: [(&str, &str); 2] = [("Enter", "hint.import"), ("Esc", "hint.back")];
-const IMPORT_NO_DRIVE_HINTS: [(&str, &str); 1] = [("Esc", "hint.back")];
-const RUNNING_HINTS: [(&str, &str); 1] = [("Esc", "hint.back")];
-const DONE_EXPORT_HINTS: [(&str, &str); 3] = [
-    ("Enter", "hint.done"),
-    ("E", "hint.export_else"),
-    ("Esc", "hint.back"),
-];
-const DONE_IMPORT_HINTS: [(&str, &str); 3] = [
-    ("Enter", "hint.done"),
-    ("I", "hint.import_else"),
-    ("Esc", "hint.back"),
-];
+const EXPORT_HINTS: [(&str, &str); 2] = [("Enter", "hint.export"), ("← →", "hint.change")];
+const EXPORT_NO_DRIVE_HINTS: [(&str, &str); 1] = [("← →", "hint.change")];
+const IMPORT_HINTS: [(&str, &str); 1] = [("Enter", "hint.import")];
+const IMPORT_NO_DRIVE_HINTS: [(&str, &str); 0] = [];
+const RUNNING_HINTS: [(&str, &str); 0] = [];
+const DONE_EXPORT_HINTS: [(&str, &str); 2] = [("Enter", "hint.done"), ("E", "hint.export_else")];
+const DONE_IMPORT_HINTS: [(&str, &str); 2] = [("Enter", "hint.done"), ("I", "hint.import_else")];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

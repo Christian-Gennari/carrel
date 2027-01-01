@@ -66,7 +66,9 @@ fn gtk_scenarios() {
     files_search_finds_a_document_in_any_folder();
     files_shift_m_types_in_search_and_moves_when_empty();
     recent_files_open_from_the_files_screen();
-    new_document_has_one_file_and_two_section_headers();
+    new_document_has_one_file_one_page_and_one_row();
+    the_recent_pages_follow_left_and_right();
+    the_pointer_finds_the_same_ways_as_the_keys();
     opening_a_folder_starts_at_its_first_entry();
     new_file_from_files_lands_in_the_selected_folder();
     a_conflict_copy_offers_three_ways();
@@ -1351,7 +1353,7 @@ fn files_search_finds_a_document_in_any_folder() {
     shell.press("BackSpace", gdk::Key::BackSpace, none);
     assert!(shell.has_label("No documents match “zzzq”"));
     shell.press("Esc", gdk::Key::Escape, none);
-    assert!(shell.has_label("Recent"));
+    assert!(shell.has_label("All files"));
     assert_eq!(shell.visible(), "files");
     shell.press("Esc", gdk::Key::Escape, none);
     assert_eq!(shell.visible(), "editor");
@@ -1431,8 +1433,8 @@ fn recent_files_open_from_the_files_screen() {
     );
     shell.press("Ctrl+O", gdk::Key::o, gdk::ModifierType::CONTROL_MASK);
     settle();
-    assert!(shell.has_label("Recent"));
-    // The first selectable row is the recent, not the Novel folder.
+    assert!(shell.has_label("Your writing"));
+    // The first page is selected, not the Novel folder.
     shell.press("Enter", gdk::Key::Return, gdk::ModifierType::empty());
     assert_eq!(shell.visible(), "editor");
     assert_eq!(
@@ -1443,9 +1445,9 @@ fn recent_files_open_from_the_files_screen() {
 
 /// A newly created document writes only one file on disk (across first save,
 /// title-based rename, and later saves), appears once in recent_files(), and
-/// Files separates Recent from the folder list with its own header ("All files"
-/// at top level, or the folder name inside a folder).
-fn new_document_has_one_file_and_two_section_headers() {
+/// Your writing shows it as a page and, under "All files", as a row. Inside a
+/// folder the title is the folder's name and the list needs no header.
+fn new_document_has_one_file_one_page_and_one_row() {
     let visible_entries = |dir: &Path| -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(dir)
             .expect("read writing dir")
@@ -1494,14 +1496,13 @@ fn new_document_has_one_file_and_two_section_headers() {
             vec![PathBuf::from("Morning notes.md")]
         );
 
-        // Files shows the two section headers: "Recent" and "All files".
+        // The page comes first, then "All files".
         shell.press("Ctrl+O", gdk::Key::o, gdk::ModifierType::CONTROL_MASK);
         settle();
         let page = shell.stack.visible_child().expect("files page");
         assert_eq!(
             files_list_rows(&page),
             vec![
-                (true, "Recent".to_owned()),
                 (false, "Morning notes".to_owned()),
                 (true, "All files".to_owned()),
                 (false, "Morning notes".to_owned()),
@@ -1509,7 +1510,7 @@ fn new_document_has_one_file_and_two_section_headers() {
         );
     }
 
-    // Part 2: inside a subfolder, the folder section header uses the folder name.
+    // Part 2: a folder shows its own name as the title and only what is in it.
     {
         let shell = TestShell::new(
             &[
@@ -1524,7 +1525,6 @@ fn new_document_has_one_file_and_two_section_headers() {
         assert_eq!(
             files_list_rows(&page),
             vec![
-                (true, "Recent".to_owned()),
                 (false, "Alpha".to_owned()),
                 (true, "All files".to_owned()),
                 (false, "Novel".to_owned()),
@@ -1538,18 +1538,99 @@ fn new_document_has_one_file_and_two_section_headers() {
         settle();
         assert_eq!(
             files_list_rows(&page),
-            vec![
-                (true, "Recent".to_owned()),
-                (false, "Alpha".to_owned()),
-                (true, "Novel".to_owned()),
-                (false, "Chapter one".to_owned()),
-            ]
+            vec![(false, "Chapter one".to_owned())]
         );
+        assert!(shell.has_label("Novel"), "the title is the folder");
+
+        // Esc is one step back: to the top, on the folder, then to the text.
+        shell.press("Esc", gdk::Key::Escape, gdk::ModifierType::empty());
+        assert_eq!(shell.visible(), "files");
+        assert!(shell.has_label("Your writing"));
+        assert_eq!(files_list_rows(&page).len(), 4);
+        shell.press("Esc", gdk::Key::Escape, gdk::ModifierType::empty());
+        assert_eq!(shell.visible(), "editor");
     }
 }
 
-/// Opening a folder lands on its first entry, not on the Recent group above
-/// it (the open document is often both).
+/// The last documents lie side by side: Left and Right choose one, every action
+/// follows the choice, and the arrows stop at both ends.
+fn the_recent_pages_follow_left_and_right() {
+    let none = gdk::ModifierType::empty();
+    let shell = TestShell::new(
+        &[("Alpha.md", "# Alpha\n"), ("Zebra.md", "# Zebra\n")],
+        "Alpha.md",
+    );
+    shell
+        .editor
+        .open_rel(Path::new("Zebra.md"))
+        .expect("open Zebra");
+    shell.press("Ctrl+O", gdk::Key::o, gdk::ModifierType::CONTROL_MASK);
+    settle();
+    let chosen = || {
+        let page = shell.stack.visible_child().expect("files page");
+        let card = find_class(&page, "chosen").expect("a chosen page");
+        let name = find_class(&card, "card-name").expect("its name");
+        name.downcast::<gtk::Label>().expect("a label").text()
+    };
+    assert_eq!(chosen(), "Zebra", "the newest page comes first");
+    shell.press("Left", gdk::Key::Left, none);
+    assert_eq!(chosen(), "Zebra");
+    shell.press("Right", gdk::Key::Right, none);
+    shell.press("Right", gdk::Key::Right, none);
+    assert_eq!(chosen(), "Alpha");
+
+    // Rename happens under the page that is chosen.
+    shell.press("F2", gdk::Key::F2, none);
+    settle();
+    let field = gtk::prelude::GtkWindowExt::focus(&shell.window)
+        .and_then(|widget| widget.ancestor(gtk::Entry::static_type()))
+        .and_then(|widget| widget.downcast::<gtk::Entry>().ok())
+        .expect("the name is a field");
+    assert_eq!(field.text(), "Alpha");
+    assert!(field.ancestor(gtk::ListBoxRow::static_type()).is_some());
+    shell.press("Esc", gdk::Key::Escape, none);
+    settle();
+    assert_eq!(chosen(), "Alpha", "Esc leaves the name as it was");
+
+    shell.press("Enter", gdk::Key::Return, none);
+    assert_eq!(shell.visible(), "editor");
+    assert_eq!(
+        shell.editor.current_rel().as_deref(),
+        Some(Path::new("Alpha.md"))
+    );
+}
+
+/// A mouse can do what the keys do: the way back at the top of a screen, the
+/// Menu on the bottom line, a row of the menu, and the page behind a card.
+fn the_pointer_finds_the_same_ways_as_the_keys() {
+    let none = gdk::ModifierType::empty();
+    let shell = TestShell::new(&[("Alpha.md", "# Alpha\n")], "Alpha.md");
+    let page = || shell.stack.visible_child().expect("a page");
+
+    click(&find_class(&page(), "menu-link").expect("Menu on the bottom line"));
+    assert!(shell.palette.is_open());
+    click(&shell.dim);
+    assert!(
+        !shell.palette.is_open(),
+        "a click beside the menu closes it"
+    );
+
+    shell.press("Ctrl+,", gdk::Key::comma, gdk::ModifierType::CONTROL_MASK);
+    settle();
+    assert_eq!(shell.visible(), "settings");
+    assert!(shell.has_label("Alpha"), "the way back names the document");
+    click(&find_class(&page(), "back-link").expect("the way back"));
+    assert_eq!(shell.visible(), "editor");
+
+    // An on/off row is a switch: Enter turns it.
+    shell.settings_page.open_row(SettingRow::Spellcheck);
+    settle();
+    let before = shell.settings.borrow().spellcheck;
+    shell.press("Enter", gdk::Key::Return, none);
+    assert_eq!(shell.settings.borrow().spellcheck, !before);
+}
+
+/// Opening a folder lands on its first entry.
 fn opening_a_folder_starts_at_its_first_entry() {
     let shell = TestShell::new(
         &[
@@ -1561,7 +1642,7 @@ fn opening_a_folder_starts_at_its_first_entry() {
     );
     shell.press("Ctrl+O", gdk::Key::o, gdk::ModifierType::CONTROL_MASK);
     settle();
-    // Recent Alpha is selected; Down reaches the Novel folder.
+    // The page of Alpha is selected; Down reaches the Novel folder.
     shell.press("Down", gdk::Key::Down, gdk::ModifierType::empty());
     shell.press("Enter", gdk::Key::Return, gdk::ModifierType::empty());
     settle();
@@ -1587,7 +1668,7 @@ fn new_file_from_files_lands_in_the_selected_folder() {
     );
     shell.press("Ctrl+O", gdk::Key::o, gdk::ModifierType::CONTROL_MASK);
     settle();
-    // The recent Alpha is selected; Down reaches the Novel folder.
+    // The page of Alpha is selected; Down reaches the Novel folder.
     shell.press("Down", gdk::Key::Down, gdk::ModifierType::empty());
     shell.press("Ctrl+N", gdk::Key::n, gdk::ModifierType::CONTROL_MASK);
     settle();
@@ -2877,6 +2958,7 @@ fn key_for(character: char) -> (String, gdk::Key) {
 
 struct TestShell {
     root: PathBuf,
+    dim: gtk::Box,
     stack: gtk::Stack,
     window: gtk::Window,
     editor: Rc<EditorPage>,
@@ -2903,6 +2985,37 @@ struct TestShell {
     sequence: RefCell<Vec<String>>,
     // Dropped last: the writing folder outlives the pages that use it.
     _temp: tempfile::TempDir,
+}
+
+/// Click `widget` the way GTK reports it: the press and release reach its own
+/// gesture.
+fn click(widget: &impl IsA<gtk::Widget>) {
+    let controllers = widget.observe_controllers();
+    let gesture = (0..controllers.n_items())
+        .filter_map(|index| controllers.item(index))
+        .find_map(|controller| controller.downcast::<gtk::GestureClick>().ok())
+        .expect("a widget that can be clicked");
+    gesture.emit_by_name::<()>("pressed", &[&1i32, &1f64, &1f64]);
+    gesture.emit_by_name::<()>("released", &[&1i32, &1f64, &1f64]);
+    settle();
+}
+
+/// The first visible widget under `root` with a CSS class.
+fn find_class(root: &gtk::Widget, class: &str) -> Option<gtk::Widget> {
+    if !root.is_visible() {
+        return None;
+    }
+    if root.has_css_class(class) {
+        return Some(root.clone());
+    }
+    let mut child = root.first_child();
+    while let Some(widget) = child {
+        if let Some(found) = find_class(&widget, class) {
+            return Some(found);
+        }
+        child = widget.next_sibling();
+    }
+    None
 }
 
 impl TestShell {
@@ -2960,10 +3073,7 @@ impl TestShell {
             .default_height(800)
             .decorated(false)
             .build();
-        let stack = gtk::Stack::builder()
-            .transition_type(gtk::StackTransitionType::Crossfade)
-            .transition_duration(150)
-            .build();
+        let stack = gtk::Stack::new();
         let daemon = Arc::new(FakeDaemon::new());
         let client = Client::new(daemon.clone());
         let shared_battery = Rc::new(SharedBattery::new());
@@ -3161,9 +3271,11 @@ impl TestShell {
             Rc::clone(&key_sheet),
             Rc::clone(&rename_sheet),
         );
+        keys.wire_pointer(&dim);
 
         Self {
             root,
+            dim,
             stack,
             window,
             editor,
@@ -3830,12 +3942,18 @@ fn zoom_shortcuts_handle_keypad_shift_and_non_us_layouts() {
     let ctrl_shift = ctrl | gdk::ModifierType::SHIFT_MASK;
     let none = gdk::ModifierType::empty();
 
-    let shell = TestShell::new(
+    let shell = TestShell::with_backlight_and_settings(
         &[(
             "Alpha.md",
             "The quiet morning begins with a single sentence.\n\nAnother paragraph.\n",
         )],
         "Alpha.md",
+        FakeBacklight::absent(),
+        Settings {
+            first_run_complete: true,
+            font_size: 19,
+            ..Settings::default()
+        },
     );
     shell.daemon.set_update("none");
     assert_eq!(shell.settings.borrow().font_size, 19);
@@ -4185,7 +4303,7 @@ fn punctuation_shortcuts_handle_non_us_layouts_without_stealing_zoom() {
 
     let shell = TestShell::new(&[("Alpha.md", "# Alpha\n\nSome prose ")], "Alpha.md");
     assert_eq!(shell.visible(), "editor");
-    assert_eq!(shell.settings.borrow().font_size, 19);
+    assert_eq!(shell.settings.borrow().font_size, 21);
 
     // Swedish/German Ctrl+Shift+7 (`/` on keycode 16) opens and closes the key sheet.
     shell.press_keycode("SE/DE Ctrl+Shift+7", gdk::Key::slash, 16, ctrl_shift);
@@ -4231,7 +4349,7 @@ fn punctuation_shortcuts_handle_non_us_layouts_without_stealing_zoom() {
     );
     assert_eq!(
         shell.settings.borrow().font_size,
-        18,
+        20,
         "Swedish/German Ctrl+- on physical US `/` must zoom out"
     );
     shell.press_keycode(
@@ -4242,7 +4360,7 @@ fn punctuation_shortcuts_handle_non_us_layouts_without_stealing_zoom() {
     );
     settle();
     assert!(!shell.key_sheet.is_open());
-    assert_eq!(shell.settings.borrow().font_size, 17);
+    assert_eq!(shell.settings.borrow().font_size, 19);
 
     // Physical US `/` (keycode 61) on layouts where it does NOT produce `-`
     // or an ASCII letter (e.g. French AZERTY `!`) falls back by hardware
@@ -4334,7 +4452,7 @@ fn punctuation_shortcuts_handle_non_us_layouts_without_stealing_zoom() {
     );
     settle();
     assert!(!shell.quotes.is_open());
-    assert_eq!(shell.settings.borrow().font_size, 18);
+    assert_eq!(shell.settings.borrow().font_size, 20);
 
     shell.press_keycode(
         "Dvorak Ctrl+- (US ' keycode)",
@@ -4344,7 +4462,7 @@ fn punctuation_shortcuts_handle_non_us_layouts_without_stealing_zoom() {
     );
     settle();
     assert!(!shell.quotes.is_open());
-    assert_eq!(shell.settings.borrow().font_size, 17);
+    assert_eq!(shell.settings.borrow().font_size, 19);
 
     // Settings (Ctrl+,): French AZERTY `;` on physical US `,` (keycode 59)
     // opens Settings by hardware keycode fallback, and SE/DE Ctrl+Shift+7 opens
@@ -4742,8 +4860,6 @@ fn brightness_row_and_hardware_keys_work_with_a_backlight() {
     assert!(shell.has_label("60%"));
     assert!(shell.has_label("Screen light. Your brightness keys change this from any screen."));
     assert!(shell.has_label("Change"));
-    assert!(shell.has_label("Move"));
-    assert!(shell.has_label("Back"));
 
     shell.press("Left", gdk::Key::Left, none);
     settle();
@@ -5127,7 +5243,6 @@ fn changing_the_language_changes_the_screens_at_once() {
     settle();
     let sheet = shell.key_sheet.widget.upcast_ref::<gtk::Widget>();
     assert!(widget_has_label(sheet, "Tastenkürzel"));
-    assert!(widget_has_label(sheet, "Schließen"));
     assert!(widget_has_label(sheet, "Schreiben"), "a group");
     assert!(widget_has_label(sheet, "Neue Datei"), "a key's word");
     press("Esc", gdk::Key::Escape);

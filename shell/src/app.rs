@@ -69,6 +69,8 @@ pub fn run(application: &gtk::Application) {
         gtk_settings.set_gtk_application_prefer_dark_theme(theme::prefers_dark(&settings.borrow()));
         // spec/03-ui.md: no caret animation, no keystroke sounds.
         gtk_settings.set_gtk_cursor_blink(false);
+        // GTK's own animations stay off: they would also make the page glide
+        // behind every key. Screens and cards fade by themselves (`ui::fade_in`).
         gtk_settings.set_gtk_enable_animations(false);
         gtk_settings.set_gtk_enable_event_sounds(false);
         gtk_settings.set_gtk_enable_input_feedback_sounds(false);
@@ -94,10 +96,10 @@ pub fn run(application: &gtk::Application) {
         }
     }
 
-    let stack = gtk::Stack::builder()
-        .transition_type(gtk::StackTransitionType::Crossfade)
-        .transition_duration(150)
-        .build();
+    // The session names the cairo renderer on a computer without a GPU.
+    crate::ui::allow_motion(std::env::var("GSK_RENDERER").as_deref() != Ok("cairo"));
+
+    let stack = gtk::Stack::new();
 
     let daemon: Arc<dyn DaemonClient> = if std::env::var("CARREL_FAKE_DAEMON").as_deref() == Ok("1")
     {
@@ -378,6 +380,7 @@ pub fn run(application: &gtk::Application) {
         key_sheet,
         rename_sheet,
     );
+    keys.wire_pointer(&dim);
     let key = gtk::EventControllerKey::new();
     key.set_propagation_phase(gtk::PropagationPhase::Capture);
     {

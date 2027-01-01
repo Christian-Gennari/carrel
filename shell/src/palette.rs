@@ -22,6 +22,7 @@ use gtk::{gdk, glib, pango};
 use crate::daemon::{Client, DaemonClient, DaemonError};
 use crate::editor::EditorPage;
 use crate::i18n::{daemon_message, tr, trf};
+use crate::icons::{icon, Icon};
 use crate::nav::Navigator;
 use crate::quotes::QuotePalette;
 use crate::settings::{FontChoice, GoalDisplay, Settings, ThemeChoice};
@@ -33,19 +34,14 @@ use crate::ui;
 /// The sheet's width: wide enough for an action name and its key caps.
 const PALETTE_WIDTH: i32 = 620;
 /// Near the top of the editor column, just above the first line of text.
-const PALETTE_TOP: i32 = 88;
-/// The tallest the list grows before it scrolls: the ten curated actions fit
-/// without a scroll, and the rest of the list scrolls under them.
-const LIST_MAX_HEIGHT: i32 = 442;
+const PALETTE_TOP: i32 = 72;
+/// The tallest the list grows before it scrolls, and the room it leaves under
+/// the card.
+const LIST_MAX_HEIGHT: i32 = 640;
+const LIST_MIN_HEIGHT: i32 = 320;
+const PALETTE_REST: i32 = 120;
 /// How many documents a file query lists.
 const FILE_LIMIT: usize = 20;
-
-/// The key hints under the list, in the same key-cap bar as every screen.
-const PALETTE_HINTS: [(&str, &str); 3] = [
-    ("Enter", "hint.run"),
-    ("↑ ↓", "hint.move"),
-    ("Esc", "hint.close"),
-];
 
 /// What running a row does.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +76,85 @@ pub enum Action {
     Open(PathBuf),
 }
 
+impl Action {
+    fn icon(&self) -> Icon {
+        match self {
+            Action::NewFile => Icon::NewDocument,
+            Action::OpenFiles | Action::BackToEditor => Icon::Writing,
+            Action::Trash => Icon::Trash,
+            Action::RenameFile => Icon::Rename,
+            Action::InsertQuote => Icon::Quote,
+            Action::SyncNow => Icon::Sync,
+            Action::Export => Icon::Export,
+            Action::History => Icon::History,
+            Action::ToggleFocus => Icon::Focus,
+            Action::OpenTheme | Action::Theme(_) => Icon::Theme,
+            Action::Settings => Icon::Settings,
+            Action::KeySheet => Icon::Keyboard,
+            Action::LargerFont => Icon::Larger,
+            Action::SmallerFont => Icon::Smaller,
+            Action::ToggleBottomLine => Icon::BottomLine,
+            Action::SetGoal(_) => Icon::Goal,
+            Action::ToggleTypewriter => Icon::Typewriter,
+            Action::Font(_) => Icon::Font,
+            Action::Wifi => Icon::Wifi,
+            Action::Pair => Icon::Link,
+            Action::Update => Icon::Update,
+            Action::ShutDown => Icon::Power,
+            Action::Restart => Icon::Restart,
+            Action::Suspend => Icon::Sleep,
+            Action::Open(_) => Icon::Document,
+        }
+    }
+}
+
+/// The menu before anything is typed: what a writer reaches for, in three
+/// groups. Everything else is a few letters away. The names are i18n keys.
+const MENU: [(&str, &[Action]); 3] = [
+    (
+        "group.writing",
+        &[Action::NewFile, Action::OpenFiles, Action::SyncNow],
+    ),
+    (
+        "palette.group_text",
+        &[
+            Action::InsertQuote,
+            Action::RenameFile,
+            Action::History,
+            Action::Export,
+            Action::ToggleFocus,
+        ],
+    ),
+    (
+        "palette.group_computer",
+        &[
+            Action::Update,
+            Action::Settings,
+            Action::KeySheet,
+            Action::Suspend,
+            Action::Restart,
+            Action::ShutDown,
+        ],
+    ),
+];
+
+/// The menu's rows, each with the group it opens when it is the first of one.
+/// A ready update leads the computer's own group.
+pub fn menu(settings: &Settings, update: Option<&str>) -> Vec<(Option<&'static str>, PaletteRow)> {
+    let all = actions(settings, update);
+    let find = |wanted: &Action| all.iter().find(|row| row.action == *wanted).cloned();
+    let mut rows = Vec::new();
+    for (group, wanted) in MENU {
+        let mut name = Some(group);
+        for action in wanted {
+            if let Some(row) = find(action) {
+                rows.push((name.take(), row));
+            }
+        }
+    }
+    rows
+}
+
 /// One row: the action's name on the left, its key as key caps on the right.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaletteRow {
@@ -100,7 +175,7 @@ pub fn actions(settings: &Settings, update: Option<&str>) -> Vec<PaletteRow> {
         });
     };
 
-    // The ten a writer reaches for most, in this order.
+    // What a writer reaches for most comes first, so it wins a tied search.
     add(tr("palette.new_file"), "Ctrl+N", Action::NewFile);
     add(tr("palette.open_file"), "Ctrl+O", Action::OpenFiles);
     add(tr("palette.insert_quote"), "Ctrl+'", Action::InsertQuote);
@@ -194,8 +269,7 @@ pub fn actions(settings: &Settings, update: Option<&str>) -> Vec<PaletteRow> {
 }
 
 /// The rows for `query`: actions ranked by how well they match, then the
-/// documents whose names match. An empty query lists the actions only, in
-/// their curated order.
+/// documents whose names match. An empty query lists the menu.
 pub fn rows_for(
     query: &str,
     settings: &Settings,
@@ -203,10 +277,13 @@ pub fn rows_for(
     files: &[PathBuf],
 ) -> Vec<PaletteRow> {
     let query = query.trim();
-    let all = actions(settings, update);
     if query.is_empty() {
-        return all;
+        return menu(settings, update)
+            .into_iter()
+            .map(|(_, row)| row)
+            .collect();
     }
+    let all = actions(settings, update);
 
     let mut scored: Vec<(i32, usize, PaletteRow)> = all
         .into_iter()
@@ -314,12 +391,12 @@ pub struct CommandPalette {
     pub widget: gtk::Box,
     query_label: gtk::Label,
     query_caret: gtk::Box,
-    hint: gtk::Box,
-    empty_hint: gtk::Box,
     list: gtk::ListBox,
     scroller: gtk::ScrolledWindow,
     message: gtk::Label,
     rows: RefCell<Vec<PaletteRow>>,
+    /// Where each row stands in the list, group names counted.
+    places: RefCell<Vec<i32>>,
     /// The documents on disk, read once when the palette opens so typing
     /// never walks the folder again.
     files: RefCell<Vec<PathBuf>>,
@@ -375,6 +452,7 @@ impl CommandPalette {
         query_row.append(&query_label);
 
         let list = ui::list();
+        list.set_activate_on_single_click(true);
         list.add_css_class("command-list");
         let scroller = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
@@ -382,7 +460,6 @@ impl CommandPalette {
             .propagate_natural_height(true)
             .max_content_height(LIST_MAX_HEIGHT)
             .child(&list)
-            .margin_bottom(6)
             .build();
         scroller.set_can_focus(false);
 
@@ -392,11 +469,6 @@ impl CommandPalette {
         message.add_css_class("command-message");
         message.set_visible(false);
 
-        let hint = ui::card_hint_bar(&PALETTE_HINTS);
-        // With nothing to run or move to, the footer offers only the way out.
-        let empty_hint = ui::card_hint_bar(&[("Esc", "hint.close")]);
-        empty_hint.set_visible(false);
-
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
         widget.add_css_class("command-palette");
         widget.set_overflow(gtk::Overflow::Hidden);
@@ -405,10 +477,8 @@ impl CommandPalette {
         widget.set_margin_top(PALETTE_TOP);
         widget.set_width_request(PALETTE_WIDTH);
         widget.append(&query_row);
-        widget.append(&scroller);
+        widget.append(&ui::fade_edges(&scroller));
         widget.append(&message);
-        widget.append(&hint);
-        widget.append(&empty_hint);
         widget.set_visible(false);
 
         let root = store.root().to_path_buf();
@@ -416,12 +486,11 @@ impl CommandPalette {
             widget,
             query_label,
             query_caret,
-            hint,
-            empty_hint,
             list,
             scroller,
             message,
             rows: RefCell::new(Vec::new()),
+            places: RefCell::new(Vec::new()),
             files: RefCell::new(Vec::new()),
             query: RefCell::new(String::new()),
             selected: Cell::new(0),
@@ -442,6 +511,20 @@ impl CommandPalette {
             update_wire: RefCell::new(String::new()),
         });
         palette.render_query();
+        let weak = Rc::downgrade(&palette);
+        palette.list.connect_row_activated(move |_, row| {
+            // The list is gone once the action runs, so the click ends first.
+            let (weak, index) = (weak.clone(), row.index());
+            glib::idle_add_local_once(move || {
+                if let Some(palette) = weak.upgrade() {
+                    let place = palette.places.borrow().iter().position(|at| *at == index);
+                    if let Some(place) = place {
+                        palette.selected.set(place);
+                        palette.run();
+                    }
+                }
+            });
+        });
         palette
     }
 
@@ -478,10 +561,19 @@ impl CommandPalette {
         self.selected.set(0);
         self.editor.finish_rename();
         *self.files.borrow_mut() = self.store.document_paths();
+        // The list takes the room the window has.
+        let room = self
+            .widget
+            .parent()
+            .map_or(0, |parent| parent.height() - PALETTE_TOP - PALETTE_REST);
+        self.scroller
+            .set_max_content_height(room.clamp(LIST_MIN_HEIGHT, LIST_MAX_HEIGHT));
         self.load_update();
         self.rebuild();
         self.dim.set_visible(true);
         self.widget.set_visible(true);
+        ui::fade_in(&self.dim);
+        ui::fade_in(&self.widget);
     }
 
     pub fn close(&self) {
@@ -556,9 +648,20 @@ impl CommandPalette {
         }
         self.selected
             .set(((self.selected.get() as i32 + delta).rem_euclid(len)) as usize);
+        self.show_selected();
+    }
+
+    fn show_selected(&self) {
         let selected = self.selected.get();
-        ui::select(&self.list, selected);
-        if let Some(row) = self.list.row_at_index(selected as i32) {
+        let Some(place) = self.places.borrow().get(selected).copied() else {
+            return;
+        };
+        ui::select(&self.list, place as usize);
+        // The first row brings its group's name back into view.
+        if selected == 0 {
+            self.scroller.vadjustment().set_value(0.0);
+        }
+        if let Some(row) = self.list.row_at_index(place) {
             ui::scroll_to_row(&self.scroller, &self.list, &row);
         }
     }
@@ -780,9 +883,27 @@ impl CommandPalette {
             self.list.remove(&child);
         }
         let rows = self.rows.borrow();
-        for row in rows.iter() {
+        let groups: Vec<Option<&'static str>> = if self.query.borrow().trim().is_empty() {
+            let update = ready_version(&self.update_wire.borrow());
+            menu(&self.settings.borrow(), update.as_deref())
+                .into_iter()
+                .map(|(group, _)| group)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut places = Vec::with_capacity(rows.len());
+        let mut place = 0;
+        for (index, row) in rows.iter().enumerate() {
+            if let Some(group) = groups.get(index).copied().flatten() {
+                self.list.append(&group_name(tr(group), index == 0));
+                place += 1;
+            }
             self.list.append(&row_widget(row));
+            places.push(place);
+            place += 1;
         }
+        *self.places.borrow_mut() = places;
         let empty = rows.is_empty();
         let selected = self.selected.get().min(rows.len().saturating_sub(1));
         self.selected.set(selected);
@@ -790,8 +911,6 @@ impl CommandPalette {
 
         self.scroller.set_visible(!empty);
         self.message.set_visible(empty);
-        self.hint.set_visible(!empty);
-        self.empty_hint.set_visible(empty);
         if empty {
             self.message.set_text(&trf(
                 "palette.no_match",
@@ -799,18 +918,34 @@ impl CommandPalette {
             ));
             return;
         }
-        ui::select(&self.list, selected);
-        if let Some(row) = self.list.row_at_index(selected as i32) {
-            ui::scroll_to_row(&self.scroller, &self.list, &row);
-        }
+        self.show_selected();
     }
 }
 
-/// One row: the name, then the key caps at the right edge.
+/// A group's name over its first row. It takes no cursor.
+fn group_name(text: &str, first: bool) -> gtk::ListBoxRow {
+    let row = gtk::ListBoxRow::new();
+    row.set_selectable(false);
+    row.set_activatable(false);
+    row.set_can_focus(false);
+    row.add_css_class("quiet-row");
+    let label = gtk::Label::new(Some(text));
+    label.set_xalign(0.0);
+    label.add_css_class("command-group");
+    label.set_margin_start(12);
+    label.set_margin_top(if first { 4 } else { 14 });
+    label.set_margin_bottom(4);
+    row.set_child(Some(&label));
+    row
+}
+
+/// One row: its icon and its name. Its key shows on the selected row only, so
+/// the list reads as words and a key is learned where it is used.
 fn row_widget(row: &PaletteRow) -> gtk::ListBoxRow {
     let element = gtk::ListBoxRow::new();
     element.add_css_class("command-row");
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+    line.append(&icon(row.action.icon(), 20));
     // A document reads as it does on the Files screen: its name, then its
     // folder in the quieter ink, so "Open:" never crowds the title.
     let (title, folder) = match &row.action {
@@ -840,12 +975,6 @@ fn row_widget(row: &PaletteRow) -> gtk::ListBoxRow {
     line.append(&note);
     if folder.is_none() {
         name.set_hexpand(true);
-    }
-    if matches!(row.action, Action::Open(_)) {
-        let kind = gtk::Label::new(Some(tr("palette.document")));
-        kind.add_css_class("row-note");
-        kind.set_valign(gtk::Align::Center);
-        line.append(&kind);
     }
     if !row.keys.is_empty() {
         let cap = gtk::Label::new(Some(row.keys));
@@ -889,7 +1018,7 @@ const SYNC_AND_EXPORT: &[(&str, &str)] = &[
 const SCREENS: &[(&str, &str)] = &[
     ("Ctrl+H", "sheet.history"),
     ("Ctrl+,", "sheet.settings"),
-    ("Esc", "sheet.back"),
+    ("Esc", "hint.back"),
 ];
 
 /// The groups, two per column: Writing and Files on the left, Sync and export
@@ -1039,6 +1168,8 @@ impl RenameSheet {
         self.editor.set_renaming(true);
         self.dim.set_visible(true);
         self.widget.set_visible(true);
+        ui::fade_in(&self.dim);
+        ui::fade_in(&self.widget);
         self.entry.grab_focus();
         self.entry.select_region(0, -1);
         let entry = self.entry.clone();
@@ -1130,9 +1261,6 @@ impl KeySheet {
         columns.attach(&group(&GROUPS[2], &left), 0, 1, 1, 1);
         columns.attach(&group(&GROUPS[3], &right), 1, 1, 1, 1);
 
-        let hint = ui::card_hint_bar(&[("Esc", "hint.close")]);
-        hint.set_margin_top(18);
-
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
         widget.add_css_class("key-sheet");
         widget.set_halign(gtk::Align::Center);
@@ -1140,7 +1268,6 @@ impl KeySheet {
         widget.set_width_request(820);
         widget.append(&title);
         widget.append(&columns);
-        widget.append(&hint);
         widget.set_visible(false);
 
         Rc::new(Self {
@@ -1158,6 +1285,8 @@ impl KeySheet {
         self.open.set(true);
         self.dim.set_visible(true);
         self.widget.set_visible(true);
+        ui::fade_in(&self.dim);
+        ui::fade_in(&self.widget);
     }
 
     pub fn close(&self) {

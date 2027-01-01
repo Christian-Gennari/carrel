@@ -35,6 +35,11 @@
 
 <table>
   <tr>
+    <td><img src="docs/images/your-writing.png" alt="Your writing: the last three documents as small pages, then all files"></td>
+    <td><img src="docs/images/menu.png" alt="The menu: a short list of everything a writer needs"></td>
+    <td><img src="docs/images/settings.png" alt="Settings: themes as small pages, fonts in their own letters"></td>
+  </tr>
+  <tr>
     <td><img src="docs/images/editor-night.png" alt="The editor on the Dark theme"></td>
     <td><img src="docs/images/quotes.png" alt="Typing @ in the editor opens the quotes palette at the caret"></td>
     <td><img src="docs/images/sync.png" alt="The sync screen"></td>

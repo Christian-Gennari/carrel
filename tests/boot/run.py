@@ -2823,7 +2823,7 @@ def scenario_actions(image: Path, out: Path, timeout: float,
         # 8. Files screen (Ctrl+O) + New folder (Ctrl+Shift+N).
         qemu.key("ctrl-o")
         time.sleep(1.0)
-        _ocr_expect(qemu, shots / "files.png", r"Files",
+        _ocr_expect(qemu, shots / "files.png", r"Your writing",
                     "Ctrl+O did not open Files")
         qemu.key("ctrl-shift-n")
         time.sleep(0.8)
@@ -2912,7 +2912,7 @@ def scenario_actions(image: Path, out: Path, timeout: float,
         # Global Ctrl+O from Settings opens Files directly.
         qemu.key("ctrl-o")
         time.sleep(0.8)
-        _ocr_expect(qemu, shots / "files-from-settings.png", r"Files",
+        _ocr_expect(qemu, shots / "files-from-settings.png", r"Your writing",
                     "Ctrl+O from Settings did not open Files")
         qemu.key("esc")
         time.sleep(6.0)  # allow idle autosave before clean shutdown
@@ -2938,8 +2938,8 @@ def scenario_actions(image: Path, out: Path, timeout: float,
             expect(settings.get("font") == "mono",
                    f"font expected 'mono', got {settings.get('font')!r}",
                    failures)
-            expect(settings.get("font_size") == 20,
-                   f"font_size expected 20, got {settings.get('font_size')!r}",
+            expect(settings.get("font_size") == 22,
+                   f"font_size expected 22, got {settings.get('font_size')!r}",
                    failures)
             expect(settings.get("daily_goal") == 600,
                    f"daily_goal expected 600, got {settings.get('daily_goal')!r}",

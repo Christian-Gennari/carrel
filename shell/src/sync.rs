@@ -22,13 +22,8 @@ use crate::i18n::{self, tr, trf};
 use crate::nav::Navigator;
 use crate::ui;
 
-const OVERVIEW_HINTS: [(&str, &str); 3] = [
-    ("Enter", "hint.choose"),
-    ("↑ ↓", "hint.move"),
-    ("Esc", "hint.back"),
-];
-const URL_HINTS: [(&str, &str); 2] = [("Enter", "hint.pair"), ("Esc", "hint.back")];
-const PAIRING_HINTS: [(&str, &str); 1] = [("Esc", "hint.cancel")];
+const OVERVIEW_HINTS: [(&str, &str); 1] = [("Enter", "hint.choose")];
+const URL_HINTS: [(&str, &str); 1] = [("Enter", "hint.pair")];
 
 /// The beat between "Paired." and the Sync overview: long enough to read the
 /// word, short enough not to hold the writer. A pause, not an animation.
@@ -1258,17 +1253,20 @@ impl SyncPage {
                 self.stack.set_visible_child_name("overview");
                 self.screen.set_status("");
                 self.screen.set_hints(&OVERVIEW_HINTS);
+                self.screen.set_back(None);
                 self.render_overview(&state);
             }
             SyncView::SelfHostedUrl => {
                 self.stack.set_visible_child_name("url");
                 self.screen.set_status(tr("sync.type_address"));
                 self.screen.set_hints(&URL_HINTS);
+                self.screen.set_back(Some(tr("sync.title")));
             }
             SyncView::Pairing => {
                 self.stack.set_visible_child_name("pairing");
                 self.screen.set_status("");
-                self.screen.set_hints(&PAIRING_HINTS);
+                self.screen.set_hints(&[]);
+                self.screen.set_back(Some(tr("sync.title")));
                 self.render_pairing(&state);
             }
         }

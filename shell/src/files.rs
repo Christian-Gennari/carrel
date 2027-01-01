@@ -1,15 +1,15 @@
-//! The Files screen: a calm list, keyboard first, destructive actions behind a
-//! confirmation dialog, and rename in place.
+//! "Your writing": the last documents as small pages, then one calm list of
+//! everything. Keyboard first, destructive actions behind a confirmation
+//! dialog, and rename in place.
 //!
 //! Typing letters searches every document under the writing root at once, so a
-//! writer never has to find a field first. Without a query, the last documents
-//! opened sit above the folder tree. Conflict copies made by a sync are marked
+//! writer never has to find a field first. Conflict copies made by a sync are marked
 //! and can be resolved from the shared card.
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use gtk::prelude::*;
 use gtk::{gdk, glib, pango};
@@ -17,6 +17,8 @@ use gtk::{gdk, glib, pango};
 use crate::editor::EditorPage;
 use crate::files_conflict::{self, ConflictCopy};
 use crate::i18n::{tr, trf};
+use crate::icons::{icon, Icon};
+use crate::paper;
 use crate::store::{display_name, is_document_name, Entry, Store};
 use crate::ui;
 
@@ -37,19 +39,22 @@ enum Target {
     NewFolder,
 }
 
-/// The five hints spec/03-ui.md asks for, most useful first. Esc is implied.
+/// How many of the last documents lie on the screen as pages.
+const CARD_LIMIT: usize = 3;
+/// Three pages and their gaps fill the 720 px column.
+const CARD_WIDTH: i32 = 222;
+const CARD_GAP: i32 = 24;
+const PAPER_HEIGHT: i32 = 176;
+
+/// What is special to this screen; Enter and the arrows need no words.
 const HINTS: [(&str, &str); 5] = [
-    ("Enter", "hint.open"),
+    ("Type", "hint.search"),
     ("F2", "hint.rename"),
     ("Shift+M", "hint.move_doc"),
     ("Del", "hint.delete"),
     ("Ctrl+T", "hint.trash"),
 ];
-const MOVE_HINTS: [(&str, &str); 3] = [
-    ("Enter", "hint.move_here"),
-    ("↑ ↓", "hint.choose"),
-    ("Esc", "hint.cancel"),
-];
+const MOVE_HINTS: [(&str, &str); 2] = [("Enter", "hint.move_here"), ("Esc", "hint.cancel")];
 const RENAME_HINTS: [(&str, &str); 2] = [("Enter", "hint.save"), ("Esc", "hint.cancel")];
 const FOLDER_HINTS: [(&str, &str); 2] = [("Enter", "hint.create"), ("Esc", "hint.cancel")];
 
@@ -68,12 +73,14 @@ pub struct FilesPage {
     query: RefCell<String>,
     move_source: RefCell<Option<PathBuf>>,
     move_dirs: RefCell<Vec<PathBuf>>,
-    /// The rename entry is drawn once even when a recent row and a folder row
-    /// name the same document.
-    rename_row: Cell<bool>,
-    /// How many list rows the Recent group occupies (header included). The
-    /// folder tree starts after them.
-    recent_rows: Cell<usize>,
+    /// The recent pages: one list row that holds them side by side. That row's
+    /// target follows the chosen page, so every action finds its document the
+    /// same way as on any other row.
+    cards: RefCell<Vec<(PathBuf, gtk::Box)>>,
+    card: Cell<usize>,
+    /// Whether the cursor is on the pages. A document can be a page and a row
+    /// at once; the cursor and the rename field stay where the writer is.
+    on_cards: Cell<bool>,
     /// False until this page first appears. The first appearance starts on
     /// the newest recent document, so Ctrl+O then Enter reopens it.
     shown: Cell<bool>,
@@ -112,8 +119,9 @@ impl FilesPage {
             query: RefCell::new(String::new()),
             move_source: RefCell::new(None),
             move_dirs: RefCell::new(Vec::new()),
-            rename_row: Cell::new(false),
-            recent_rows: Cell::new(0),
+            cards: RefCell::new(Vec::new()),
+            card: Cell::new(0),
+            on_cards: Cell::new(true),
             shown: Cell::new(false),
             status_generation: Cell::new(0),
             store,
@@ -134,11 +142,21 @@ impl FilesPage {
             }
         });
 
+        let weak = Rc::downgrade(self);
+        self.list.connect_row_selected(move |_, row| {
+            if let (Some(page), Some(row)) = (weak.upgrade(), row) {
+                page.on_cards
+                    .set(row.index() == 0 && !page.cards.borrow().is_empty());
+                page.mark_card();
+            }
+        });
+
         // Refresh whenever the screen is shown, so changes made elsewhere are
         // visible without a separate notification path.
         let weak = Rc::downgrade(self);
         self.widget.connect_map(move |_| {
             if let Some(page) = weak.upgrade() {
+                page.card.set(0);
                 page.refresh();
                 if !page.shown.replace(true)
                     && page.query.borrow().is_empty()
@@ -221,10 +239,12 @@ impl FilesPage {
 
         match keyval {
             gdk::Key::Escape => {
-                if self.query.borrow().is_empty() {
-                    self.show_editor();
-                } else {
+                // One step back, the one the top of the screen names: out of
+                // the search, out of the folder, then to the text.
+                if !self.query.borrow().is_empty() {
                     self.clear_query();
+                } else if !self.go_up() {
+                    self.show_editor();
                 }
                 glib::Propagation::Stop
             }
@@ -254,7 +274,15 @@ impl FilesPage {
                 self.move_selection(1);
                 glib::Propagation::Stop
             }
+            gdk::Key::Left | gdk::Key::Right => {
+                if self.on_cards.get() {
+                    let delta = if keyval == gdk::Key::Left { -1 } else { 1 };
+                    self.select_card(self.card.get() as i32 + delta);
+                }
+                glib::Propagation::Stop
+            }
             gdk::Key::Home => {
+                self.card.set(0);
                 self.select_first();
                 glib::Propagation::Stop
             }
@@ -365,27 +393,40 @@ impl FilesPage {
         }
     }
 
+    /// Choose one of the recent pages; past either end nothing moves.
+    fn select_card(&self, index: i32) {
+        let target = {
+            let cards = self.cards.borrow();
+            let Some((rel, _)) = usize::try_from(index)
+                .ok()
+                .and_then(|index| cards.get(index))
+            else {
+                return;
+            };
+            Some(Target::Document(rel.clone()))
+        };
+        self.card.set(index as usize);
+        if let Some(row) = self.rows.borrow_mut().first_mut() {
+            *row = target;
+        }
+        self.mark_card();
+    }
+
+    /// Draw the ring around the chosen page while the cursor is on the pages.
+    fn mark_card(&self) {
+        for (index, (_, card)) in self.cards.borrow().iter().enumerate() {
+            if self.on_cards.get() && index == self.card.get() {
+                card.add_css_class("chosen");
+            } else {
+                card.remove_css_class("chosen");
+            }
+        }
+    }
+
     fn select_first(&self) {
         let first = self.rows.borrow().iter().position(Option::is_some);
         if let Some(index) = first {
             self.select_index(index as i32);
-        }
-    }
-
-    /// After opening a folder, land on its first row, not on the Recent group
-    /// above it. An empty folder leaves nothing selected; the message says why.
-    fn select_first_entry(&self) {
-        let start = self.recent_rows.get();
-        let first = self
-            .rows
-            .borrow()
-            .iter()
-            .skip(start)
-            .position(Option::is_some)
-            .map(|index| index + start);
-        match first {
-            Some(index) => self.select_index(index as i32),
-            None => self.list.unselect_all(),
         }
     }
 
@@ -421,13 +462,29 @@ impl FilesPage {
     }
 
     fn select_rel(&self, rel: &Path) {
-        let index = self
+        if let Some(index) = self.index_of(rel) {
+            self.select_index(index as i32);
+        }
+    }
+
+    /// The row that shows `rel`. When it is a page and a row, the one on the
+    /// side where the cursor already is.
+    fn index_of(&self, rel: &Path) -> Option<usize> {
+        let card = self.cards.borrow().iter().position(|(path, _)| path == rel);
+        let pages = usize::from(!self.cards.borrow().is_empty());
+        let row = self
             .rows
             .borrow()
             .iter()
-            .position(|target| target_path(target) == Some(rel));
-        if let Some(index) = index {
-            self.select_index(index as i32);
+            .skip(pages)
+            .position(|target| target_path(target) == Some(rel))
+            .map(|index| index + pages);
+        match (card, row) {
+            (Some(card), row) if self.on_cards.get() || row.is_none() => {
+                self.select_card(card as i32);
+                Some(0)
+            }
+            (_, row) => row,
         }
     }
 
@@ -460,9 +517,8 @@ impl FilesPage {
         match self.store.list(&dir) {
             Ok(entries) => {
                 self.entries.replace(entries);
-                self.screen.set_title(tr("files.title"));
-                self.sync_hints();
                 self.update_status();
+                self.sync_hints();
                 self.rebuild(keep);
             }
             Err(error) => {
@@ -471,28 +527,49 @@ impl FilesPage {
         }
     }
 
-    fn update_status(&self) {
+    /// The title says where the writer is and what is asked: "Your writing", the
+    /// open folder, the search, or where a file goes. The way back names the
+    /// step Esc takes.
+    fn sync_title(&self) {
+        let dir = self.current_dir.borrow();
+        let name = |dir: &Path| {
+            dir.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| tr("files.title").to_owned())
+        };
         let query = self.query.borrow().trim().to_string();
-        let source = self.move_source.borrow().clone();
-        if let Some(source) = source {
+        let task = if let Some(source) = self.move_source.borrow().as_deref() {
             let name = source
                 .file_name()
                 .map(|name| display_name(&name.to_string_lossy()))
                 .unwrap_or_default();
-            if self.mode.get() == EntryMode::NewFolder {
-                self.screen
-                    .set_status(&trf("files.new_folder_for", &[("name", &name)]));
+            let key = if self.mode.get() == EntryMode::NewFolder {
+                "files.new_folder_for"
             } else {
-                self.screen
-                    .set_status(&trf("files.move_to", &[("name", &name)]));
-            }
+                "files.move_to"
+            };
+            Some(trf(key, &[("name", &name)]))
         } else if !query.is_empty() {
-            self.screen
-                .set_status(&trf("files.search", &[("query", &query)]));
+            Some(trf("files.search", &[("query", &query)]))
         } else {
-            self.screen
-                .set_status(&display_path(&self.current_dir.borrow()));
+            None
+        };
+        if let Some(task) = task {
+            self.screen.set_title(&task);
+            self.screen.set_back(Some(&name(&dir)));
+            return;
         }
+        self.screen.set_title(&name(&dir));
+        match dir.parent() {
+            Some(parent) => self.screen.set_back(Some(&name(parent))),
+            None => self.screen.set_back(None),
+        }
+    }
+
+    /// Say the title again and take a passing message away.
+    fn update_status(&self) {
+        self.sync_title();
+        self.screen.set_status("");
     }
 
     fn sync_hints(&self) {
@@ -508,12 +585,13 @@ impl FilesPage {
     /// Draw the list. In rename mode the selected row itself becomes a field,
     /// so the name is edited where the writer sees it.
     fn rebuild(self: &Rc<Self>, keep: Option<PathBuf>) {
+        let on_cards = self.on_cards.get();
         while let Some(child) = self.list.first_child() {
             self.list.remove(&child);
         }
         self.rows.borrow_mut().clear();
-        self.rename_row.set(false);
-        self.recent_rows.set(0);
+        self.cards.borrow_mut().clear();
+        self.on_cards.set(on_cards);
         *self.entry.borrow_mut() = None;
 
         let mode = self.mode.get();
@@ -593,12 +671,7 @@ impl FilesPage {
             keep.map(Path::to_path_buf)
         };
         if let Some(target) = target {
-            if let Some(index) = self
-                .rows
-                .borrow()
-                .iter()
-                .position(|row| target_path(row) == Some(target.as_path()))
-            {
+            if let Some(index) = self.index_of(&target) {
                 return Some(index);
             }
         }
@@ -606,24 +679,20 @@ impl FilesPage {
     }
 
     fn build_normal_rows(self: &Rc<Self>, entries: &[Entry]) {
-        let recent = self.store.recent_files();
-        if !recent.is_empty() {
-            self.push_header(tr("files.recent"));
-            for rel in &recent {
-                self.push_document(rel, true);
+        // A folder shows what is in it, and nothing else.
+        if self.current_dir.borrow().as_os_str().is_empty() {
+            let mut recent = self.store.recent_files();
+            recent.truncate(CARD_LIMIT);
+            if !recent.is_empty() {
+                self.push_cards(&recent);
+                self.push_header(tr("files.all"));
             }
-            // The folder tree starts here.
-            self.recent_rows.set(self.rows.borrow().len());
-        }
-        if !entries.is_empty() || !recent.is_empty() {
-            let header = folder_section_header(&self.current_dir.borrow());
-            self.push_header(&header);
         }
         for entry in entries {
             if entry.is_dir {
-                self.push_folder(&entry.rel, &entry.name);
+                self.push_folder(entry);
             } else {
-                self.push_document(&entry.rel, false);
+                self.push_document(&entry.rel, Some(entry.modified));
             }
         }
         if entries.is_empty() {
@@ -660,7 +729,7 @@ impl FilesPage {
             return;
         }
         for (rel, _) in hits {
-            self.push_document(&rel, true);
+            self.push_document(&rel, None);
         }
     }
 
@@ -681,6 +750,127 @@ impl FilesPage {
         label.set_ellipsize(pango::EllipsizeMode::End);
         row.set_child(Some(&label));
         self.push_row(row, Some(Target::NewFolder));
+    }
+
+    /// The last documents side by side, as the pages they are.
+    fn push_cards(self: &Rc<Self>, recent: &[PathBuf]) {
+        let strip = gtk::Box::new(gtk::Orientation::Horizontal, CARD_GAP);
+        strip.set_halign(gtk::Align::Start);
+        strip.set_margin_start(14);
+        strip.set_margin_bottom(6);
+        let mut cards = Vec::new();
+        let mut renaming = false;
+        for (index, rel) in recent.iter().enumerate() {
+            let card = self.make_card(index, rel, &mut renaming);
+            strip.append(&card);
+            cards.push((rel.clone(), card));
+        }
+        self.card.set(self.card.get().min(cards.len() - 1));
+        let chosen = cards[self.card.get()].0.clone();
+        *self.cards.borrow_mut() = cards;
+        let row = gtk::ListBoxRow::new();
+        row.set_can_focus(renaming);
+        row.add_css_class("quiet-row");
+        row.set_child(Some(&strip));
+        self.push_row(row, Some(Target::Document(chosen)));
+    }
+
+    /// One page: the document's first lines on paper, its name and its day
+    /// under it.
+    fn make_card(self: &Rc<Self>, index: usize, rel: &Path, renaming: &mut bool) -> gtk::Box {
+        let path = self.store.root().join(rel);
+        let preview = paper::read(&path);
+
+        let text = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        text.add_css_class("paper-text");
+        for (words, class) in [
+            (&preview.heading, "paper-heading"),
+            (&preview.body, "paper-body"),
+        ] {
+            if words.is_empty() {
+                continue;
+            }
+            let label = gtk::Label::new(Some(words));
+            label.set_xalign(0.0);
+            label.set_wrap(true);
+            label.set_wrap_mode(pango::WrapMode::WordChar);
+            label.add_css_class(class);
+            text.append(&label);
+        }
+        // The text goes on past the edge, like a page: the window cuts it and
+        // a short fade softens the cut.
+        let window = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::External)
+            .vscrollbar_policy(gtk::PolicyType::External)
+            .propagate_natural_width(false)
+            .propagate_natural_height(false)
+            .hexpand(true)
+            .vexpand(true)
+            .can_focus(false)
+            .can_target(false)
+            .child(&text)
+            .build();
+        let fade = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        fade.add_css_class("paper-fade");
+        fade.set_valign(gtk::Align::End);
+        fade.set_height_request(44);
+        fade.set_can_target(false);
+        let sheet = gtk::Overlay::new();
+        sheet.add_css_class("paper");
+        sheet.set_overflow(gtk::Overflow::Hidden);
+        sheet.set_size_request(CARD_WIDTH, PAPER_HEIGHT);
+        sheet.set_child(Some(&window));
+        sheet.add_overlay(&fade);
+
+        let card = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        card.add_css_class("card");
+        card.set_width_request(CARD_WIDTH);
+        card.set_hexpand(false);
+        card.append(&sheet);
+
+        let (name, conflict) = shown_name(rel);
+        if self.on_cards.get() && self.is_renaming(rel) {
+            *renaming = true;
+            let field = self.make_entry(&editable_name(rel), None);
+            field.set_width_chars(8);
+            field.set_margin_top(10);
+            card.append(&field);
+            *self.entry.borrow_mut() = Some(field);
+        } else {
+            let label = gtk::Label::new(Some(&name));
+            label.set_xalign(0.0);
+            label.set_max_width_chars(8);
+            label.set_ellipsize(pango::EllipsizeMode::End);
+            label.add_css_class("card-name");
+            label.set_margin_top(12);
+            card.append(&label);
+        }
+        let day = path
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .map(ui::format_day)
+            .unwrap_or_default();
+        let note = match rel.parent().map(folder_label) {
+            _ if conflict => tr("files.conflict").to_owned(),
+            Some(folder) if !folder.is_empty() => format!("{folder} · {day}"),
+            _ => day,
+        };
+        let note_label = gtk::Label::new(Some(&note));
+        note_label.set_xalign(0.0);
+        note_label.set_max_width_chars(8);
+        note_label.set_ellipsize(pango::EllipsizeMode::End);
+        note_label.add_css_class("card-note");
+        card.append(&note_label);
+
+        let weak = Rc::downgrade(self);
+        let click = gtk::GestureClick::new();
+        click.connect_pressed(move |_, _, _, _| {
+            if let Some(page) = weak.upgrade() {
+                page.select_card(index as i32);
+            }
+        });
+        card.add_controller(click);
+        card
     }
 
     fn push_header(self: &Rc<Self>, text: &str) {
@@ -704,20 +894,23 @@ impl FilesPage {
         self.push_row(row, None);
     }
 
-    fn push_document(self: &Rc<Self>, rel: &Path, show_path: bool) {
-        let (row, field) = self.make_document_row(rel, show_path);
+    /// A document's row: in a folder it ends with the day it was last changed,
+    /// in a search with the folder it is in.
+    fn push_document(self: &Rc<Self>, rel: &Path, modified: Option<SystemTime>) {
+        let (row, field) = self.make_document_row(rel, modified);
         if let Some(field) = field {
             *self.entry.borrow_mut() = Some(field);
         }
         self.push_row(row, Some(Target::Document(rel.to_path_buf())));
     }
 
-    fn push_folder(self: &Rc<Self>, rel: &Path, name: &str) {
-        let (row, field) = self.make_folder_row(rel, name);
+    fn push_folder(self: &Rc<Self>, entry: &Entry) {
+        let rel = &entry.rel;
+        let (row, field) = self.make_folder_row(rel, &entry.name);
         if let Some(field) = field {
             *self.entry.borrow_mut() = Some(field);
         }
-        self.push_row(row, Some(Target::Folder(rel.to_path_buf())));
+        self.push_row(row, Some(Target::Folder(rel.clone())));
     }
 
     fn push_row(self: &Rc<Self>, row: gtk::ListBoxRow, target: Option<Target>) {
@@ -734,72 +927,47 @@ impl FilesPage {
     }
 
     fn is_renaming(&self, rel: &Path) -> bool {
-        if self.rename_row.get() {
-            return false;
-        }
-        if self.mode.get() == EntryMode::Rename
-            && self.rename_target.borrow().as_deref() == Some(rel)
-        {
-            self.rename_row.set(true);
-            true
-        } else {
-            false
-        }
+        self.mode.get() == EntryMode::Rename && self.rename_target.borrow().as_deref() == Some(rel)
     }
 
     fn make_document_row(
         self: &Rc<Self>,
         rel: &Path,
-        show_path: bool,
+        modified: Option<SystemTime>,
     ) -> (gtk::ListBoxRow, Option<gtk::Entry>) {
-        let name = rel
-            .file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let copy = files_conflict::parse(&name);
-        let shown = copy
-            .as_ref()
-            .map(|copy| copy.base.clone())
-            .unwrap_or_else(|| display_name(&name));
+        let (shown, conflict) = shown_name(rel);
         let row = self.row_shell();
-        if self.is_renaming(rel) {
+        if !self.on_cards.get() && self.is_renaming(rel) {
             row.set_can_focus(true);
             let field = self.make_entry(&editable_name(rel), None);
             row.set_child(Some(&field));
             return (row, Some(field));
         }
 
-        let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        line.append(&icon(Icon::Document, 18));
         let label = gtk::Label::new(Some(&shown));
         label.set_xalign(0.0);
+        label.set_hexpand(true);
         label.set_ellipsize(pango::EllipsizeMode::End);
         label.add_css_class("file-name");
         line.append(&label);
-        let mut expanded = false;
-        if show_path {
-            if let Some(parent) = rel.parent() {
-                let path = folder_label(parent);
-                if !path.is_empty() {
-                    let note = gtk::Label::new(Some(&path));
-                    note.set_xalign(0.0);
-                    note.set_hexpand(true);
-                    note.set_ellipsize(pango::EllipsizeMode::End);
-                    note.add_css_class("row-note");
-                    line.append(&note);
-                    expanded = true;
-                }
-            }
-        }
-        if !expanded {
-            let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-            spacer.set_hexpand(true);
-            line.append(&spacer);
-        }
-        if copy.is_some() {
+        if conflict {
             let tag = gtk::Label::new(Some(tr("files.conflict")));
             tag.set_valign(gtk::Align::Center);
             tag.add_css_class("conflict-tag");
             line.append(&tag);
+        }
+        let note = match modified {
+            Some(modified) => ui::format_day(modified),
+            None => rel.parent().map(folder_label).unwrap_or_default(),
+        };
+        if !note.is_empty() {
+            let label = gtk::Label::new(Some(&note));
+            label.set_xalign(1.0);
+            label.set_ellipsize(pango::EllipsizeMode::End);
+            label.add_css_class("row-note");
+            line.append(&label);
         }
         row.set_child(Some(&line));
         (row, None)
@@ -817,7 +985,8 @@ impl FilesPage {
             row.set_child(Some(&field));
             return (row, Some(field));
         }
-        let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        line.append(&icon(Icon::Folder, 18));
         let label = gtk::Label::new(Some(name));
         label.set_xalign(0.0);
         label.set_ellipsize(pango::EllipsizeMode::End);
@@ -826,14 +995,15 @@ impl FilesPage {
         let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
         line.append(&spacer);
-        line.append(&ui::folder_mark());
+        line.append(&ui::row_arrow());
         row.set_child(Some(&line));
         (row, None)
     }
 
     fn make_destination_row(self: &Rc<Self>, dir: &Path) -> (gtk::ListBoxRow, Option<gtk::Entry>) {
         let row = self.row_shell();
-        let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        line.append(&icon(Icon::Folder, 18));
         let name = if dir.as_os_str().is_empty() {
             tr("files.writing").to_owned()
         } else {
@@ -905,7 +1075,6 @@ impl FilesPage {
                 } else {
                     *self.current_dir.borrow_mut() = rel;
                     self.refresh_first();
-                    self.select_first_entry();
                 }
             }
             Target::NewFolder => {
@@ -937,15 +1106,16 @@ impl FilesPage {
         self.show_editor();
     }
 
-    fn go_up(self: &Rc<Self>) {
+    /// Out of the open folder. False at the top, where there is no way up.
+    fn go_up(self: &Rc<Self>) -> bool {
         let child = self.current_dir.borrow().clone();
-        let parent = child.parent().map(Path::to_path_buf).unwrap_or_default();
-        if parent == *self.current_dir.borrow() {
-            return;
-        }
+        let Some(parent) = child.parent().map(Path::to_path_buf) else {
+            return false;
+        };
         *self.current_dir.borrow_mut() = parent;
         // The folder that was open stays selected in its parent.
         self.reload(Some(child));
+        true
     }
 
     fn new_file(self: &Rc<Self>) {
@@ -1565,19 +1735,17 @@ fn typed_character(keyval: gdk::Key, state: gdk::ModifierType) -> Option<char> {
     }
 }
 
-fn display_path(dir: &Path) -> String {
-    if dir.as_os_str().is_empty() {
-        tr("files.writing").to_owned()
-    } else {
-        format!("{} / {}", tr("files.writing"), dir.display())
-    }
-}
-
-fn folder_section_header(dir: &Path) -> String {
-    dir.file_name()
+/// What a document is called on screen, and whether it is a conflict copy: a
+/// copy goes by the name of its original.
+fn shown_name(rel: &Path) -> (String, bool) {
+    let name = rel
+        .file_name()
         .map(|name| name.to_string_lossy().into_owned())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| tr("files.all").to_owned())
+        .unwrap_or_default();
+    match files_conflict::parse(&name) {
+        Some(copy) => (copy.base, true),
+        None => (display_name(&name), false),
+    }
 }
 
 /// Reject empty names, path separators, and hidden names.
@@ -1632,7 +1800,7 @@ pub(crate) fn ensure_document_extension(
 #[cfg(test)]
 mod tests {
     use super::{
-        editable_name, ensure_document_extension, folder_section_header, fuzzy_score, moved_path,
+        editable_name, ensure_document_extension, fuzzy_score, moved_path, shown_name,
         typed_character,
     };
     use gtk::gdk;
@@ -1730,9 +1898,14 @@ mod tests {
     }
 
     #[test]
-    fn folder_section_header_uses_all_files_at_root_and_folder_name_inside() {
-        assert_eq!(folder_section_header(Path::new("")), "All files");
-        assert_eq!(folder_section_header(Path::new("Novel")), "Novel");
-        assert_eq!(folder_section_header(Path::new("Novel/Part 1")), "Part 1");
+    fn a_conflict_copy_goes_by_the_name_of_its_original() {
+        assert_eq!(
+            shown_name(Path::new("Novel/Chapter one.md")),
+            ("Chapter one".to_owned(), false)
+        );
+        assert_eq!(
+            shown_name(Path::new("Notes (conflict 2026-11-13 0912 from Studio).md")),
+            ("Notes".to_owned(), true)
+        );
     }
 }
