@@ -183,7 +183,7 @@ and more on [YouTube (@nostosapp)](https://www.youtube.com/@nostosapp).
 
 ## Status
 
-Carrel OS 0.2.10 is a preview release. The whole system is tested automatically
+Carrel OS 0.3.1 is a preview release. The whole system is tested automatically
 in QEMU: boot on UEFI, Secure Boot and BIOS, install to a blank disk, power
 cut, update with rollback, recovery menu, and the signed release images
 (standard and Mac). Those tests run in virtual computers. Few real laptops have

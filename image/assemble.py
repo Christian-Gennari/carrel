@@ -76,8 +76,8 @@ BASE_CMDLINE = (
     "systemd.getty_auto=no audit=0 "
     "ro rootfstype=erofs"
 )
-VERSION = os.environ.get("CARREL_VERSION", "0.3.0")
-UPDATE_VERSION = os.environ.get("CARREL_UPDATE_VERSION", "0.3.1")
+VERSION = os.environ.get("CARREL_VERSION", "0.3.1")
+UPDATE_VERSION = os.environ.get("CARREL_UPDATE_VERSION", "0.3.2")
 
 SYSTEMD_REPART = "/usr/bin/systemd-repart"
 VERITYSETUP = "/usr/sbin/veritysetup"
