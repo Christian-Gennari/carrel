@@ -1015,7 +1015,7 @@ def check_image(image: Path, update_dir: Path, out: Path) -> None:
                          failures)
     check_kernel_check(root_file("/usr/lib/carrel"), out, failures)
     own = root_file("/usr/lib/carrel/kernel").read_text().strip()
-    expect(own in {path.parent.name for path in wl_modules},
+    expect(own in {path.parent.parent.name for path in wl_modules},
            f"/usr/lib/carrel/kernel names {own}, which has no modules", failures)
     for old in ("6.12.116", "6.12.117"):
         depends = root_file(f"/usr/lib/modules/{old}+deb13-amd64/modules.dep")
