@@ -1,5 +1,8 @@
 # Signature of the verity root hash.
 [Transfer]
+# Never the running version, also when the other slot holds a newer one (the
+# writer went back to this version from the boot menu).
+ProtectVersion=%A
 
 [Source]
 Type=regular-file

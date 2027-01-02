@@ -1,6 +1,9 @@
 # dm-verity hash tree for the root filesystem.  It must be installed with the
 # root it belongs to; the boot entry/GRUB roothash is what authenticates the pair.
 [Transfer]
+# Never the running version, also when the other slot holds a newer one (the
+# writer went back to this version from the boot menu).
+ProtectVersion=%A
 
 [Source]
 Type=regular-file

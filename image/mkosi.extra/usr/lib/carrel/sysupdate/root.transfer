@@ -1,8 +1,11 @@
 # Root filesystem.  Both slots are labelled carrel-root-<version>; the version
-# is what systemd-sysupdate compares, and it always writes the older (inactive)
-# one.  The partition UUIDs never change, so the boot entry/GRUB command line can keep
+# is what systemd-sysupdate compares, and it writes the older one that is not
+# protected: the slot that is not running.  The partition UUIDs never change, so the boot entry/GRUB command line can keep
 # naming the same verity devices.
 [Transfer]
+# Never the running version, also when the other slot holds a newer one (the
+# writer went back to this version from the boot menu).
+ProtectVersion=%A
 
 [Source]
 Type=regular-file

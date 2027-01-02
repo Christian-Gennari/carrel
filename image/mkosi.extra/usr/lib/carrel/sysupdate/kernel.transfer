@@ -12,6 +12,8 @@
 # therefore follows a kernel change; the entry and GRUB menu name the same
 # path.
 [Transfer]
+# Never the running kernel.
+ProtectVersion=%v
 
 [Source]
 Type=tar

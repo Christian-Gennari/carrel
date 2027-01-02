@@ -169,13 +169,14 @@ def read_gpt(image: Path) -> list[dict]:
         entry_lba, count, entry_size = struct.unpack_from("<QII", header, 72)
         f.seek(entry_lba * 512)
         entries = []
-        for _ in range(count):
+        for number in range(1, count + 1):
             entry = f.read(entry_size)
             if len(entry) < 128 or entry[:16] == b"\0" * 16:
                 continue
             first, last = struct.unpack_from("<QQ", entry, 32)
             entries.append(
                 {
+                    "number": number,
                     "type": str(uuid.UUID(bytes_le=entry[:16])),
                     "uuid": str(uuid.UUID(bytes_le=entry[16:32])),
                     "first": first,
@@ -2474,6 +2475,35 @@ def root_version(disk: Path, slot: str, out: Path) -> str:
     return match.group(1) if match else ""
 
 
+def slot_digest(disk: Path, slot: str) -> str:
+    """One checksum over the root, verity and signature partitions of a slot."""
+    uuids = {"a": (ROOT_A_UUID, HASH_A_UUID, SIG_A_UUID),
+             "b": (ROOT_B_UUID, HASH_B_UUID, SIG_B_UUID)}[slot]
+    parts, digest = read_gpt(disk), hashlib.sha256()
+    with disk.open("rb") as image:
+        for uuid in uuids:
+            part = part_by_uuid(parts, uuid)
+            image.seek(part["first"] * 512)
+            left = part["size"]
+            while left:
+                block = image.read(min(left, 4 * 1024**2))
+                digest.update(block)
+                left -= len(block)
+    return digest.hexdigest()
+
+
+def label_slot(disk: Path, slot: str, version: str) -> None:
+    """Give a slot's three partitions another version, as the updater sees it."""
+    parts = read_gpt(disk)
+    for uuid, name in (
+        ({"a": ROOT_A_UUID, "b": ROOT_B_UUID}[slot], "carrel-root"),
+        ({"a": HASH_A_UUID, "b": HASH_B_UUID}[slot], "carrel-verity"),
+        ({"a": SIG_A_UUID, "b": SIG_B_UUID}[slot], "carrel-verity-sig"),
+    ):
+        number = part_by_uuid(parts, uuid)["number"]
+        run("sfdisk", "--quiet", "--part-label", disk, number, f"{name}-{version}")
+
+
 def scenario_online_update(disk: Path, release_dir: Path, out: Path,
                            timeout: float, expect_version: str = "0.3.2") -> None:
     if not (release_dir / "SHA256SUMS.gpg").is_file():
@@ -2501,6 +2531,18 @@ def scenario_online_update(disk: Path, release_dir: Path, out: Path,
                 qemu.screenshot(out / "screenshot-online-bad-signature.png")
                 qemu.powerdown()
 
+            # The writer went back to slot A, and slot B holds a newer version
+            # and a newer kernel: the update must still replace slot B, never
+            # the version and the kernel that run.
+            running = root_version(disk, "a", out)
+            kernel = re.search(r"(?m)^KERNEL_VERSION=[\"']?([^\"'\s]+)",
+                               (REPO / "image/kernel.env").read_text()).group(1)
+            label_slot(disk, "b", running + ".5")
+            esp = part_typed(read_gpt(disk), ESP_GUID)
+            with mounted(disk, esp, "vfat", writable=True, root=out / "test") as boot:
+                (boot / "carrel" / "6.12.500+deb13-amd64").mkdir(exist_ok=True)
+            before = slot_digest(disk, "a")
+
             # Good signature: stage, ApplyUpdate through D-Bus, reboot into B.
             prepare_online_update(disk, f"http://10.0.2.2:{good_port}/", out)
             with Qemu("online-good", out, "uefi",
@@ -2514,6 +2556,11 @@ def scenario_online_update(disk: Path, release_dir: Path, out: Path,
                 qemu.screenshot(out / "screenshot-online-update.png")
                 qemu.powerdown()
 
+    if slot_digest(disk, "a") != before:
+        raise BootError("the update wrote over the running slot A")
+    with mounted(disk, esp, "vfat", root=out / "test") as boot:
+        if not (boot / "carrel" / kernel / "vmlinuz").is_file():
+            raise BootError(f"the update removed the running kernel {kernel}")
     version = root_version(disk, "b", out)
     if version != expect_version:
         raise BootError(f"online update booted slot B but its version is {version!r}")
@@ -2736,16 +2783,25 @@ def scenario_field(archive: Path, release_dir: Path, next_dir: Path, out: Path,
         disk = flash_release(archive, out)
         seed_field_writer(disk, out)
         if old < (0, 2, 2):
-            text = field_boot(
-                name, disk, release_dir, out, mode, timeout,
-                (r"CARREL-KERNEL: .* going back to slot a[\s\S]*" if grub
-                 else r"Linux version[\s\S]*")
-                + r"CARREL-BOOT: slot a marked good")
-            if "slot b marked good" in text:
-                raise BootError(f"[{name}] slot b was kept without its kernel")
-            if root_version(disk, "a", out) != version:
-                raise BootError(f"[{name}] slot a does not have {version}")
-            check_field_writer(name, disk, out)
+            before = slot_digest(disk, "a")
+            # GRUB: a second update, from the old version again, must not write
+            # over it.  (systemd-boot cannot start the new root at all, so
+            # nothing of it can prepare the next update there.)
+            for directory in (release_dir, next_dir) if grub else (release_dir,):
+                text = field_boot(
+                    name, disk, directory, out, mode, timeout,
+                    (r"CARREL-KERNEL: .* going back to slot a[\s\S]*" if grub
+                     else r"Linux version[\s\S]*")
+                    + r"CARREL-BOOT: slot a marked good")
+                if "slot b marked good" in text:
+                    raise BootError(f"[{name}] slot b was kept without its kernel")
+                if root_version(disk, "a", out) != version:
+                    raise BootError(f"[{name}] slot a does not have {version}")
+                if slot_digest(disk, "a") != before:
+                    raise BootError(f"[{name}] the update wrote over slot a")
+                if grub and "the next update replaces slot b" not in text:
+                    raise BootError(f"[{name}] slot b was not given up")
+                check_field_writer(name, disk, out)
             print(f"{name}: keeps {version}", flush=True)
             continue
         for step, (directory, slot) in enumerate(((release_dir, "b"), (next_dir, "a"))):
