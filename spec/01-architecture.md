@@ -50,7 +50,8 @@
 - `HandleLidSwitch=suspend`. `carreld` holds logind delay inhibitors for sleep
   and shutdown. `carrel-shell` flushes the journal and file on
   `PrepareForSleep(true)` and `PrepareForShutdown(true)`; `carreld` waits 1 s
-  for that before it reads the writing folder. `InhibitDelayMaxSec=20`.
+  for that before it reads the writing folder, and up to 4 s more while a
+  journal still holds words that are not in the file. `InhibitDelayMaxSec=20`.
 
 ## carrel-shell (Rust + GTK4 + GtkSourceView 5)
 
