@@ -2753,7 +2753,8 @@ def scenario_field(archive: Path, release_dir: Path, next_dir: Path, out: Path,
                 len("carrel-kernel-"):-len(".tar")]
             text = field_boot(f"{name}-{step}", disk, directory, out, mode, timeout,
                               rf"CARREL-BOOT: slot {slot} marked good")
-            repairs = text.count("CARREL-KERNEL: the menu now starts")
+            # Each line is there twice: from the script and from the journal.
+            repairs = len(re.findall(r"(?m)^CARREL-KERNEL: the menu now starts", text))
             if repairs != (1 if grub and step == 0 and old <= (0, 2, 10) else 0):
                 raise BootError(f"[{name}] kernel-check repaired {repairs} times")
             if grub and f"BOOT_IMAGE=/carrel/{kernel}/vmlinuz" not in text:
