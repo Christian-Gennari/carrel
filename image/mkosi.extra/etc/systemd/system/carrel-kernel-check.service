@@ -1,0 +1,16 @@
+[Unit]
+Description=Check that the Carrel root runs with its own kernel
+Documentation=file:///usr/share/doc/carrel
+DefaultDependencies=no
+# Not Requires: boot.mount is nofail, and the check itself needs no /boot.
+Wants=boot.mount
+After=boot.mount
+Before=carrel-data-init.service sysinit.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/carrel/kernel-check
+
+[Install]
+WantedBy=sysinit.target

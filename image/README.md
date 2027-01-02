@@ -33,7 +33,7 @@ systemd-repart creates the table from `mkosi.repart/`:
 | data | ≥ 2 GiB | ext4 | grows to fill the disk |
 
 The two root slots are labelled `carrel-root-<version>`
-(`carrel-root-0.3.0` and `carrel-root-0` in a fresh image). The version in the
+(`carrel-root-0.3.1` and `carrel-root-0` in a fresh image). The version in the
 label is what systemd-sysupdate compares; both slots deliberately share the
 same label prefix so sysupdate can pick the older one. The data and hash
 partition UUIDs are fixed (`1111…`/`2222…` for roots, `5555…`/`6666…` for
@@ -225,7 +225,7 @@ Private keys never enter git:
   slots, writes `SHA256SUMS` and signs it as `SHA256SUMS.gpg` with the update
   key. It also builds the file users flash (next section). `make
   release-test` builds a fixture one version higher (`out/release-test/`,
-  `TEST_RELEASE_VERSION`, default 0.3.1) that only the online-update boot test
+  `TEST_RELEASE_VERSION`, default 0.3.2) that only the online-update boot test
   serves; it is never published.
 
 The daemon checks and downloads updates only inside a sync session's radio
@@ -254,17 +254,16 @@ yet").
 
 ## Kernel and updates
 
-Devices on 0.1.0 and 0.2.0 carry `6.12.116+deb13-amd64` on their ESP, and
-their `apply-update` copies only the root, verity hash, signature and boot
-entry: a payload whose entry names a different kernel directory is invisible
-to systemd-boot on those devices. 0.2.2 is therefore built with that exact
-kernel. `mkosi.prepare` installs
-`linux-image-6.12.116+deb13-amd64` 6.12.116-1 from snapshot.debian.org with a
-pinned URL and SHA-256, because Debian's mirror keeps only the newest 6.12.x.
-`image/previous-release-kernel` records the kernel of the releases still in
-the field; `image/release.py` refuses a payload with a different kernel
-unless `--allow-kernel-change` is passed, and that flag may only be used once
-every release still in the field has the kernel transfer (0.2.2 and later).
+`image/kernel.env` is the single pinned kernel manifest sourced by both
+`image/mkosi.prepare` (final kernel + build-overlay headers) and
+`image/mkosi.build.chroot`. Debian's mirror keeps only the newest 6.12.x, so
+the packages come from snapshot.debian.org with pinned SHA-256 sums.
+
+`image/previous-release-kernel` records the kernel of the newest release.
+`image/release.py` refuses a payload with a different kernel unless
+`--allow-kernel-change` is passed (`make release
+RELEASE_FLAGS=--allow-kernel-change`). Pass it after the field tests below
+passed with the new kernel.
 
 From 0.2.2 on, every release also ships `carrel-kernel-<kernel>.tar`, an
 archive containing `vmlinuz`, `kernel-modules.initrd` and `initrd`. It is
@@ -282,24 +281,31 @@ entry's initrd is missing. An entry with a newer kernel names
 `release.py` refuses `6.12.117+deb13-amd64` for a real release: 0.2.1 has that
 kernel without its initrd. The `field` scenario tests this with the published
 0.1.0 image.
-0.2.1 shipped 6.12.117 without the kernel transfer, so it cannot boot a 0.2.2
-payload and stays on 0.2.1 safely.
 
 The GRUB menu (BIOS computers and Macs) is on the ESP and no update replaces
 it. It reads the kernel directory of each slot from `grubenv`
 (`carrel_a_kernel`, `carrel_b_kernel`), and `apply-update` writes there the
 kernel that its payload names. Up to 0.2.10 the menu named one fixed directory
-for both slots. After the first healthy start of a newer release,
-`/usr/lib/carrel/grub-kernels` rewrites such a menu once, to exactly the text a
-new image has. **So the first release with `grub-kernels` must keep the kernel
-in `image/previous-release-kernel`.** Releases after it can change the kernel.
-A BIOS computer or Mac that skips that release boots the old kernel with the new
-root, fails three times and goes back to its old version; it needs a new
-installation from USB.
+for both slots. After a healthy start, `/usr/lib/carrel/grub-kernels` rewrites
+such a menu once, to exactly the text a new image has. 0.3.0 did that with the
+old kernel.
 
-`image/kernel.env` is the single pinned kernel manifest sourced by both
-`image/mkosi.prepare` (final kernel + build-overlay headers) and
-`image/mkosi.build.chroot`.
+A computer that skips 0.3.0 starts the new root with the old kernel, which has
+no graphics, Wi-Fi or input modules there. `/usr/lib/carrel/kernel-check` runs
+before anything else uses the root and compares the running kernel with
+`/usr/lib/carrel/kernel`:
+
+- The ESP has the kernel of this root (an update from 0.2.2 or later): it
+  rewrites the menu, names that kernel for this slot and restarts once.
+- It does not (an update from 0.1.0 to 0.2.1, which install no kernels), or the
+  repair did not help: it makes the other slot the default and restarts. The
+  old version keeps working. On UEFI, systemd-boot does not show an entry
+  without its kernel, with the same result. Such a computer needs a new
+  installation from USB.
+
+`boot-complete` never marks a root good that runs with another kernel. For
+this, the root carries the FAT modules of 6.12.116 and 6.12.117 (`OLD_KERNELS`
+in `kernel.env`): without them the old kernel cannot mount `/boot`.
 
 ## Security updates
 
@@ -322,7 +328,8 @@ with the next Carrel release.
 - **Field test.** `tests/boot/run.py --scenario field --field-image
   carrel-<older version>.img.xz` installs an older published release and updates
   it twice: to `out/release/`, then to `out/release-test/`, which has another
-  kernel version. Run it for the standard image and the Mac image.
+  kernel directory. Run it for the newest release and for 0.2.10 (standard and
+  Mac image), for 0.2.2, and for 0.1.0 and 0.2.1, which must keep their version.
 - **Record.** After the release, put its kernel in
   `image/previous-release-kernel`.
 
@@ -561,10 +568,10 @@ Boot, BIOS) with QMP:
   again and assert the text reached `/data/writing`;
 - stage the offline update, apply it with sysupdate, make the new slot fail
   three times and assert the previous slot boots, on UEFI **and** BIOS;
-- serve `out/release-test/` (payloads at 0.3.0) over HTTP inside QEMU, reject a bad manifest
+- serve `out/release-test/` (payloads at 0.3.2) over HTTP inside QEMU, reject a bad manifest
   signature, then stage the good release through the daemon, call
-  `ApplyUpdate` over D-Bus, reboot into 0.3.0 and assert the new slot label;
-  `--expect-version` (default 0.3.0) is the version that update must boot
+  `ApplyUpdate` over D-Bus, reboot into 0.3.2 and assert the new slot label;
+  `--expect-version` (default 0.3.2) is the version that update must boot
 - `secureboot`: boot the image, install it to a blank internal disk and boot the
   installed disk with OVMF's Microsoft keys enrolled and Secure Boot enforcing;
   assert the installer made Carrel the first UEFI boot entry;

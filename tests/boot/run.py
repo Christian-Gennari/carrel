@@ -59,6 +59,7 @@ import contextlib
 import hashlib
 import http.server
 import json
+import os
 import re
 import shutil
 import socket
@@ -715,6 +716,67 @@ def check_grub_migration(script: Path, current: str, out: Path,
     expect("/other" in menu.read_text(), "grub-kernels changed an unknown menu", failures)
 
 
+def check_kernel_check(scripts: Path, out: Path, failures: list[str]) -> None:
+    """kernel-check repairs the menu once, or goes back to the other slot."""
+    old = (REPO / "tests/boot/fixtures/grub-0.2.10.cfg").read_text()
+    old_kernel = re.search(r"linux /carrel/([^/]+)/vmlinuz", old).group(1)
+    boot = out / "test" / "kernel-check"
+    own = out / "test" / "kernel-check.own"
+    cmdline = out / "test" / "kernel-check.cmdline"
+    menu, env = boot / "grub/grub.cfg", boot / "grub/grubenv"
+
+    def prepare(*kernels: str) -> None:
+        shutil.rmtree(boot, ignore_errors=True)
+        (boot / "grub").mkdir(parents=True)
+        (boot / "loader/entries").mkdir(parents=True)
+        for kernel in kernels:
+            (boot / "carrel" / kernel).mkdir(parents=True)
+            for name in ("vmlinuz", "initrd", "kernel-modules.initrd"):
+                (boot / "carrel" / kernel / name).write_text("x")
+        menu.write_text(old)
+        run("grub-editenv", env, "create")
+        run("grub-editenv", env, "set", "carrel_default=b", "carrel_tries=2")
+        for name in ("carrel-a.conf", "carrel-b-9+3.conf"):
+            (boot / "loader/entries" / name).write_text("x")
+        own.write_text("9.9.9\n")
+        cmdline.write_text("roothash=x carrel.slot=b\n")
+
+    def start(running: str) -> None:
+        subprocess.run(
+            ["sh", str(scripts / "kernel-check")], check=False,
+            stderr=subprocess.DEVNULL,
+            env=dict(os.environ, CARREL_BOOT=str(boot), CARREL_KERNEL_FILE=str(own),
+                     CARREL_RUNNING_KERNEL=running, CARREL_CMDLINE=str(cmdline),
+                     CARREL_LIB=str(scripts)))
+
+    prepare(old_kernel, "9.9.9")
+    before = env.read_bytes()
+    start("9.9.9")
+    expect(env.read_bytes() == before and menu.read_text() == old,
+           "kernel-check changed a healthy start", failures)
+    start(old_kernel)
+    expect(grubenv_get(env, "carrel_b_kernel") == "9.9.9"
+           and grubenv_get(env, "carrel_default") == "b"
+           and grubenv_get(env, "carrel_tries") == "2"
+           and "${carrel_b_kernel}" in menu.read_text(),
+           "kernel-check did not give slot b its kernel", failures)
+    start(old_kernel)  # the repair did not help: no loop
+    expect(grubenv_get(env, "carrel_default") == "a"
+           and grubenv_get(env, "carrel_tries") == "good",
+           "kernel-check did not go back after a failed repair", failures)
+
+    for kernels in ((old_kernel,), (old_kernel, "9.9.9")):
+        prepare(*kernels)
+        if len(kernels) == 2:  # an incomplete kernel counts as none
+            (boot / "carrel/9.9.9/initrd").unlink()
+        start(old_kernel)
+        expect(grubenv_get(env, "carrel_default") == "a"
+               and grubenv_get(env, "carrel_tries") == "good"
+               and menu.read_text() == old
+               and not (boot / "loader/entries/carrel-b-9+3.conf").exists(),
+               "kernel-check did not go back to the old version", failures)
+
+
 def check_image(image: Path, update_dir: Path, out: Path) -> None:
     parts = read_gpt(image)
     failures: list[str] = []
@@ -948,8 +1010,17 @@ def check_image(image: Path, update_dir: Path, out: Path) -> None:
            "carreld does not call systemd-timedated", failures)
     expect(root_file("/usr/lib/systemd/systemd-timedated").exists(),
            "systemd-timedated is missing", failures)
+    wl_modules = list(root_file("/usr/lib/modules").glob("*/updates/wl.ko"))
     check_grub_migration(root_file("/usr/lib/carrel/grub-kernels"), boot_grub, out,
                          failures)
+    check_kernel_check(root_file("/usr/lib/carrel"), out, failures)
+    own = root_file("/usr/lib/carrel/kernel").read_text().strip()
+    expect(own in {path.parent.name for path in wl_modules},
+           f"/usr/lib/carrel/kernel names {own}, which has no modules", failures)
+    for old in ("6.12.116", "6.12.117"):
+        depends = root_file(f"/usr/lib/modules/{old}+deb13-amd64/modules.dep")
+        expect(depends.is_file() and "fs/fat/vfat.ko" in depends.read_text(),
+               f"no FAT module for the fixed GRUB menu's kernel {old}", failures)
     installer = root_file("/usr/lib/carrel/installer").read_text()
     expect("Start Carrel" in installer and "Install Carrel" in installer,
            "installer menu does not offer Start Carrel / Install Carrel", failures)
@@ -961,7 +1032,6 @@ def check_image(image: Path, update_dir: Path, out: Path) -> None:
            "installer still mentions USB stick or Try Carrel", failures)
     update_url = root_file("/usr/lib/carrel/update-url").read_text().strip()
     expect(update_url.startswith("http"), f"update URL is not a URL: {update_url!r}", failures)
-    wl_modules = list(root_file("/usr/lib/modules").glob("*/updates/wl.ko"))
     expect(len(wl_modules) == 1, f"expected one wl.ko, found {wl_modules}", failures)
     for path in (
         "/usr/share/doc/broadcom-sta/copyright",
@@ -1088,10 +1158,10 @@ def check_image(image: Path, update_dir: Path, out: Path) -> None:
         expect(result.returncode == 0, "root-b is not a valid erofs image", failures)
 
     for name in (
-        "payload/carrel-root-0.3.1.raw",
-        "payload/carrel-verity-0.3.1.raw",
-        "payload/carrel-verity-sig-0.3.1.sig",
-        "payload/carrel-b-0.3.1.conf",
+        "payload/carrel-root-0.3.2.raw",
+        "payload/carrel-verity-0.3.2.raw",
+        "payload/carrel-verity-sig-0.3.2.sig",
+        "payload/carrel-b-0.3.2.conf",
         "README",
     ):
         expect((update_dir / name).exists(), f"missing update fixture {name}", failures)
@@ -2404,7 +2474,7 @@ def root_version(disk: Path, slot: str, out: Path) -> str:
 
 
 def scenario_online_update(disk: Path, release_dir: Path, out: Path,
-                           timeout: float, expect_version: str = "0.3.1") -> None:
+                           timeout: float, expect_version: str = "0.3.2") -> None:
     if not (release_dir / "SHA256SUMS.gpg").is_file():
         raise BootError(f"no signed release in {release_dir}; run make release")
 
@@ -2599,40 +2669,101 @@ def scenario_release_mac(archive: Path, out: Path, timeout: float) -> None:
     print("release-mac: PASS (flashed image, Start Carrel)", flush=True)
 
 
+def field_boot(name: str, disk: Path, directory: Path, out: Path, mode: str,
+               timeout: float, last: str) -> str:
+    """Update ``disk`` online from ``directory`` and return the serial log.
+
+    ``last`` is the line that the boot after the update must write.
+    """
+    with serve_directory(directory) as port:
+        prepare_online_update(disk, f"http://10.0.2.2:{port}/", out)
+        with Qemu(name, out, mode, [{"path": disk, "format": "raw"}],
+                  network=True) as qemu:
+            qemu.wait(r"CARREL-TEST-UPDATE: applying", timeout)
+            qemu.wait(r"CARREL-UPDATE: update to slot [ab] applied", timeout)
+            qemu.wait(last, timeout)
+            time.sleep(5)
+            # The editor: a root without its graphics modules stays dark.
+            qemu.screenshot(out / f"screenshot-{name}.png")
+            text = qemu.text()
+            qemu.powerdown()
+    return text
+
+
+FIELD_SETTINGS = {"first_run_complete": True, "font_size": 24, "daily_goal": 750}
+FIELD_TEXT = "# The lake\n\nA page from before the update.\n"
+
+
+def seed_field_writer(disk: Path, out: Path) -> None:
+    data = part_named(read_gpt(disk), "carrel-data")
+    with mounted(disk, data, "ext4", writable=True, root=out / "test") as root:
+        carrel = root / "writing" / ".carrel"
+        carrel.mkdir(parents=True, exist_ok=True)
+        (carrel / "settings.json").write_text(json.dumps(FIELD_SETTINGS))
+        (root / "writing" / "lake.md").write_text(FIELD_TEXT)
+        run("chown", "-R", "1000:1000", root / "writing")
+
+
+def check_field_writer(name: str, disk: Path, out: Path) -> None:
+    data = part_named(read_gpt(disk), "carrel-data")
+    with mounted(disk, data, "ext4", root=out / "test") as root:
+        settings = json.loads((root / "writing/.carrel/settings.json").read_text())
+        text = (root / "writing/lake.md").read_text()
+    for key, value in FIELD_SETTINGS.items():
+        if settings.get(key) != value:
+            raise BootError(f"[{name}] the update changed {key}: {settings.get(key)}")
+    if text != FIELD_TEXT:
+        raise BootError(f"[{name}] the update changed the writing: {text!r}")
+
+
 def scenario_field(archive: Path, release_dir: Path, next_dir: Path, out: Path,
                    timeout: float) -> None:
     """Update a published, older Carrel to this release, then to the next one.
 
-    The next one (make release-test) has another kernel version.  The GRUB menu
-    of an older image names one fixed kernel, so BIOS computers and Macs only
-    follow when the first update changed that menu.
+    The next one (make release-test) has another kernel directory.  The GRUB
+    menu up to 0.2.10 names one fixed kernel, so BIOS computers and Macs start
+    the new root with the old kernel once; kernel-check repairs that.  0.1.0 to
+    0.2.1 cannot receive a kernel at all: they must keep their old version.
+    The second update also shows that the network of the first one works.
     """
-    mac = "-mac" in archive.name
+    version = archive.name.removeprefix("carrel-").removesuffix(".img.xz")
+    mac = version.endswith("-mac")
+    old = tuple(int(part) for part in version.removesuffix("-mac").split("."))
     for mode in ("uefi",) if mac else ("uefi", "bios"):
-        name = f"field-{'mac' if mac else mode}"
-        disk = flash_release(archive, out)
         grub = mac or mode == "bios"
+        name = f"field-{version}-{mode}"
+        disk = flash_release(archive, out)
+        seed_field_writer(disk, out)
+        if old < (0, 2, 2):
+            text = field_boot(
+                name, disk, release_dir, out, mode, timeout,
+                (r"CARREL-KERNEL: .* going back to slot a[\s\S]*" if grub
+                 else r"Linux version[\s\S]*")
+                + r"CARREL-BOOT: slot a marked good")
+            if "slot b marked good" in text:
+                raise BootError(f"[{name}] slot b was kept without its kernel")
+            if root_version(disk, "a", out) != version:
+                raise BootError(f"[{name}] slot a does not have {version}")
+            check_field_writer(name, disk, out)
+            print(f"{name}: keeps {version}", flush=True)
+            continue
         for step, (directory, slot) in enumerate(((release_dir, "b"), (next_dir, "a"))):
-            version = next(directory.glob("carrel-root-*.raw")).stem.rsplit("-", 1)[1]
+            new = next(directory.glob("carrel-root-*.raw")).stem.rsplit("-", 1)[1]
             kernel = next(directory.glob("carrel-kernel-*.tar")).name[
                 len("carrel-kernel-"):-len(".tar")]
-            with serve_directory(directory) as port:
-                prepare_online_update(disk, f"http://10.0.2.2:{port}/", out)
-                with Qemu(f"{name}-{step}", out, mode,
-                          [{"path": disk, "format": "raw"}], network=True) as qemu:
-                    qemu.wait(r"CARREL-TEST-UPDATE: applying", timeout)
-                    qemu.wait(rf"CARREL-BOOT: slot {slot} marked good", timeout)
-                    time.sleep(5)
-                    qemu.screenshot(out / f"screenshot-{name}-{version}.png")
-                    text = qemu.text()
-                    qemu.powerdown()
-            if grub and step == 0 and "grub-kernels: the menu now reads" not in text:
-                raise BootError(f"[{name}] the old GRUB menu was not updated")
-            if step == 1 and grub and f"BOOT_IMAGE=/carrel/{kernel}/vmlinuz" not in text:
-                raise BootError(f"[{name}] GRUB did not start the new kernel {kernel}")
-            if root_version(disk, slot, out) != version:
-                raise BootError(f"[{name}] slot {slot} does not have {version}")
-            print(f"{name}: updated to {version}, kernel {kernel}", flush=True)
+            text = field_boot(f"{name}-{step}", disk, directory, out, mode, timeout,
+                              rf"CARREL-BOOT: slot {slot} marked good")
+            repairs = text.count("CARREL-KERNEL: the menu now starts")
+            if repairs != (1 if grub and step == 0 and old <= (0, 2, 10) else 0):
+                raise BootError(f"[{name}] kernel-check repaired {repairs} times")
+            if grub and f"BOOT_IMAGE=/carrel/{kernel}/vmlinuz" not in text:
+                raise BootError(f"[{name}] GRUB did not start the kernel {kernel}")
+            if step == 0 and f"CARREL-BOOT: kernel={kernel}" not in text:
+                raise BootError(f"[{name}] {new} does not run with {kernel}")
+            if root_version(disk, slot, out) != new:
+                raise BootError(f"[{name}] slot {slot} does not have {new}")
+            check_field_writer(name, disk, out)
+            print(f"{name}: updated to {new}, kernel {kernel}", flush=True)
     print("field: PASS", flush=True)
 
 
@@ -3047,8 +3178,8 @@ def main() -> int:
                         help="enable Swedish layout typing checks in the 'actions' scenario")
     parser.add_argument("--timeout", type=float, default=300.0,
                         help="seconds for one boot (default 300)")
-    parser.add_argument("--expect-version", default="0.3.1",
-                        help="version the online update must boot (default 0.3.1)")
+    parser.add_argument("--expect-version", default="0.3.2",
+                        help="version the online update must boot (default 0.3.2)")
     parser.add_argument("--memory", type=int, default=MEMORY_MIB, metavar="MIB",
                         help=f"memory of the virtual machine (default {MEMORY_MIB})")
     args = parser.parse_args()

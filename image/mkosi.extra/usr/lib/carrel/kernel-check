@@ -1,0 +1,72 @@
+#!/bin/sh
+# Was this root started by its own kernel?  If not, repair that and restart.
+#
+# The GRUB menu (BIOS computers and Macs) of 0.1.0 to 0.2.10 names one fixed
+# kernel.  0.3.0 was the last release with that kernel, and it changes such a
+# menu (grub-kernels).  A computer that skips 0.3.0 starts a newer root with
+# the old kernel: the root has no graphics, Wi-Fi or input modules for it.
+# This runs before anything else uses the root:
+#
+#   * The update also installed the kernel of this root (0.2.2 and later): let
+#     the menu name it for this slot, and restart.
+#   * It did not (0.1.0 to 0.2.1 install no kernels), or the menu names it
+#     already and that did not help: go back to the other slot, and restart.
+#     The old version keeps working.
+#
+# Both ways end the loop: after the first the menu names the right kernel, and
+# after the second the other slot is the default.
+#
+# The root carries the FAT modules of the old kernels (image/mkosi.prepare),
+# because /boot cannot be mounted without them.
+set -eu
+
+boot="${CARREL_BOOT:-/boot}"
+own="$(cat "${CARREL_KERNEL_FILE:-/usr/lib/carrel/kernel}")"
+running="${CARREL_RUNNING_KERNEL:-$(uname -r)}"
+[ "$running" != "$own" ] || exit 0
+
+log() {
+    echo "CARREL-KERNEL: $*" >&2
+    echo "CARREL-KERNEL: $*" >>/dev/ttyS0 2>/dev/null || true
+}
+
+restart() {
+    sync
+    [ -z "${CARREL_BOOT:-}" ] || exit 0  # the boot test runs this on a copy
+    umount "$boot" || true
+    sync
+    systemctl --force --force reboot
+    sleep 60
+}
+
+log "this root belongs to $own, but $running started it"
+slot="$(sed -n 's/.*carrel\.slot=\([ab]\).*/\1/p' "${CARREL_CMDLINE:-/proc/cmdline}")"
+env="$boot/grub/grubenv"
+if [ -z "$slot" ] || [ ! -f "$env" ]; then
+    log "no GRUB menu on $boot; not changed"
+    exit 1
+fi
+
+named="$(grub-editenv "$env" list | sed -n "s/^carrel_${slot}_kernel=//p")"
+dir="$boot/carrel/$own"
+if [ -f "$dir/vmlinuz" ] && [ -f "$dir/initrd" ] && [ -f "$dir/kernel-modules.initrd" ] &&
+        ! { [ "$named" = "$own" ] && grep -q carrel_a_kernel "$boot/grub/grub.cfg"; }; then
+    "${CARREL_LIB:-/usr/lib/carrel}/grub-kernels" "$boot" || true
+    if grep -q carrel_a_kernel "$boot/grub/grub.cfg"; then
+        # The boot counter stays: a kernel that does not start uses it up.
+        grub-editenv "$env" set "carrel_${slot}_kernel=$own"
+        log "the menu now starts slot $slot with $own; restarting"
+        restart
+    fi
+fi
+
+other=$([ "$slot" = a ] && echo b || echo a)
+grub-editenv "$env" set "carrel_default=$other" carrel_tries=good
+# The same for systemd-boot, as in boot-complete.
+if [ -f "$boot/loader/entries/carrel-$other.conf" ]; then
+    rm -f "$boot/loader/entries/carrel-$slot"-*+*.conf
+    printf 'default carrel-%s.conf\ntimeout menu-hidden\neditor no\n' "$other" \
+        >"$boot/loader/loader.conf"
+fi
+log "$own is not on this computer; going back to slot $other"
+restart
