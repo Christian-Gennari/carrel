@@ -1759,6 +1759,20 @@ impl EditorPage {
         self.current.borrow().clone()
     }
 
+    /// The start of the open document, when that is `rel`: what "Your writing"
+    /// shows on its page, with the words that are not on the disk yet.
+    pub(crate) fn opening_of(&self, rel: &Path) -> Option<String> {
+        if self.current.borrow().as_deref() != Some(rel) || !self.has_document() {
+            return None;
+        }
+        let end = self.buffer.iter_at_offset(crate::paper::READ_BYTES as i32);
+        Some(
+            self.buffer
+                .text(&self.buffer.start_iter(), &end, true)
+                .to_string(),
+        )
+    }
+
     pub fn has_document(&self) -> bool {
         self.doc.borrow().is_some()
     }
