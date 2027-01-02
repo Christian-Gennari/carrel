@@ -88,7 +88,8 @@ do not come back (the Sync screen says so). Deleted files move to
 ## Updates
 
 Not part of this protocol. sysupdate fetches signed payloads from the Carrel
-release URL during a sync session only.
+release URL during a sync session only, also when a backend failed but the
+network works.
 
 ## Error rules
 

@@ -278,6 +278,8 @@ pub struct DaemonCore {
     oauth_app: Mutex<Option<OAuthApp>>,
     #[cfg(test)]
     pairing_connectivity_timing: Mutex<(Duration, Duration)>,
+    #[cfg(test)]
+    update_checks: std::sync::atomic::AtomicUsize,
 }
 
 impl DaemonCore {
@@ -302,6 +304,8 @@ impl DaemonCore {
             status: Mutex::new(CoreStatus::default()),
             #[cfg(test)]
             oauth_app: Mutex::new(None),
+            #[cfg(test)]
+            update_checks: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             pairing_connectivity_timing: Mutex::new((
                 PAIRING_CONNECTIVITY_WAIT,
@@ -518,11 +522,23 @@ impl DaemonCore {
         // yet"), so it is corrected first, from a server this sync contacts.
         crate::clock::correct_from(&crate::clock::sources(&self.state_dir, self.update.url()))
             .await;
-        let summary = self.sync_backends().await?;
+        let result = self.sync_backends().await;
         // The radio guard is still alive here: updates are checked and
-        // downloaded only inside a sync session's window (rule 2).
-        self.check_updates().await;
-        Ok(summary)
+        // downloaded only inside a sync session's window (rule 2). A backend
+        // that fails does not end the window first: an update may be what
+        // repairs it. Without a network there is nothing to check.
+        if result.is_ok() || self.is_paired_and_online().await {
+            self.check_updates().await;
+        }
+        result
+    }
+
+    async fn is_paired_and_online(&self) -> bool {
+        matches!(self.paired_backends(), Ok((server, gdrive)) if server || gdrive)
+            && matches!(
+                self.network.connectivity().await,
+                Ok(Connectivity::Full | Connectivity::Limited)
+            )
     }
 
     fn paired_backends(&self) -> Result<(bool, bool)> {
@@ -1264,6 +1280,8 @@ impl DaemonCore {
     /// held.  An update problem is logged and shown on the update row; it does
     /// not turn a successful file sync into an error.
     async fn check_updates(&self) {
+        #[cfg(test)]
+        self.update_checks.fetch_add(1, Ordering::SeqCst);
         let update = self.update.clone();
         match tokio::task::spawn_blocking(move || update.check_and_stage()).await {
             Ok(Ok(state)) => tracing::info!(status = %state.wire(), "update check finished"),
@@ -2731,6 +2749,24 @@ mod tests {
         assert!(harness.rfkill.blocked.load(Ordering::SeqCst));
         let calls = harness.rfkill.calls.lock().unwrap().clone();
         assert_eq!(calls, ["unblock", "block"]);
+    }
+
+    /// 0.3.0 had no Google Drive client IDs: its sync always failed, and a
+    /// failed sync never looked for the release that repairs it.
+    #[tokio::test]
+    async fn a_failed_sync_still_checks_for_updates_when_online() {
+        for (connectivity, checks) in [(Connectivity::Full, 1), (Connectivity::None, 0)] {
+            let harness = Harness::with_gdrive(
+                FakeRunner::new(false),
+                FakeGdrive::new(true),
+                plugged_in(80),
+            );
+            pair_google_drive(&harness);
+            *harness.network.connectivity.lock().unwrap() = connectivity;
+            harness.core.run_sync_now().await.unwrap_err();
+            assert_eq!(harness.core.update_checks.load(Ordering::SeqCst), checks);
+            assert!(harness.rfkill.blocked.load(Ordering::SeqCst));
+        }
     }
 
     #[tokio::test]
