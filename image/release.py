@@ -189,9 +189,8 @@ def main() -> int:
                         help="kernel version of the previous field release "
                              "(default: image/previous-release-kernel)")
     parser.add_argument("--allow-kernel-change", action="store_true",
-                        help="allow a payload whose kernel differs from the field "
-                             "kernel; only for a release whose predecessors support "
-                             "the kernel transfer")
+                        help="allow a payload whose kernel differs from the previous "
+                             "release; only after the field tests passed with it")
     parser.add_argument("--allow-no-drive", action="store_true",
                         help="build the files to flash also from an image without "
                              "Google Drive client IDs")
@@ -238,11 +237,8 @@ def main() -> int:
             print(
                 f"release: refusing a {current_kernel} payload: the field kernel is "
                 f"{previous_kernel}.\n"
-                "Devices on releases before 0.2.2 install only the root, verity, "
-                "signature and\nboot entry, so they can only boot the kernel they "
-                "already have on their ESP.  Pass\n--allow-kernel-change only when "
-                "every release still in the field has the kernel\ntransfer (0.2.2 "
-                "and later).",
+                "Pass --allow-kernel-change after the field tests passed with the new "
+                "kernel\n(image/README.md, Security updates).",
                 file=sys.stderr,
             )
             return 2
