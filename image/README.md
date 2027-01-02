@@ -35,13 +35,12 @@ systemd-repart creates the table from `mkosi.repart/`:
 The two root slots are labelled `carrel-root-<version>`
 (`carrel-root-0.3.1` and `carrel-root-0` in a fresh image). The version in the
 label is what systemd-sysupdate compares; both slots deliberately share the
-same label prefix so sysupdate can pick the older one. The data and hash
+same label prefix so sysupdate can pick the older one that does not run. The data and hash
 partition UUIDs are fixed (`1111…`/`2222…` for roots, `5555…`/`6666…` for
 hashes, `7777…`/`8888…` for signatures), so the boot entries and GRUB command
 lines can name the verity devices across updates. The root hash itself is not
 fixed: it is on the `options` line of the boot entry (and in grubenv for the
-BIOS path). The slot
-roles are still A/B; only the fixed UUIDs and `carrel.slot=` say which is
+BIOS path). The slot roles are still A/B; only the fixed UUIDs and `carrel.slot=` say which is
 which.
 
 `systemd-repart` creates the hash and signature partitions (`Verity=hash` /
@@ -177,8 +176,8 @@ Updates use `systemd-sysupdate` (transfer files in
 `/data/.carrel/update/payload/` and is applied by
 `carrel-update.service` before the session starts:
 
-1. sysupdate writes the older root partition, its verity hash tree, the
-   signed verity root hash and a counted boot entry
+1. sysupdate writes the root partition of the slot that does not run, its
+   verity hash tree, the signed verity root hash and a counted boot entry
    `loader/entries/carrel-b-<version>+3.conf`.
 2. `apply-update` sets the boot-counted entry as the default (systemd-boot
    matches the entry ID without the `+3` suffix), updates the BIOS grubenv
@@ -302,6 +301,14 @@ before anything else uses the root and compares the running kernel with
   old version keeps working. On UEFI, systemd-boot does not show an entry
   without its kernel, with the same result. Such a computer needs a new
   installation from USB.
+
+sysupdate replaces the lowest version. When an older Carrel runs and the other
+slot holds a newer one (the writer went back in the boot menu, or a new version
+did not start), that is the running system. `ProtectVersion=` in the transfers
+(from 0.3.1) prevents this. Published versions cannot change, so `kernel-check`
+labels its own slot with version 0 before it goes back. One case stays open: a
+UEFI computer with 0.1.0 to 0.2.1 that tried 0.3.1 overwrites its running slot
+with the release after that. The writing is not on that partition.
 
 `boot-complete` never marks a root good that runs with another kernel. For
 this, the root carries the FAT modules of 6.12.116 and 6.12.117 (`OLD_KERNELS`

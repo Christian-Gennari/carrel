@@ -39,6 +39,30 @@ restart() {
     sleep 60
 }
 
+# The updater replaces the partitions with the lowest version, and the published
+# versions do not protect the one they run from.  So when the old version runs
+# again, this slot must have the lowest version, or the next update would write
+# over the running system.
+# The slot is found from the verity device, because another Carrel disk in the
+# computer has the same partition UUIDs.
+give_up_slot() {
+    for part in "/sys/dev/block/$(mountpoint -d /)"/slaves/*; do
+        device="$(readlink -f "$part")"
+        disk="/dev/$(basename "$(dirname "$device")")"
+        number="$(cat "$device/partition")"
+        # The signature partition follows the verity one and has no user.
+        for n in "$number" "$((number + 1))"; do
+            label="$(sfdisk --part-label "$disk" "$n")" || return 1
+            case "$n:$label" in
+                "$number":*|*:carrel-verity-sig-*) ;;
+                *) continue ;;
+            esac
+            sfdisk --no-reread --no-tell-kernel --quiet \
+                --part-label "$disk" "$n" "${label%-*}-0" || return 1
+        done
+    done
+}
+
 log "this root belongs to $own, but $running started it"
 slot="$(sed -n 's/.*carrel\.slot=\([ab]\).*/\1/p' "${CARREL_CMDLINE:-/proc/cmdline}")"
 env="$boot/grub/grubenv"
@@ -69,4 +93,11 @@ if [ -f "$boot/loader/entries/carrel-$other.conf" ]; then
         >"$boot/loader/loader.conf"
 fi
 log "$own is not on this computer; going back to slot $other"
+if [ -z "${CARREL_BOOT:-}" ]; then
+    if give_up_slot; then
+        log "the next update replaces slot $slot"
+    else
+        log "could not label slot $slot for the next update"
+    fi
+fi
 restart
