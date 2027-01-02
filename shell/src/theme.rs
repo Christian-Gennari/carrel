@@ -37,8 +37,8 @@ pub const UI_FAMILY: &str = "\"Inter\", \"DejaVu Sans\", sans-serif";
 pub const TITLE_FAMILY: &str = "\"Source Serif 4\", \"Source Serif Pro\", \"DejaVu Serif\", serif";
 
 /// Corners, in pixels: floating cards, then rows, fields and buttons.
-pub const CARD_RADIUS: u32 = 14;
-pub const ROW_RADIUS: u32 = 8;
+pub const CARD_RADIUS: u32 = 10;
+pub const ROW_RADIUS: u32 = 4;
 
 /// The colours a theme names out loud. The rest is mixed from them.
 #[derive(Clone, Copy)]
@@ -200,7 +200,7 @@ impl Palette {
         } else if self.is_dark() {
             blend(self.accent, self.background, 0.17)
         } else {
-            blend(self.accent, self.background, 0.10)
+            blend(self.accent, self.background, 0.09)
         }
     }
 
@@ -598,7 +598,7 @@ scrollbar {{
     margin-right: -16px;
 }}
 .theme-tiles {{
-    margin: 0 -5px;
+    margin: 0 -6px;
 }}
 .step-arrow {{
     padding: 1px;
@@ -635,12 +635,14 @@ scrollbar {{
 .paper {{
     background-color: {sheet};
     border: 1px solid {sheet_edge};
-    border-radius: 6px;
+    border-radius: 3px;
+    padding: 1px;
     box-shadow: 0 1px 2px {sheet_shadow}, 0 8px 20px {sheet_shadow};
 }}
 .card.chosen .paper {{
-    border-color: {accent};
-    box-shadow: 0 0 0 1px {accent}, 0 8px 20px {sheet_shadow};
+    /* One thicker line, in the room the padding kept: the text never moves. */
+    border: 2px solid {accent};
+    padding: 0;
 }}
 .paper-text {{
     padding: 18px 18px 0 18px;
@@ -677,13 +679,13 @@ scrollbar {{
 /* One theme as a page, one font as its own letters. */
 .tile {{
     border: 2px solid transparent;
-    border-radius: 10px;
-    padding: 3px;
+    border-radius: 6px;
+    padding: 2px;
 }}
 .tile.chosen {{
     border-color: {accent};
 }}
-.setting-row:selected .tile.chosen {{
+.setting-row:selected .font-tile.chosen {{
     border-color: {switch_selected};
 }}
 .tile-name {{
@@ -692,9 +694,13 @@ scrollbar {{
 }}
 .tile-name.chosen {{
     color: {text};
+    font-weight: 500;
 }}
+/* The chosen font is underlined, like a word, not boxed. */
 .font-tile {{
-    padding: 2px 12px;
+    border-width: 0 0 2px 0;
+    border-radius: 0;
+    padding: 2px 0;
 }}
 .font-letters {{
     color: {text};
@@ -709,7 +715,7 @@ scrollbar {{
 .font-mono {{
     font-family: {mono};
 }}
-.setting-row:selected .tile-name,
+.setting-row:selected .font-tile .tile-name,
 .setting-row:selected .font-letters {{
     color: {selected_text};
 }}
@@ -808,6 +814,26 @@ scrollbar {{
     border-radius: {corner}px;
     color: {text};
     font-size: {row}px;
+}}
+/* The Theme row is taller than a line: only its first line is marked, so the
+   selection is the same bar on every row and never a slab behind the tiles. */
+.setting-row.theme-row, .setting-row.theme-row:selected {{
+    background-color: transparent;
+    padding: 0;
+}}
+.theme-head {{
+    border-radius: {corner}px;
+    padding: 12px 14px;
+}}
+.theme-row:selected .theme-head {{
+    background-color: {selection};
+}}
+.theme-body {{
+    padding: 12px 14px 12px 14px;
+}}
+.setting-row.theme-row:selected .row-note {{
+    color: {dim};
+    margin-top: 6px;
 }}
 /* Rows inside floating cards sit 12 px in from the card's edge, so the same
    soft selection fits inside the rounded corner and the text keeps the card's
@@ -950,7 +976,7 @@ button:disabled, button:disabled label {{
 .conflict-tag {{
     color: {text};
     border: 1px solid {dim};
-    border-radius: 6px;
+    border-radius: 3px;
     padding: 1px 8px;
     font-size: {hint}px;
     font-weight: 500;
@@ -1212,12 +1238,12 @@ popover.quote-popover > contents {{
     color: {text};
     font-family: {ui};
     border: 1px solid {popover_border};
-    border-radius: 10px;
+    border-radius: 8px;
     padding: 0;
     box-shadow: none;
 }}
 .quote-card {{
-    border-radius: 9px;
+    border-radius: 7px;
 }}
 /* A QR code needs a white quiet zone on every theme to scan. The edge keeps
    that white card visible on white paper too. */
@@ -1408,6 +1434,7 @@ mod tests {
                     [
                         "caret-color:",
                         "background-color:",
+                        "border:",
                         "border-color:",
                         "box-shadow:"
                     ]
@@ -1472,7 +1499,7 @@ mod tests {
             } else {
                 assert!(!palette.strong_selection);
                 // A soft tint, but one that can still be found on the paper.
-                let tint = if palette.is_dark() { 0.17 } else { 0.10 };
+                let tint = if palette.is_dark() { 0.17 } else { 0.09 };
                 assert_eq!(
                     palette.selection(),
                     blend(palette.accent, palette.background, tint)
@@ -1481,6 +1508,22 @@ mod tests {
                 assert!(found >= 1.15, "{}: {found:.2}:1", theme.label());
                 assert_eq!(palette.selected_text(), palette.text);
             }
+        }
+    }
+
+    #[test]
+    fn the_theme_row_marks_its_first_line_only() {
+        // A tint behind the seven tiles is a slab, not a selection.
+        for theme in Theme::ALL {
+            let palette = Palette::of(theme);
+            let sheet = css(&settings_for(theme, FontChoice::Serif));
+            let row = rule(
+                &sheet,
+                ".setting-row.theme-row, .setting-row.theme-row:selected",
+            );
+            assert!(row.contains("background-color: transparent"), "{row}");
+            let head = rule(&sheet, ".theme-row:selected .theme-head");
+            assert!(head.contains(&palette.selection()), "{head}");
         }
     }
 

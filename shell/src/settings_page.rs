@@ -1237,16 +1237,20 @@ impl SettingsPage {
         let row = gtk::ListBoxRow::new();
         row.add_css_class("ui-row");
         row.add_css_class("setting-row");
-        let column = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        row.add_css_class("theme-row");
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let label = gtk::Label::new(Some(name));
         label.set_xalign(0.0);
         label.add_css_class("setting-label");
+        label.add_css_class("theme-head");
         column.append(&label);
         // The tiles' own rings stand a little outside the text's edge.
         tiles.add_css_class("theme-tiles");
         tiles.set_margin_bottom(4);
-        column.append(&tiles);
-        row.set_child(Some(&ui::with_note(&column, note)));
+        let body = ui::with_note(&tiles, note);
+        body.add_css_class("theme-body");
+        column.append(&body);
+        row.set_child(Some(&column));
         row
     }
 
@@ -1259,7 +1263,7 @@ impl SettingsPage {
         ];
         let current = FONTS.iter().position(|(choice, _)| *choice == font);
         let current = current.unwrap_or(0) as i32;
-        let tiles = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let tiles = gtk::Box::new(gtk::Orientation::Horizontal, 24);
         for (place, (choice, class)) in FONTS.into_iter().enumerate() {
             let tile = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             tile.add_css_class("tile");

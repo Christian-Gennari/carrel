@@ -1106,12 +1106,12 @@ pub fn automatic_swatch(day: Theme, night: Theme) -> gtk::DrawingArea {
 /// Big enough to read as a small page, small enough to sit in a row.
 const SWATCH_WIDTH: i32 = 28;
 const SWATCH_HEIGHT: i32 = 18;
-const SWATCH_RADIUS: f64 = 4.0;
+const SWATCH_RADIUS: f64 = 2.5;
 
 /// A theme's tile in Settings: a small page with a few lines of ink.
 pub const TILE_WIDTH: i32 = 84;
 pub const TILE_HEIGHT: i32 = 58;
-const TILE_RADIUS: f64 = 7.0;
+const TILE_RADIUS: f64 = 3.0;
 
 /// The page a theme makes, as a tile: its paper, a heading and lines in its
 /// ink, its accent on the caret. Automatic shows the day page on the left half
