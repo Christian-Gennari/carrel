@@ -192,6 +192,9 @@ def main() -> int:
                         help="allow a payload whose kernel differs from the field "
                              "kernel; only for a release whose predecessors support "
                              "the kernel transfer")
+    parser.add_argument("--allow-no-drive", action="store_true",
+                        help="build the files to flash also from an image without "
+                             "Google Drive client IDs")
     parser.add_argument("--kernel-version",
                         help="test fixture only: label the kernel files and entries "
                              "with this version instead of the image's kernel")
@@ -254,6 +257,13 @@ def main() -> int:
             f"--extract={root}", "--overwrite", "--preserve", image,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
+        # 0.3.0 was published without them: Google Drive could not be used.
+        if args.dist is not None and not args.allow_no_drive and not (
+                root / "usr/share/carrel/oauth.toml").is_file():
+            raise SystemExit(
+                "release: the image has no Google Drive client IDs (oauth.toml); "
+                "build it with\n~/.config/carrel/oauth.toml, or pass --allow-no-drive "
+                "for your own build")
         write_os_release(root, args.version)
         packages = debian_packages(root)
         root_image = work / "carrel-root.raw"
