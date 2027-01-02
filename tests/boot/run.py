@@ -2469,7 +2469,8 @@ def root_version(disk: Path, slot: str, out: Path) -> str:
         release = (destination / "usr/lib/os-release").read_text()
     finally:
         shutil.rmtree(destination, ignore_errors=True)
-    match = re.search(r"^VERSION_ID=\"?([^\"\n]+)\"?$", release, re.MULTILINE)
+    # VERSION_ID is Debian's in a flashed image; update payloads write both.
+    match = re.search(r"^IMAGE_VERSION=[\"']?([^\"'\n]+)[\"']?$", release, re.MULTILINE)
     return match.group(1) if match else ""
 
 
