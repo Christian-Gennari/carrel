@@ -157,6 +157,8 @@ impl FilesPage {
         self.widget.connect_map(move |_| {
             if let Some(page) = weak.upgrade() {
                 page.card.set(0);
+                // A new file has its name when the writer looks for it here.
+                page.editor.maybe_name_untitled(true);
                 page.refresh();
                 if !page.shown.replace(true)
                     && page.query.borrow().is_empty()
@@ -779,7 +781,11 @@ impl FilesPage {
     /// under it.
     fn make_card(self: &Rc<Self>, index: usize, rel: &Path, renaming: &mut bool) -> gtk::Box {
         let path = self.store.root().join(rel);
-        let preview = paper::read(&path);
+        // The open document shows what the writer sees, saved or not.
+        let preview = match self.editor.opening_of(rel) {
+            Some(text) => paper::preview(&text),
+            None => paper::read(&path),
+        };
 
         let text = gtk::Box::new(gtk::Orientation::Vertical, 6);
         text.add_css_class("paper-text");

@@ -67,6 +67,31 @@ if [ ! -f "$BUILDROOT/boot/vmlinuz-$KERNEL_VERSION" ] || \
     exit 1
 fi
 
+# kernel-check compares the running kernel with this one.
+install -d -m 0755 "$BUILDROOT/usr/lib/carrel"
+echo "$KERNEL_VERSION" >"$BUILDROOT/usr/lib/carrel/kernel"
+
+# The FAT modules of the kernels that old GRUB menus start (see kernel.env).
+# A module directory without a vmlinuz is not a kernel for mkosi.
+echo "$OLD_KERNELS" | while read -r upstream snapshot sha256; do
+    [ -n "$upstream" ] || continue
+    old="$upstream+deb13-amd64"
+    curl -fsSL "https://snapshot.debian.org/archive/debian-security/$snapshot/pool/updates/main/l/linux-signed-amd64/linux-image-${old}_$upstream-1_amd64.deb" \
+        -o "$tmp/old.deb"
+    echo "$sha256  $tmp/old.deb" | sha256sum -c -
+    rm -rf "$tmp/old"
+    dpkg-deb -x "$tmp/old.deb" "$tmp/old"
+    modules="usr/lib/modules/$old"
+    for module in fat/fat fat/vfat nls/nls_ascii nls/nls_cp437 nls/nls_utf8; do
+        install -D -m 0644 "$tmp/old/$modules/kernel/fs/$module.ko.xz" \
+            "$BUILDROOT/$modules/kernel/fs/$module.ko.xz"
+    done
+    for list in modules.builtin modules.builtin.modinfo modules.order; do
+        install -m 0644 "$tmp/old/$modules/$list" "$BUILDROOT/$modules/$list"
+    done
+    mkosi-chroot depmod "$old"
+done
+
 curl -fsSL "$url" -o "$tmp/typst.tar.xz"
 echo "$sha256  $tmp/typst.tar.xz" | sha256sum -c -
 tar -xJf "$tmp/typst.tar.xz" -C "$tmp"

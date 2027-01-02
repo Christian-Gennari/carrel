@@ -30,13 +30,16 @@ UPDATE_PUBKEY  ?= $(ROOT)/image/keys/update-pubring.gpg
 # never ships.
 IMAGE_VERSION  ?= $(shell sed -n 's/^ImageVersion=//p' "$(CURDIR)/image/mkosi.conf")
 RELEASE_VERSION ?= $(IMAGE_VERSION)
-TEST_RELEASE_VERSION ?= 0.3.1
+TEST_RELEASE_VERSION ?= 0.3.2
 # The online-update fixture labels its kernel with this version so the boot
 # test exercises the kernel transfer and the per-kernel ESP directory even
 # when the fixture's real kernel is the image's.  It is test-only; the kernel
 # bytes are the image's, and --allow-kernel-change is safe because the
 # fixture is applied by 0.2.2+ devices, which all have the kernel transfer.
-TEST_RELEASE_KERNEL ?= 6.12.117+deb13-amd64
+TEST_RELEASE_KERNEL ?= 6.12.999+deb13-amd64
+# A release with a new kernel: RELEASE_FLAGS=--allow-kernel-change (see
+# "Kernel and updates" in image/README.md).
+RELEASE_FLAGS  ?=
 DIST_DIR       := $(OUT)/dist
 
 # Development-only power measurement image (issue #116).  It lives in its own
@@ -172,7 +175,7 @@ _release:
 		--out "$(OUT)/release" --version "$(RELEASE_VERSION)" \
 		--verity-key "$(VERITY_KEY)" --verity-cert "$(VERITY_CERT)" \
 		--update-secret "$(UPDATE_SECRET)" \
-		--dist "$(DIST_DIR)" --image-version "$(IMAGE_VERSION)"
+		--dist "$(DIST_DIR)" --image-version "$(IMAGE_VERSION)" $(RELEASE_FLAGS)
 
 # Signed payloads one version above the image, used only by the online-update
 # boot test.  Not shipped.

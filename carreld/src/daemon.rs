@@ -56,8 +56,18 @@ const UPOWER_FALLBACK_POLL: Duration = Duration::from_secs(120);
 /// suspend or shutdown, before the daemon reads the writing directory.
 const SHELL_FLUSH_GRACE: Duration = Duration::from_secs(1);
 
+/// On a slow disk the save takes longer than the grace. While the shell's
+/// journal still holds words, the daemon waits this much longer at most.
+const SHELL_SAVE_LIMIT: Duration = Duration::from_secs(4);
+
+/// The shell writes each edit to its journal at once and empties it after the
+/// save. A journal older than this is left from a crash, not a running save.
+const JOURNAL_IN_USE: Duration = Duration::from_secs(120);
+
+const JOURNAL_POLL: Duration = Duration::from_millis(50);
+
 /// The whole sync at shutdown, waiting for Wi-Fi included. With the flush
-/// grace this stays under `InhibitDelayMaxSec` in the image's logind.conf, so
+/// grace and the save limit this stays under `InhibitDelayMaxSec` in the image's logind.conf, so
 /// power off never hangs.
 const SHUTDOWN_SYNC_LIMIT: Duration = Duration::from_secs(12);
 
@@ -125,10 +135,43 @@ pub fn sync_at_shutdown_enabled(writing_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether the shell still has words in its journal that are not in the file.
+fn shell_is_saving(writing_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(writing_dir.join(".carrel").join("journal")) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry.metadata().is_ok_and(|meta| {
+            meta.is_file()
+                && meta.len() > 0
+                && meta
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.elapsed().ok())
+                    .is_none_or(|age| age < JOURNAL_IN_USE)
+        })
+    })
+}
+
+/// Give the shell its moment to save the open file: always the grace, and up
+/// to `limit` more while the save is not finished.
+async fn wait_for_shell_save(writing_dir: &Path, grace: Duration, limit: Duration) {
+    tokio::time::sleep(grace).await;
+    let deadline = tokio::time::Instant::now() + limit;
+    while shell_is_saving(writing_dir) {
+        if tokio::time::Instant::now() >= deadline {
+            tracing::warn!("the shell did not finish its save in time");
+            return;
+        }
+        tokio::time::sleep(JOURNAL_POLL).await;
+    }
+}
+
 /// Timing of the sync at shutdown, shortened by tests.
 #[derive(Debug, Clone, Copy)]
 struct ShutdownTiming {
     flush_grace: Duration,
+    save_limit: Duration,
     network_wait: Duration,
     limit: Duration,
 }
@@ -137,6 +180,7 @@ impl Default for ShutdownTiming {
     fn default() -> Self {
         Self {
             flush_grace: SHELL_FLUSH_GRACE,
+            save_limit: SHELL_SAVE_LIMIT,
             network_wait: SHUTDOWN_NETWORK_WAIT,
             limit: SHUTDOWN_SYNC_LIMIT,
         }
@@ -278,6 +322,8 @@ pub struct DaemonCore {
     oauth_app: Mutex<Option<OAuthApp>>,
     #[cfg(test)]
     pairing_connectivity_timing: Mutex<(Duration, Duration)>,
+    #[cfg(test)]
+    update_checks: std::sync::atomic::AtomicUsize,
 }
 
 impl DaemonCore {
@@ -302,6 +348,8 @@ impl DaemonCore {
             status: Mutex::new(CoreStatus::default()),
             #[cfg(test)]
             oauth_app: Mutex::new(None),
+            #[cfg(test)]
+            update_checks: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             pairing_connectivity_timing: Mutex::new((
                 PAIRING_CONNECTIVITY_WAIT,
@@ -518,11 +566,23 @@ impl DaemonCore {
         // yet"), so it is corrected first, from a server this sync contacts.
         crate::clock::correct_from(&crate::clock::sources(&self.state_dir, self.update.url()))
             .await;
-        let summary = self.sync_backends().await?;
+        let result = self.sync_backends().await;
         // The radio guard is still alive here: updates are checked and
-        // downloaded only inside a sync session's window (rule 2).
-        self.check_updates().await;
-        Ok(summary)
+        // downloaded only inside a sync session's window (rule 2). A backend
+        // that fails does not end the window first: an update may be what
+        // repairs it. Without a network there is nothing to check.
+        if result.is_ok() || self.is_paired_and_online().await {
+            self.check_updates().await;
+        }
+        result
+    }
+
+    async fn is_paired_and_online(&self) -> bool {
+        matches!(self.paired_backends(), Ok((server, gdrive)) if server || gdrive)
+            && matches!(
+                self.network.connectivity().await,
+                Ok(Connectivity::Full | Connectivity::Limited)
+            )
     }
 
     fn paired_backends(&self) -> Result<(bool, bool)> {
@@ -599,7 +659,7 @@ impl DaemonCore {
     async fn sync_before_shutdown_with(&self, timing: ShutdownTiming) -> ShutdownSync {
         let (outcome, ()) = tokio::join!(
             self.run_shutdown_sync(timing),
-            tokio::time::sleep(timing.flush_grace)
+            wait_for_shell_save(&self.writing_dir, timing.flush_grace, timing.save_limit)
         );
         outcome
     }
@@ -634,7 +694,7 @@ impl DaemonCore {
             status.sync.clone()
         };
         self.emit(DaemonEvent::SyncStatus(info));
-        tokio::time::sleep(timing.flush_grace).await;
+        wait_for_shell_save(&self.writing_dir, timing.flush_grace, timing.save_limit).await;
 
         let claimed = AtomicBool::new(false);
         let attempt = async {
@@ -1264,6 +1324,8 @@ impl DaemonCore {
     /// held.  An update problem is logged and shown on the update row; it does
     /// not turn a successful file sync into an error.
     async fn check_updates(&self) {
+        #[cfg(test)]
+        self.update_checks.fetch_add(1, Ordering::SeqCst);
         let update = self.update.clone();
         match tokio::task::spawn_blocking(move || update.check_and_stage()).await {
             Ok(Ok(state)) => tracing::info!(status = %state.wire(), "update check finished"),
@@ -1274,7 +1336,7 @@ impl DaemonCore {
 
     /// Called when logind says the system is about to sleep.
     pub async fn handle_sleep_pending(&self) {
-        tokio::time::sleep(SHELL_FLUSH_GRACE).await;
+        wait_for_shell_save(&self.writing_dir, SHELL_FLUSH_GRACE, SHELL_SAVE_LIMIT).await;
         match self.commit_async("before suspend").await {
             Ok(Some(rev)) => tracing::info!(rev, "committed history before suspend"),
             Ok(None) => tracing::debug!("nothing to commit before suspend"),
@@ -2733,6 +2795,24 @@ mod tests {
         assert_eq!(calls, ["unblock", "block"]);
     }
 
+    /// 0.3.0 had no Google Drive client IDs: its sync always failed, and a
+    /// failed sync never looked for the release that repairs it.
+    #[tokio::test]
+    async fn a_failed_sync_still_checks_for_updates_when_online() {
+        for (connectivity, checks) in [(Connectivity::Full, 1), (Connectivity::None, 0)] {
+            let harness = Harness::with_gdrive(
+                FakeRunner::new(false),
+                FakeGdrive::new(true),
+                plugged_in(80),
+            );
+            pair_google_drive(&harness);
+            *harness.network.connectivity.lock().unwrap() = connectivity;
+            harness.core.run_sync_now().await.unwrap_err();
+            assert_eq!(harness.core.update_checks.load(Ordering::SeqCst), checks);
+            assert!(harness.rfkill.blocked.load(Ordering::SeqCst));
+        }
+    }
+
     #[tokio::test]
     async fn a_sync_without_any_backend_says_not_paired() {
         let harness = Harness::with_gdrive(
@@ -2820,6 +2900,7 @@ mod tests {
 
     const QUICK: ShutdownTiming = ShutdownTiming {
         flush_grace: Duration::from_millis(1),
+        save_limit: Duration::from_millis(300),
         network_wait: Duration::from_millis(20),
         limit: Duration::from_millis(500),
     };
@@ -2870,6 +2951,51 @@ mod tests {
 
         assert_eq!(outcome, ShutdownSync::Off);
         assert!(started.elapsed() >= grace);
+    }
+
+    #[tokio::test]
+    async fn shutdown_sync_waits_for_a_slow_save() {
+        let harness = shutdown_harness(FakeRunner::new(false));
+        harness.write(".carrel/journal/note-1.log", "words not in the file yet");
+        let writing = harness.dir.path().join("writing");
+        let save = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            fs::write(writing.join("note.md"), "the last words").unwrap();
+            fs::write(writing.join(".carrel/journal/note-1.log"), "").unwrap();
+        });
+
+        let outcome = harness.core.sync_before_shutdown_with(QUICK).await;
+
+        save.await.unwrap();
+        assert_eq!(outcome, ShutdownSync::Synced);
+        // The commit made before the sync has the words.
+        assert_eq!(harness.core.history("note.md").unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_wait_for_the_shell_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join(".carrel/journal");
+        assert!(!shell_is_saving(dir.path()));
+        fs::create_dir_all(journal.join("orphans")).unwrap();
+        fs::write(journal.join("saved.log"), "").unwrap();
+        assert!(!shell_is_saving(dir.path()));
+
+        // A save that never finishes costs the limit and no more.
+        let path = journal.join("note.log");
+        fs::write(&path, "words").unwrap();
+        assert!(shell_is_saving(dir.path()));
+        let limit = Duration::from_millis(100);
+        let started = std::time::Instant::now();
+        wait_for_shell_save(dir.path(), Duration::ZERO, limit).await;
+        assert!(started.elapsed() >= limit);
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // A journal left by an old crash is not a save.
+        let old = SystemTime::now() - JOURNAL_IN_USE * 2;
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(old).unwrap();
+        assert!(!shell_is_saving(dir.path()));
     }
 
     #[tokio::test]

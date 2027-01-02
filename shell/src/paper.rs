@@ -8,7 +8,7 @@ use std::io::Read;
 use std::path::Path;
 
 /// Enough for a small page in any language, and one quick read.
-const READ_BYTES: u64 = 2_048;
+pub const READ_BYTES: u64 = 2_048;
 /// How much text one small page can show before it fades out.
 const BODY_CHARACTERS: usize = 420;
 

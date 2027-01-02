@@ -6,6 +6,7 @@ enable NetworkManager.service
 enable carreld.service
 
 # A/B image plumbing.
+enable carrel-kernel-check.service
 enable carrel-grow-data.service
 enable carrel-data-init.service
 enable carrel-boot-complete.service

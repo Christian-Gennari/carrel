@@ -68,6 +68,7 @@ fn gtk_scenarios() {
     recent_files_open_from_the_files_screen();
     new_document_has_one_file_one_page_and_one_row();
     the_recent_pages_follow_left_and_right();
+    the_open_page_shows_words_that_are_not_saved_yet();
     the_pointer_finds_the_same_ways_as_the_keys();
     opening_a_folder_starts_at_its_first_entry();
     new_file_from_files_lands_in_the_selected_folder();
@@ -1554,6 +1555,38 @@ fn new_document_has_one_file_one_page_and_one_row() {
 
 /// The last documents lie side by side: Left and Right choose one, every action
 /// follows the choice, and the arrows stop at both ends.
+/// Ctrl+O right after the last word: the autosave has not run, but the page
+/// has its words, and a new file its name.
+fn the_open_page_shows_words_that_are_not_saved_yet() {
+    let shell = TestShell::new(&[("Alpha.md", "# Alpha\n")], "Alpha.md");
+    shell.press("Ctrl+N", gdk::Key::n, gdk::ModifierType::CONTROL_MASK);
+    settle();
+    let buffer = shell.editor.buffer();
+    type_text(&buffer, "Morning at the lake\n\nThe water was still.");
+    let open = || {
+        shell.press("Ctrl+O", gdk::Key::o, gdk::ModifierType::CONTROL_MASK);
+        settle();
+        let page = shell.stack.visible_child().expect("files page");
+        let card = find_class(&page, "chosen").expect("a chosen page");
+        let label = |class: &str| {
+            find_class(&card, class)
+                .and_then(|widget| widget.downcast::<gtk::Label>().ok())
+                .map(|label| label.text().to_string())
+                .unwrap_or_default()
+        };
+        (label("card-name"), label("paper-body"))
+    };
+    let (name, body) = open();
+    assert_eq!(name, "Morning at the lake");
+    assert_eq!(body, "Morning at the lake\nThe water was still.");
+
+    shell.press("Esc", gdk::Key::Escape, gdk::ModifierType::empty());
+    settle();
+    buffer.insert(&mut buffer.end_iter(), " So was I.");
+    let (_, body) = open();
+    assert!(body.ends_with("So was I."), "{body}");
+}
+
 fn the_recent_pages_follow_left_and_right() {
     let none = gdk::ModifierType::empty();
     let shell = TestShell::new(

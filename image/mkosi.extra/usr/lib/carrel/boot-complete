@@ -22,6 +22,13 @@ log() {
 slot="$(sed -n 's/.*carrel\.slot=\([ab]\).*/\1/p' /proc/cmdline)"
 [ -n "$slot" ] || exit 0
 
+# A root that runs with another kernel has no drivers (see kernel-check, which
+# should have restarted the computer): never keep it.
+if [ "$(uname -r)" != "$(cat /usr/lib/carrel/kernel)" ]; then
+    log "slot $slot runs with the kernel $(uname -r) of another version; not marked good"
+    exit 0
+fi
+
 # Report the firmware's Secure Boot state, for the QEMU gate and for support.
 # The SecureBoot variable is 4 attribute bytes followed by one value byte.
 sb_state=unknown
@@ -33,6 +40,7 @@ for var in /sys/firmware/efi/efivars/SecureBoot-*; do
     sb_state="$(od -An -tu1 -j4 -N1 "$var" 2>/dev/null | tr -d ' ')"
 done
 log "secureboot=$sb_state"
+log "kernel=$(uname -r)"
 
 # The boot is quiet, so repeat here what the QEMU gate and support need to know.
 if [ -d /sys/firmware/efi ]; then log "firmware=uefi"; else log "firmware=bios"; fi
